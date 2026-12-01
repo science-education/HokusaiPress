@@ -176,6 +176,22 @@ class Region:
     layout_label: Optional[str] = None  # canonical layout hint from DEIM/OOP
 
 
+@dataclass(frozen=True)
+class OutputStages:
+    """Render choices saved with a page so a partial run can be rebuilt."""
+
+    normalize_margins: bool = True
+    remove_shadows: bool = True
+    binarize: bool = True
+    restore_tone: bool = True
+    tone_overlays: bool = True
+    despeckle: bool = True
+    text_layer: bool = True
+    corrected_input: bool = False
+    keep_text_layer: bool = False
+    insert_blanks: bool = True
+
+
 @dataclass
 class PageParams:
     source: SourceRef
@@ -194,6 +210,7 @@ class PageParams:
     # (rejects show-through). Only set when OCR ran, so it never erases text.
     blank: bool = False
     page_number_source: Optional[str] = None
+    output_stages: Optional[OutputStages] = None
 
     def needs_review(self) -> bool:
         return self.review_status == ReviewStatus.NEEDS_REVIEW
@@ -317,6 +334,7 @@ def _decode_page(d) -> PageParams:
         page_number_source=d.get("page_number_source", (margin or {}).get("nombre_source")
                                  if d.get("page_number") is not None else None),
         blank=d.get("blank", False),
+        output_stages=OutputStages(**d["output_stages"]) if d.get("output_stages") else None,
     )
 
 

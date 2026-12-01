@@ -33,7 +33,7 @@ NEGLIGIBLE_ANGLE = 0.2   # deg; below this the page is effectively upright alrea
 WORK_MAX_SIDE = 1500     # downscale for the angle search (speed; angle is scale-free)
 
 
-def _binary(img_bgr: np.ndarray) -> np.ndarray:
+def _binary(img_bgr: np.ndarray, *, remove_shadows: bool = True) -> np.ndarray:
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if img_bgr.ndim == 3 else img_bgr
     h, w = gray.shape
     if max(h, w) > WORK_MAX_SIDE:
@@ -47,7 +47,8 @@ def _binary(img_bgr: np.ndarray) -> np.ndarray:
     # axis-aligned edge against the white pad pinned img20261121_0010
     # p243-244 at 0 deg)
     from .margin import remove_edge_shadows
-    gray = remove_edge_shadows(gray)
+    if remove_shadows:
+        gray = remove_edge_shadows(gray)
     _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
     return (binary > 0).astype(np.float32)
 
@@ -69,8 +70,8 @@ def _rotate(binary: np.ndarray, angle_deg: float) -> np.ndarray:
                           borderValue=0)
 
 
-def find_skew(img_bgr: np.ndarray) -> Deskew:
-    binary = _binary(img_bgr)
+def find_skew(img_bgr: np.ndarray, *, remove_shadows: bool = True) -> Deskew:
+    binary = _binary(img_bgr, remove_shadows=remove_shadows)
     if binary.sum() < 50:  # essentially blank
         return Deskew(angle_deg=0.0, confidence=0.0)
 

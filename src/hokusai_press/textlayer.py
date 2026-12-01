@@ -370,3 +370,45 @@ def overlay_text(src: str, pages: list, dst: str, strip_existing: bool = True,
                 mb = [float(v) for v in page.mediabox]
                 page.add_overlay(tpage, pikepdf.Rectangle(*mb))
             pdf.save(dst, deterministic_id=True)
+
+
+def retain_text_objects(pdf, page) -> None:
+    """Keep the original text operators and their coordinate systems on a page."""
+    import pikepdf
+
+    seen = set()
+
+    def filter_stream(owner, resources):
+        forms = resources.get("/XObject", {}) if resources is not None else {}
+        kept = []
+        for operands, op in pikepdf.parse_content_stream(owner):
+            name = str(op)
+            if name == "Do":
+                xo = forms.get(str(operands[0]))
+                if xo is None or xo.get("/Subtype") != pikepdf.Name.Form:
+                    continue
+                if xo.objgen not in seen:
+                    seen.add(xo.objgen)
+                    filter_stream(xo, xo.get("/Resources", resources))
+            elif name in ("INLINE IMAGE", "sh"):
+                continue
+            elif name in ("S", "s", "f", "F", "f*", "B", "B*", "b", "b*"):
+                if name in ("s", "b", "b*"):
+                    kept.append(([], pikepdf.Operator("h")))
+                kept.append(([], pikepdf.Operator("n")))
+                continue
+            elif name == "BT":
+                kept.append((operands, op))
+                kept.append(([3], pikepdf.Operator("Tr")))
+                continue
+            elif name == "Tr":
+                continue
+            kept.append((operands, op))
+        data = pikepdf.unparse_content_stream(kept)
+        if isinstance(owner, pikepdf.Page):
+            owner.obj.Contents = pdf.make_stream(data)
+        else:
+            owner.write(data)
+
+    filter_stream(page, page.resources)
+    page.remove_unreferenced_resources()

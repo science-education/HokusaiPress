@@ -495,9 +495,10 @@ def _remove_fragmented_edge_lines(img: np.ndarray) -> np.ndarray:
     return out
 
 
-def _deskewed_binary(img_bgr: np.ndarray, deskew: Deskew) -> np.ndarray:
+def _deskewed_binary(img_bgr: np.ndarray, deskew: Deskew, *, remove_shadows: bool = True) -> np.ndarray:
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if img_bgr.ndim == 3 else img_bgr
-    gray = remove_edge_shadows(gray)         # drop shadows before measuring content
+    if remove_shadows:
+        gray = remove_edge_shadows(gray)
     if abs(deskew.angle_deg) > 1e-3:
         h, w = gray.shape
         m = cv2.getRotationMatrix2D((w / 2, h / 2), deskew.angle_deg, 1.0)
@@ -518,8 +519,8 @@ LINE_ASPECT_MAX = 15.0        # longer/shorter side above this = a rule/edge lin
 LINE_THIN_FRAC = 0.004        # ... when also thinner than this (x page side)
 
 
-def find_content_box(img_bgr: np.ndarray, deskew: Deskew) -> Margin:
-    binary = _deskewed_binary(img_bgr, deskew)
+def find_content_box(img_bgr: np.ndarray, deskew: Deskew, *, remove_shadows: bool = True) -> Margin:
+    binary = _deskewed_binary(img_bgr, deskew, remove_shadows=remove_shadows)
     h, w = binary.shape
     n, _, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
     min_area = SPECKLE_AREA_FRAC * h * w
@@ -558,7 +559,7 @@ TINY_AREA_FRAC = 3e-5         # a component this small is a dot ...
 ISOLATED_FRAC = 0.02          # ... and garbage when nothing else is within this
 
 
-def content_ink_box(img_bgr: np.ndarray, deskew: Deskew, regions=()) -> "Box | None":
+def content_ink_box(img_bgr: np.ndarray, deskew: Deskew, regions=(), *, remove_shadows: bool = True) -> "Box | None":
     """Bounding box (deskewed frame) of every printed mark on the page.
 
     Inclusive by design, like ScanTailor's content box: all ink counts unless
@@ -568,7 +569,7 @@ def content_ink_box(img_bgr: np.ndarray, deskew: Deskew, regions=()) -> "Box | N
     renderer, so a page number on a black tab, a rule, an ornament or a
     running head that OCR did not report as text is kept (the old region-only
     box whitened them: img20261121_0012 p7)."""
-    binary = _deskewed_binary(img_bgr, deskew)
+    binary = _deskewed_binary(img_bgr, deskew, remove_shadows=remove_shadows)
     h, w = binary.shape
     side = float(min(h, w))
     n, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)

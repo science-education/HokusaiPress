@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import os
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import partial
 from time import perf_counter
 from typing import Optional
 
@@ -22,7 +23,9 @@ from .geometry import deskew as deskew_mod
 from .geometry import margin as margin_mod
 from .model import (
     Box,
+    Deskew,
     Document,
+    OutputStages,
     Flag,
     Margin,
     PageKind,
@@ -38,7 +41,35 @@ BLANK_INK_FRAC = 0.001         # below this ink fraction (with no OCR content) =
 #                                a blank / show-through page -> render white
 
 
-def compute_margin(original: np.ndarray, sk, regions, dpi=None) -> tuple[np.ndarray, Margin]:
+@dataclass(frozen=True)
+class StageOptions:
+    crop_paper: bool = True
+    deskew: bool = True
+    clean_blanks: bool = True
+    folio_reader: bool = True
+    output: OutputStages = OutputStages()
+
+    def resolve(self, path: str, use_ocr: bool) -> StageOptions:
+        if self.output.keep_text_layer:
+            if use_ocr or not self.output.corrected_input or not self.output.text_layer:
+                raise ValueError(
+                    "--keep-text-layer には --corrected-input と --no-ocr が必要です。"
+                    "--no-text-layer とは併用できません。"
+                )
+            if os.path.splitext(path)[1].lower() != ".pdf":
+                raise ValueError("--keep-text-layer の入力は PDF に限ります。")
+        if self.output.corrected_input:
+            return replace(
+                self, crop_paper=False, deskew=False,
+                clean_blanks=False, folio_reader=False,
+                output=replace(self.output, normalize_margins=False, remove_shadows=False,
+                               insert_blanks=False),
+            )
+        return self
+
+
+def compute_margin(original: np.ndarray, sk, regions, dpi=None, *,
+                   remove_shadows: bool = True) -> tuple[np.ndarray, Margin]:
     """Region-based shadow removal + content box for one page.
 
     Shared by analyze_document (OCR path) and recompute_shadows_and_margins
@@ -49,14 +80,16 @@ def compute_margin(original: np.ndarray, sk, regions, dpi=None) -> tuple[np.ndar
     margin.content_ink_box (all print minus recognisable scan garbage, plus
     the regions).
     """
-    original = margin_mod.remove_region_shadows(original, regions)
-    mg = margin_mod.find_content_box(original, sk)
+    if remove_shadows:
+        original = margin_mod.remove_region_shadows(original, regions)
+    shadow_options = {} if remove_shadows else {"remove_shadows": False}
+    mg = margin_mod.find_content_box(original, sk, **shadow_options)
     # Content = every printed mark that is not recognisably scan garbage
     # (ScanTailor-style, inclusive), plus the OCR/layout regions. Whatever lies
     # outside is whitened at render time, so this box must not miss real print
     # that OCR does not report as text (a page number on a black tab, a rule,
     # an ornament, part of a running head).
-    box = margin_mod.content_ink_box(original, sk, regions)
+    box = margin_mod.content_ink_box(original, sk, regions, **shadow_options)
     if box is not None:
         mg.content = box
     if regions:
@@ -96,7 +129,7 @@ class AnalyzeResult:
             self.warnings = []
 
 
-def _prep_page(args):
+def _prep_page(args, stages: StageOptions = StageOptions()):
     """CPU-only half of Phase B: deskew detection + upright (~0.24s, measured
     on tmp0613). Split out from _finish_page so the NPU pipeline (see
     _analyze_pages_npu_pipelined) can run this for the NEXT page on a
@@ -104,12 +137,15 @@ def _prep_page(args):
     that touches the NPU -- is in flight, instead of the NPU sitting idle
     while the main thread deskews."""
     source, original, ocr_img, dpi = args[0], args[1], args[2], args[3]
-    sk = deskew_mod.find_skew(ocr_img)
+    if not stages.deskew:
+        return Deskew(), ocr_img
+    sk = (deskew_mod.find_skew(ocr_img) if stages.output.remove_shadows
+          else deskew_mod.find_skew(ocr_img, remove_shadows=False))
     ocr_up = _apply_deskew(ocr_img, sk.angle_deg)
     return sk, ocr_up
 
 
-def _finish_page(args, sk, ocr_up) -> tuple[PageParams, np.ndarray, Margin]:
+def _finish_page(args, sk, ocr_up, stages: StageOptions = StageOptions()) -> tuple[PageParams, np.ndarray, Margin]:
     """OCR + region-based shadow removal/content box/blank check, given this
     page's already-computed deskew (see _prep_page). The OCR engine call
     inside content_mod.analyze is the one step that must never overlap
@@ -119,50 +155,57 @@ def _finish_page(args, sk, ocr_up) -> tuple[PageParams, np.ndarray, Margin]:
      ocr_engine, layout_engine, text_engine, use_ocr, layout_provider,
      openvino_cache_dir, runtime) = args
 
+    shadow_options = {} if stages.output.remove_shadows else {"remove_shadows": False}
     regions, cflags = content_mod.analyze(
         original, ocr_up, source, model_dir=model_dir,
         device=device, ocr_engine=ocr_engine, layout_engine=layout_engine,
         text_engine=text_engine, use_ocr=use_ocr,
         layout_provider=layout_provider,
-        openvino_cache_dir=openvino_cache_dir, runtime=runtime,
+        openvino_cache_dir=openvino_cache_dir, runtime=runtime, **shadow_options,
     )
 
-    original, mg = compute_margin(original, sk, regions, dpi)
+    if stages.output.corrected_input:
+        h, w = original.shape[:2]
+        mg = Margin(Box(0, 0, w, h), confidence=1.0, page_w=w, page_h=h)
+    else:
+        original, mg = compute_margin(original, sk, regions, dpi, **shadow_options)
 
     ocr_succeeded = use_ocr and (Flag.OCR_FAILED not in cflags)
     blank = False
-    if ocr_succeeded and not regions:
+    if stages.clean_blanks and ocr_succeeded and not regions:
         import cv2
         from .geometry.margin import ink_threshold, remove_edge_shadows
-        gg = cv2.cvtColor(remove_edge_shadows(ocr_img), cv2.COLOR_BGR2GRAY)
+        cleaned = remove_edge_shadows(ocr_img) if stages.output.remove_shadows else ocr_img
+        gg = cv2.cvtColor(cleaned, cv2.COLOR_BGR2GRAY)
         blank = float((gg <= ink_threshold(gg)).mean()) < BLANK_INK_FRAC
 
     page_flags = [f for f in cflags if not (blank and f == Flag.NO_TEXT)]
     if source.page_index in reoriented:
         page_flags.append(Flag.PAGE_REORIENTED)
     from .streak import page_streaks
-    streaks = page_streaks(ocr_img, source.rotate)   # dust on the scanner
+    streaks = [] if stages.output.corrected_input else page_streaks(ocr_img, source.rotate)   # dust on the scanner
     if streaks:
         page_flags.append(Flag.SCANNER_STREAK)
     params = PageParams(
         source=source, dpi=dpi, deskew=sk, margin=mg, regions=regions,
         page_kind=PageKind.AUTO, flags=page_flags, blank=blank,
+        output_stages=stages.output if stages.output != OutputStages() else None,
     )
     params._streaks = streaks          # for the book's warning (not stored)
     return params, original, mg
 
 
-def _analyze_one_page(args) -> tuple[PageParams, np.ndarray, Margin]:
+def _analyze_one_page(args, stages: StageOptions) -> tuple[PageParams, np.ndarray, Margin]:
     """Per-page Phase B body (steps 1-4 + blank check). Pure function of its
     arguments (no shared mutable state) so it can run on a thread pool --
     the OCR engine is documented thread-safe (one shared session, lazily
     built once under a lock; HybridOCR.__call__ only reads + ORT run()), and
     everything else here works on this page's own local arrays."""
-    sk, ocr_up = _prep_page(args)
-    return _finish_page(args, sk, ocr_up)
+    sk, ocr_up = _prep_page(args, stages)
+    return _finish_page(args, sk, ocr_up, stages)
 
 
-def _analyze_pages_npu_pipelined(worker_args):
+def _analyze_pages_npu_pipelined(worker_args, stages: StageOptions | None = None):
     """Deskew-prefetch pipeline for an NPU-class device: exactly ONE OCR call
     is ever in flight (the NPU driver crashes under concurrent inference
     requests -- see analyze_document), but a background thread runs the NEXT
@@ -172,6 +215,8 @@ def _analyze_pages_npu_pipelined(worker_args):
     import queue
     import threading
 
+    prep = _prep_page if stages is None else partial(_prep_page, stages=stages)
+    finish = _finish_page if stages is None else partial(_finish_page, stages=stages)
     prep_q: "queue.Queue" = queue.Queue(maxsize=2)
     stop = threading.Event()
 
@@ -189,7 +234,7 @@ def _analyze_pages_npu_pipelined(worker_args):
             for args in worker_args:
                 if stop.is_set():
                     return
-                item = (args, *_prep_page(args))
+                item = (args, *prep(args))
                 if not _put_until_stopped(("ok", item)):
                     return
         except Exception as exc:
@@ -208,7 +253,7 @@ def _analyze_pages_npu_pipelined(worker_args):
             if kind == "error":
                 raise payload
             args, sk, ocr_up = payload
-            results.append(_finish_page(args, sk, ocr_up))
+            results.append(finish(args, sk, ocr_up))
         return results
     finally:
         stop.set()
@@ -232,11 +277,15 @@ def analyze_document(
     keep_orientation: bool = False,
     stored_pages: "dict[int, PageParams] | list[PageParams] | None" = None,
     align_nombre: bool = True,
+    stages: StageOptions = StageOptions(),
 ) -> AnalyzeResult:
     from .source import load_page
 
     import cv2
 
+    stages = stages.resolve(path, use_ocr)
+    keep_orientation = keep_orientation or stages.output.corrected_input
+    align_nombre = align_nombre and stages.output.normalize_margins
     doc = Document(source_path=path)
     originals: list[np.ndarray] = []
     margins = []
@@ -264,7 +313,8 @@ def analyze_document(
     # all pages in hand; originals are retained and returned anyway, so this adds
     # no peak memory beyond the work rasters.
     t = perf_counter()
-    loaded = list(load_page(path, pages))
+    loaded = list(load_page(path, pages, exact_frame=True) if stages.output.corrected_input
+                  else load_page(path, pages))
     prof["raster"] += perf_counter() - t
 
     # One page orientation per book (a uniform page size is meaningless across
@@ -285,12 +335,15 @@ def analyze_document(
         len(loaded) if pages is None else (len(page_sizes) if page_sizes else None)
     )
     stored_map: dict[int, PageParams] | None = None
-    if pages is not None and stored_pages:
+    if (pages is not None and stored_pages and stages.crop_paper
+            and not stages.output.corrected_input):
         cand_map = (
             dict(stored_pages)
             if isinstance(stored_pages, dict)
             else {p.source.page_index: p for p in stored_pages}
         )
+        if any(p.output_stages and not p.output_stages.normalize_margins for p in cand_map.values()):
+            cand_map = {}
         if total_pages is not None and total_pages > 0:
             if all(i in cand_map for i in range(total_pages)):
                 stored_map = cand_map
@@ -307,7 +360,8 @@ def analyze_document(
         for s, o, w, d in loaded:
             sp = stored_map.get(s.page_index)
             if sp is not None:
-                s.paper = list(sp.source.paper) if sp.source.paper is not None else None
+                if stages.crop_paper and sp.source.paper is not None:
+                    s.paper = list(sp.source.paper)
                 s.rotate = 0 if keep_orientation else int(sp.source.rotate or 0)
                 if s.rotate:
                     reoriented.add(s.page_index)
@@ -325,7 +379,7 @@ def analyze_document(
         elif len(loaded) >= 3:
             dominant_landscape = sum(is_landscape) * 2 > len(loaded)
 
-        if dominant_landscape is not None:
+        if dominant_landscape is not None and (stages.crop_paper or not keep_orientation):
             book_pt = _book_median_pt(page_sizes, loaded, dominant_landscape)
             fixed = []
             engine = None
@@ -335,7 +389,7 @@ def analyze_document(
                 box = None
                 used_size_fallback = False
                 if landscape != dominant_landscape:
-                    box = find_paper(o)
+                    box = find_paper(o) if stages.crop_paper else None
                     if box is not None:
                         pw, ph = box[2] - box[0], box[3] - box[1]
                         cw, ch = (ph, pw) if ((pw > ph) != dominant_landscape) else (pw, ph)
@@ -344,7 +398,7 @@ def analyze_document(
                 else:
                     cw, ch = float(raw_w), float(raw_h)
 
-                if exp_wh is not None:
+                if stages.crop_paper and exp_wh is not None:
                     exp_w, exp_h = exp_wh
                     if box is None:
                         cur_w, cur_h = float(raw_w), float(raw_h)
@@ -434,13 +488,13 @@ def analyze_document(
         for source, original, ocr_img, dpi in loaded
     ]
     if is_npu and len(worker_args) > 1:
-        results = _analyze_pages_npu_pipelined(worker_args)
+        results = _analyze_pages_npu_pipelined(worker_args, stages)
     elif effective_workers > 1 and len(worker_args) > 1:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=effective_workers) as ex:
-            results = list(ex.map(_analyze_one_page, worker_args))
+            results = list(ex.map(lambda args: _analyze_one_page(args, stages), worker_args))
     else:
-        results = [_analyze_one_page(a) for a in worker_args]
+        results = [_analyze_one_page(a, stages) for a in worker_args]
     prof["phase_b"] += perf_counter() - t
 
     for params, original, mg in results:
@@ -468,7 +522,7 @@ def analyze_document(
     t = perf_counter()
     heights = [o.shape[0] for o in originals]
     widths = [o.shape[1] for o in originals]
-    reader_enabled = os.environ.get("HOKUSAI_DISABLE_NOMBRE_READER") != "1"
+    reader_enabled = stages.folio_reader and os.environ.get("HOKUSAI_DISABLE_NOMBRE_READER") != "1"
     will_run_guided = (
         align_nombre
         and reader_enabled
@@ -503,7 +557,9 @@ def analyze_document(
 
     if reader_enabled and not will_run_guided:
         _run_legacy_nombre_reader()
-    warnings = nombre_mod.resolve(doc.pages, heights, widths, total_pages=total_pages)
+    warnings = []
+    if not stages.output.corrected_input:
+        warnings = nombre_mod.resolve(doc.pages, heights, widths, total_pages=total_pages)
     from .streak import streak_warning
     w = streak_warning({p.source.page_index: getattr(p, "_streaks", [])
                         for p in doc.pages})
@@ -515,9 +571,10 @@ def analyze_document(
     # content -- see render_page_image's blank short-circuit) has nothing to
     # review: confidence=0.0 there just means "no ink to anchor on", not a
     # detection failure, so MARGIN_NOT_FOUND would only add noise to the queue.
-    for params, flag in zip(doc.pages, margin_mod.align_margins(margins)):
-        if flag is not None and not params.blank:
-            params.flags.append(flag)
+    if stages.output.normalize_margins:
+        for params, flag in zip(doc.pages, margin_mod.align_margins(margins)):
+            if flag is not None and not params.blank:
+                params.flags.append(flag)
     tint_stats = [margin_mod.compute_page_tint_stats(img) for img in originals]
     for params, is_tinted in zip(doc.pages, margin_mod.detect_tinted_pages(doc.pages, tint_stats)):
         if params.margin is not None:
@@ -530,87 +587,96 @@ def analyze_document(
     else:
         norm_pages = doc.pages
 
-    if align_nombre:
-        # Pass 1: type-area margin normalization
-        margin_mod.normalize_margins_pass1(norm_pages, doc.render.output_margin_mm)
-        # Pass 2a: Pass-1-guided margin-band folio localization
-        if will_run_guided:
-            t_folio = perf_counter()
-            guided = nombre_reader_mod.localize_folios_guided(
-                norm_pages,
-                originals=originals,
-                max_workers=effective_workers,
-            )
-            prof["folio_align"] += perf_counter() - t_folio
-            if guided.get("applied"):
-                nombre_mod.infer_folio_runs(norm_pages)
-                gap_w = nombre_mod.refresh_gap_warnings(norm_pages)
-                warnings = [msg for msg in warnings if "page(s) may be missing" not in msg] + gap_w
-            else:
-                # Fallback to per-page folio reader if guided pair didn't form
-                _run_legacy_nombre_reader()
-                gap_w = nombre_mod.resolve(doc.pages, heights, widths, total_pages=total_pages)
-                warnings = [msg for msg in warnings if "page(s) may be missing" not in msg] + gap_w
-        # Pass 2b + Pass 3: folio-aligned margin refinement (idempotent)
-        margin_mod.normalize_margins(norm_pages, doc.render.output_margin_mm)
-    else:
-        margin_mod.normalize_margins_pass1(norm_pages, doc.render.output_margin_mm)
-    _apply_edge_folio_protection(
-        norm_pages,
-        originals_by_idx={p.source.page_index: img for p, img in zip(doc.pages, originals)},
-    )
-    from .duplex import (
-        align_after_blank_insertions,
-        align_illustrated_folios,
-        apply_duplex_skew_exceptions,
-        detect_blank_insertions,
-        determine_duplex_pairing,
-        logical_page_indices,
-    )
-    pairing = determine_duplex_pairing(norm_pages)
-    orig_by_idx = {p.source.page_index: img for p, img in zip(doc.pages, originals)}
-    ins = detect_blank_insertions(norm_pages, pairing, orig_by_idx.__getitem__) if pages is None else None
-    if ins and ins.get("gaps"):
-        slots = logical_page_indices(norm_pages, ins["insert_before"])
-        pairing = determine_duplex_pairing(norm_pages, logical_indices=slots)
-    if pairing.known:
-        skew_changes = apply_duplex_skew_exceptions(
-            norm_pages, pairing, lambda idx: orig_by_idx[idx],
-        )
-        if skew_changes:
-            changed_idxs = {c["page_index"] for c in skew_changes}
-            for p in doc.pages:
-                if p.source.page_index not in changed_idxs:
-                    continue
-                img = orig_by_idx[p.source.page_index]
-                if use_ocr and not (ins and ins.get("gaps")):
-                    ocr_up = _apply_deskew(img, p.deskew.angle_deg)
-                    new_regs, _ = content_mod.analyze(
-                        img, ocr_up, p.source, model_dir=model_dir,
-                        device=device, ocr_engine=ocr_engine,
-                        layout_engine=layout_engine, text_engine=text_engine,
-                        use_ocr=use_ocr, layout_provider=layout_provider,
-                        openvino_cache_dir=openvino_cache_dir, runtime=runtime,
-                    )
-                    p.regions = new_regs
-                old_margin = p.margin
-                _, p.margin = compute_margin(img, p.deskew, p.regions, p.dpi)
-                if ins and ins.get("gaps") and old_margin is not None:
-                    p.margin.tinted = old_margin.tinted
-                    if old_margin.nombre_source != "geom":
-                        p.margin.nombre_box = old_margin.nombre_box
-                        p.margin.nombre_source = old_margin.nombre_source
-            if align_nombre:
-                margin_mod.normalize_margins(norm_pages, doc.render.output_margin_mm)
-            else:
-                margin_mod.normalize_margins_pass1(norm_pages, doc.render.output_margin_mm)
-            _apply_edge_folio_protection(norm_pages, originals_by_idx=orig_by_idx)
-    if ins is not None:
+    if stages.output.normalize_margins:
         if align_nombre:
-            align_after_blank_insertions(norm_pages, ins, orig_by_idx.__getitem__)
-        doc.blank_insert_before = ins["insert_before"]
-    if align_nombre:
-        align_illustrated_folios(norm_pages, orig_by_idx.get)
+            # Pass 1: type-area margin normalization
+            margin_mod.normalize_margins_pass1(norm_pages, doc.render.output_margin_mm)
+            # Pass 2a: Pass-1-guided margin-band folio localization
+            if will_run_guided:
+                t_folio = perf_counter()
+                guided = nombre_reader_mod.localize_folios_guided(
+                    norm_pages,
+                    originals=originals,
+                    max_workers=effective_workers,
+                )
+                prof["folio_align"] += perf_counter() - t_folio
+                if guided.get("applied"):
+                    nombre_mod.infer_folio_runs(norm_pages)
+                    gap_w = nombre_mod.refresh_gap_warnings(norm_pages)
+                    warnings = [msg for msg in warnings if "page(s) may be missing" not in msg] + gap_w
+                else:
+                    # Fallback to per-page folio reader if guided pair didn't form
+                    _run_legacy_nombre_reader()
+                    gap_w = nombre_mod.resolve(doc.pages, heights, widths, total_pages=total_pages)
+                    warnings = [msg for msg in warnings if "page(s) may be missing" not in msg] + gap_w
+            # Pass 2b + Pass 3: folio-aligned margin refinement (idempotent)
+            margin_mod.normalize_margins(norm_pages, doc.render.output_margin_mm)
+        else:
+            margin_mod.normalize_margins_pass1(norm_pages, doc.render.output_margin_mm)
+        _apply_edge_folio_protection(
+            norm_pages,
+            originals_by_idx={p.source.page_index: img for p, img in zip(doc.pages, originals)},
+        )
+    if stages.output.normalize_margins or (stages.output.insert_blanks and pages is None):
+        from .duplex import (
+            align_after_blank_insertions,
+            align_illustrated_folios,
+            apply_duplex_skew_exceptions,
+            detect_blank_insertions,
+            determine_duplex_pairing,
+            logical_page_indices,
+        )
+        pairing = determine_duplex_pairing(norm_pages)
+        orig_by_idx = {p.source.page_index: img for p, img in zip(doc.pages, originals)}
+        ins = None
+        if stages.output.insert_blanks and pages is None:
+            ins = detect_blank_insertions(norm_pages, pairing, orig_by_idx.__getitem__)
+        if ins and ins.get("gaps"):
+            slots = logical_page_indices(norm_pages, ins["insert_before"])
+            pairing = determine_duplex_pairing(norm_pages, logical_indices=slots)
+        if stages.output.normalize_margins and stages.deskew and pairing.known:
+            skew_changes = apply_duplex_skew_exceptions(
+                norm_pages, pairing, orig_by_idx.__getitem__,
+                remove_shadows=stages.output.remove_shadows,
+            )
+            if skew_changes:
+                changed_idxs = {c["page_index"] for c in skew_changes}
+                for p in doc.pages:
+                    if p.source.page_index not in changed_idxs:
+                        continue
+                    img = orig_by_idx[p.source.page_index]
+                    if use_ocr and not (ins and ins.get("gaps")):
+                        ocr_up = _apply_deskew(img, p.deskew.angle_deg)
+                        new_regs, _ = content_mod.analyze(
+                            img, ocr_up, p.source, model_dir=model_dir,
+                            device=device, ocr_engine=ocr_engine,
+                            layout_engine=layout_engine, text_engine=text_engine,
+                            use_ocr=use_ocr, layout_provider=layout_provider,
+                            openvino_cache_dir=openvino_cache_dir, runtime=runtime,
+                            remove_shadows=stages.output.remove_shadows,
+                        )
+                        p.regions = new_regs
+                    old_margin = p.margin
+                    _, p.margin = compute_margin(
+                        img, p.deskew, p.regions, p.dpi,
+                        remove_shadows=stages.output.remove_shadows,
+                    )
+                    if ins and ins.get("gaps") and old_margin is not None:
+                        p.margin.tinted = old_margin.tinted
+                        if old_margin.nombre_source != "geom":
+                            p.margin.nombre_box = old_margin.nombre_box
+                            p.margin.nombre_source = old_margin.nombre_source
+                if align_nombre:
+                    margin_mod.normalize_margins(norm_pages, doc.render.output_margin_mm)
+                else:
+                    margin_mod.normalize_margins_pass1(norm_pages, doc.render.output_margin_mm)
+                _apply_edge_folio_protection(norm_pages, originals_by_idx=orig_by_idx)
+        if ins is not None:
+            if align_nombre:
+                align_after_blank_insertions(norm_pages, ins, orig_by_idx.__getitem__)
+            doc.blank_insert_before = ins["insert_before"]
+        if align_nombre:
+            align_illustrated_folios(norm_pages, orig_by_idx.get)
     prof["nombre+normalize"] += perf_counter() - t
 
     # 6. learned page-kind override (from accumulated review decisions)
@@ -678,6 +744,7 @@ def run(
     pages: "set[int] | None" = None,
     keep_orientation: bool = False,
     align_nombre: bool = True,
+    stages: StageOptions = StageOptions(),
 ) -> dict:
     """Full batch run: analyze, persist params, render the PDF."""
     from . import learn
@@ -711,7 +778,7 @@ def run(
                               runtime=runtime, pages=pages,
                               keep_orientation=keep_orientation,
                               stored_pages=existing_pages,
-                              align_nombre=align_nombre)
+                              align_nombre=align_nombre, stages=stages)
     t = perf_counter()
     store = Store(db_path)
     try:
@@ -825,15 +892,18 @@ def rebuild(doc_id: str, source_path: str, out_pdf: str,
     doc.render.margin_mode = margin_mode
     doc.pages = [row.params for row in rows]
     doc.blank_insert_before = list(doc_meta.get("blank_insert_before", []))
-    load_args = [(source_path, row.params.source.page_index) for row in rows]
-    if max_workers > 1 and len(load_args) > 1:
+    def load(p: PageParams) -> np.ndarray:
+        if p.output_stages and p.output_stages.corrected_input:
+            return load_single(source_path, p.source.page_index, exact_frame=True)[0]
+        return load_single(source_path, p.source.page_index)[0]
+
+    if max_workers > 1 and len(doc.pages) > 1:
         from concurrent.futures import ThreadPoolExecutor
 
         with ThreadPoolExecutor(max_workers=max_workers) as ex:
-            originals = [o for o, _ in ex.map(
-                lambda a: load_single(*a), load_args)]
+            originals = list(ex.map(load, doc.pages))
     else:
-        originals = [load_single(*a)[0] for a in load_args]
+        originals = [load(p) for p in doc.pages]
     # every stored box (deskew, margin, OCR regions) is in the frame analyze
     # saw: the sheet cropped from the scanner bed and turned upright (see
     # SourceRef.paper/rotate); without this such pages render wrong.

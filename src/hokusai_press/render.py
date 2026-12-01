@@ -21,12 +21,15 @@ which already gives small, searchable, clean output.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import cv2
 
 from .model import (
     Box,
     Document,
+    OutputStages,
     PageKind,
     PageParams,
     RegionKind,
@@ -42,12 +45,15 @@ def _crop_scale_transform(
 ) -> tuple[np.ndarray, tuple[int, int], float]:
     """Return (A 3x3 float64, output_size (w,h), scale) for deskewed -> output."""
     h, w = original_shape[:2]
+    stages = params.output_stages or OutputStages()
+    if stages.corrected_input and params.source.path.lower().endswith(".pdf"):
+        return np.eye(3), (w, h), 1.0
     dpi = params.dpi or settings.target_dpi
     # crop box in deskewed frame. Prefer the normalized crop (uniform size,
     # nombre-anchored) when margin normalization has run; otherwise fall back
     # to the raw content box padded by the output margin.
     target_w = target_h = None
-    if getattr(settings, "margin_mode", "normalize") == "none":
+    if settings.margin_mode == "none" or not stages.normalize_margins:
         cx0, cy0, crop_w, crop_h = 0, 0, w, h
     elif params.margin and params.margin.crop:
         crop = params.margin.crop
@@ -224,15 +230,19 @@ def render_page_image(
     # protected), then the per-page component rule for wider shadows. On the
     # production run path the original is already region-cleaned (no-op here); on
     # the rebuild path the original is freshly loaded, so this is where it applies.
-    keep_page = getattr(settings, "margin_mode", "normalize") == "none"
+    stages = params.output_stages or OutputStages()
+    keep_page = settings.margin_mode == "none" or not stages.normalize_margins
     tinted = bool(params.margin and getattr(params.margin, "tinted", False))
-    if keep_page or tinted:
+    if settings.margin_mode == "none" or not stages.remove_shadows or tinted:
         clean = original_bgr          # no shadow removal: the page as scanned
     else:
         clean = remove_region_shadows(original_bgr, params.regions)
         clean = remove_edge_shadows(clean)
-    out = cv2.warpAffine(clean, M, out_size, flags=cv2.INTER_AREA,
-                         borderValue=(255, 255, 255))
+    if stages.corrected_input and out_size == clean.shape[1::-1] and not params.deskew.angle_deg:
+        out = clean.copy()
+    else:
+        out = cv2.warpAffine(clean, M, out_size, flags=cv2.INTER_AREA,
+                             borderValue=(255, 255, 255))
 
     # Fill the margin (everything outside the content box) with white. The
     # content box already excludes edge lines/shadows, so this deterministically
@@ -292,10 +302,14 @@ def render_page_image(
                 "direction": "h" if b.width >= b.height else "v",
             })
 
-    if tinted:
+    if not stages.tone_overlays:
+        photo_boxes = []
+    elif tinted:
         photo_boxes = [(0.0, 0.0, float(ow), float(oh), None)]
 
-    if params.page_kind in (PageKind.GRAY, PageKind.COLOR):
+    if not stages.binarize:
+        mode = "color"
+    elif params.page_kind in (PageKind.GRAY, PageKind.COLOR):
         mode = params.page_kind.value   # whole-page forced encoding
     else:
         # AUTO / BW / MRC -> bilevel base, photo regions become overlays
@@ -432,7 +446,7 @@ def _compose_bilevel_canvas(
         active = tone_alpha > 0
         if np.any(active):
             binary[active] = 255
-    if getattr(settings, "despeckle", True):
+    if settings.despeckle and (params.output_stages is None or params.output_stages.despeckle):
         binary = _despeckle_bilevel(binary)
 
     canvas = cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
@@ -492,6 +506,9 @@ def _prepare_bilevel_layers(
     for both output preview and PDF encoding."""
     from .tone_restore import detect_tone_restore, filter_overlapping_fills
 
+    if params.output_stages and not params.output_stages.tone_overlays:
+        canvas = _compose_bilevel_canvas(out_bgr, params, settings, [], [], [], tone_alpha=None)
+        return [], [], None, canvas, None
     tinted = bool(params.margin and getattr(params.margin, "tinted", False))
     vecfills = [] if tinted else _figure_vecfills(out_bgr, params, settings, original_shape)
     text_boxes = [tuple(line["box"]) for line in lines]
@@ -502,6 +519,8 @@ def _prepare_bilevel_layers(
     baseline_canvas = _compose_bilevel_canvas(
         out_bgr, params, settings, photo_boxes, vecfills, tint_zones, tone_alpha=None,
     )
+    if params.output_stages and not params.output_stages.restore_tone:
+        return vecfills, tint_zones, None, baseline_canvas, None
     restore = detect_tone_restore(
         out_bgr,
         baseline_canvas,
@@ -542,10 +561,18 @@ def render_output_preview(
     if mode == "color":
         return out
 
+    settings = _page_render_settings(params, settings)
     _, _, _, canvas, _ = _prepare_bilevel_layers(
         out, params, settings, lines, photo_boxes, original_bgr.shape
     )
     return canvas
+
+
+def _page_render_settings(params: PageParams, settings: RenderSettings) -> RenderSettings:
+    if (params.output_stages and params.output_stages.corrected_input
+            and params.dpi and params.source.path.lower().endswith(".pdf")):
+        return replace(settings, target_dpi=params.dpi)
+    return settings
 
 
 def _render_and_encode_page(args) -> dict:
@@ -555,14 +582,26 @@ def _render_and_encode_page(args) -> dict:
     Measured ~80% of build_pdf's wall time (encode alone ~65%), making this
     the highest-value parallel target in the whole pipeline."""
     params, original, settings, encoder = args
+    stages = params.output_stages or OutputStages()
     out_bgr, lines, mode, photo_boxes = render_page_image(original, params, settings)
-    if mode in ("gray", "color"):
-        return encoder.encode_page(out_bgr, lines, photo_boxes, mode, [], [])
-    vecfills, tint_zones, tone_alpha, _, _ = _prepare_bilevel_layers(
-        out_bgr, params, settings, lines, photo_boxes, original.shape
-    )
+    page_settings = _page_render_settings(params, settings)
+    if page_settings is not settings:
+        from .mrc import MrcPageBuilder
+
+        settings = page_settings
+        encoder = MrcPageBuilder(
+            compress=settings.bilevel_codec, target_dpi=settings.target_dpi,
+            jpeg_quality=settings.jpeg_quality, ink_valley=settings.ink_valley,
+        )
+    vecfills, tint_zones, tone_alpha = [], [], None
+    if mode == "bw":
+        vecfills, tint_zones, tone_alpha, _, _ = _prepare_bilevel_layers(
+            out_bgr, params, settings, lines, photo_boxes, original.shape
+        )
     return encoder.encode_page(
-        out_bgr, lines, photo_boxes, mode, vecfills, tint_zones, tone_alpha=tone_alpha
+        out_bgr, lines if stages.text_layer else [], photo_boxes, mode,
+        vecfills, tint_zones, tone_alpha=tone_alpha,
+        despeckle=settings.despeckle and stages.despeckle,
     )
 
 
@@ -613,16 +652,42 @@ def build_pdf(
         encoded_pages = [_render_and_encode_page(args) for args in worker_args]
     insert_set = set(getattr(document, "blank_insert_before", None) or [])
     blank_pages = {}
+    page_sources = []
     for params, encoded in zip(document.pages, encoded_pages):
-        if params.source.page_index in insert_set:
+        stages = params.output_stages or OutputStages()
+        if params.source.page_index in insert_set and stages.insert_blanks:
             size = (encoded["h"], encoded["w"])
             if size not in blank_pages:
                 white = np.full((*size, 3), 255, dtype=np.uint8)
                 blank_pages[size] = builder.encode_page(white, [], [], "bw", [], [])
             builder.add_encoded_page(blank_pages[size])
+            page_sources.append(None)
         builder.add_encoded_page(encoded)
-    builder.save(out_path, source_path=document.source_path or None)
-    _set_physical_page_size(out_path, document.render.target_dpi)
+        page_sources.append(
+            (params.source.page_index, stages.keep_text_layer)
+            if stages.corrected_input and document.source_path.lower().endswith(".pdf")
+            else None
+        )
+    if any(info is not None for info in page_sources):
+        import os
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from .model import ensure_parent_dir
+
+        ensure_parent_dir(out_path)
+        with TemporaryDirectory(dir=Path(out_path).resolve().parent) as tmp:
+            raster = Path(tmp) / "raster.pdf"
+            assembled = Path(tmp) / "corrected.pdf"
+            builder.save(str(raster), source_path=document.source_path)
+            _apply_source_page_geometry(
+                raster, document.source_path, assembled, page_sources,
+                document.render.target_dpi,
+            )
+            os.replace(assembled, out_path)
+    else:
+        builder.save(out_path, source_path=document.source_path or None)
+        _set_physical_page_size(out_path, document.render.target_dpi)
     return out_path
 
 
@@ -633,16 +698,78 @@ def _set_physical_page_size(pdf_path: str, dpi: int) -> None:
     page reports a giant point size (e.g. 2820pt instead of ~340pt)."""
     import pikepdf
 
-    s = 72.0 / dpi
     with pikepdf.open(pdf_path, allow_overwriting_input=True) as pdf:
         for page in pdf.pages:
-            mb = [float(v) for v in page.MediaBox]
-            w_px, h_px = mb[2] - mb[0], mb[3] - mb[1]
-            pg = pikepdf.Page(page)
-            pg.contents_add(
-                pikepdf.Stream(pdf, f"q {s} 0 0 {s} 0 0 cm".encode()),
-                prepend=True,
-            )
-            pg.contents_add(pikepdf.Stream(pdf, b"Q"), prepend=False)
-            page.MediaBox = [0, 0, round(w_px * s, 3), round(h_px * s, 3)]
+            _scale_page_to_dpi(pdf, page, dpi)
         pdf.save(deterministic_id=True)
+
+
+def _scale_page_to_dpi(pdf, page, dpi: int) -> None:
+    import pikepdf
+
+    scale = 72.0 / dpi
+    mb = [float(v) for v in page.MediaBox]
+    w_px, h_px = mb[2] - mb[0], mb[3] - mb[1]
+    page.contents_add(
+        pikepdf.Stream(pdf, f"q {scale} 0 0 {scale} 0 0 cm".encode()),
+        prepend=True,
+    )
+    page.contents_add(pikepdf.Stream(pdf, b"Q"), prepend=False)
+    page.MediaBox = [0, 0, round(w_px * scale, 3), round(h_px * scale, 3)]
+
+
+def _apply_source_page_geometry(raster_path, source_path, out_path, page_sources, dpi: int) -> None:
+    """Place corrected rasters in the source PDF coordinate system."""
+    import pikepdf
+
+    from .textlayer import _page_rotation, retain_text_objects
+
+    with (pikepdf.open(raster_path) as generated, pikepdf.open(source_path) as src,
+          pikepdf.new() as out):
+        for raster, info in zip(generated.pages, page_sources, strict=True):
+            if info is None:
+                out.pages.append(raster)
+                _scale_page_to_dpi(out, out.pages[-1], dpi)
+                continue
+
+            index, keep_text = info
+            source = src.pages[index]
+            media = tuple(source.mediabox)
+            crop = tuple(source.cropbox)
+            rotation = _page_rotation(source)
+            # Match PDFium's visible box (CropBox intersected with MediaBox).
+            l, b = max(media[0], crop[0]), max(media[1], crop[1])
+            r, t = min(media[2], crop[2]), min(media[3], crop[3])
+            if keep_text:
+                out.pages.append(source)
+                page = out.pages[-1]
+                retain_text_objects(out, page)
+                for key in ("/Annots", "/Thumb"):
+                    if key in page.obj:
+                        del page.obj[key]
+            else:
+                page = out.add_blank_page()
+            page.obj.MediaBox = pikepdf.Array(media)
+            page.obj.CropBox = pikepdf.Array(crop)
+            page.obj.Rotate = rotation
+            if "/UserUnit" in source.obj:
+                page.obj.UserUnit = source.obj.UserUnit
+
+            pw, ph = float(r - l), float(t - b)
+            rw, rh = float(raster.mediabox[2]), float(raster.mediabox[3])
+            matrix = {
+                0: (pw / rw, 0, 0, ph / rh, l, b),
+                90: (0, ph / rw, -pw / rh, 0, r, b),
+                180: (-pw / rw, 0, 0, -ph / rh, r, t),
+                270: (0, -ph / rw, pw / rh, 0, l, t),
+            }[rotation]
+            form = out.copy_foreign(raster.as_form_xobject())
+            name = page.add_resource(form, pikepdf.Name.XObject, prefix="HPPage")
+            data = pikepdf.unparse_content_stream([
+                ([], pikepdf.Operator("q")),
+                (matrix, pikepdf.Operator("cm")),
+                ([name], pikepdf.Operator("Do")),
+                ([], pikepdf.Operator("Q")),
+            ])
+            page.contents_add(data, prepend=True)
+        out.save(out_path, deterministic_id=True)
