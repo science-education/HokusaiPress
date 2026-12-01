@@ -171,6 +171,7 @@ def _run_one(payload: dict) -> dict:
         runtime=payload["runtime"], pages=payload["pages"],
         keep_orientation=payload.get("keep_orientation", False),
         align_nombre=payload.get("align_nombre", True),
+        **({"stages": payload["stages"]} if "stages" in payload else {}),
     )
     summary["tpb"] = time.perf_counter() - t0
     if payload.get("image_only"):
@@ -307,12 +308,39 @@ def main(argv=None) -> int:
     p_run.add_argument("--paddle-engine", default=None,
                        choices=["paddle", "transformers", "onnxruntime"],
                        help="deprecated alias for --runtime")
+    p_run.add_argument("--corrected-input", action="store_true",
+                       help="補正済み入力用。幾何補正・影除去・白紙処理を省略し、PDFの元の頁寸法と位置を保持")
+    p_run.add_argument("--no-paper-crop", action="store_true",
+                       help="スキャナ台からの用紙切り抜きを省略")
+    p_run.add_argument("--no-deskew", action="store_true",
+                       help="傾き補正（両面ペアの補正を含む）を省略")
+    p_run.add_argument("--no-shadow-removal", action="store_true",
+                       help="OCR前と画像出力時の影除去を省略")
+    p_run.add_argument("--no-margin-normalize", action="store_true",
+                       help="余白・版面・ノンブル整列と余白の白塗りを省略")
+    p_run.add_argument("--no-folio-reader", action="store_true",
+                       help="専用ノンブル読み取りを省略（本文OCRの結果は利用）")
+    p_run.add_argument("--no-blank-insert", action="store_true",
+                       help="両面スキャンで欠落した白紙の挿入を省略")
+    p_run.add_argument("--no-blank-cleanup", action="store_true",
+                       help="白紙と判定したページの全面白塗りを省略")
+    p_run.add_argument("--no-binarize", action="store_true",
+                       help="本文の二値化を省略し、ページ全体をカラー画像として出力")
+    p_run.add_argument("--no-tone-overlays", action="store_true",
+                       help="写真・図版の階調レイヤーをすべて省略")
+    p_run.add_argument("--no-tone-restore", action="store_true",
+                       help="二値化で失われる階調の自動復元を省略（検出済み写真領域は保持）")
+    p_run.add_argument("--no-despeckle", action="store_true",
+                       help="二値画像の微小な黒点の除去を省略")
+    text_layers = p_run.add_mutually_exclusive_group()
+    text_layers.add_argument("--no-text-layer", action="store_true",
+                             help="OCRの結果をPDFの文字層として出力しない")
+    text_layers.add_argument("--keep-text-layer", action="store_true",
+                             help="元PDFの文字層を保持（--corrected-input --no-ocr が必要）")
     p_run.add_argument("--no-ocr", action="store_true",
-                       help="skip OCR (geometry + heuristic separation only)")
+                       help="本文OCRを省略（ノンブル専用認識は --no-folio-reader で省略）")
     p_run.add_argument("--keep-orientation", action="store_true",
-                       help="leave pages that differ from the book's orientation as "
-                            "stored (default: crop the scanner bed, then turn a page "
-                            "saved sideways the way its text reads)")
+                       help="本の向きに揃える回転を省略（用紙切り抜きは --no-paper-crop で省略）")
     p_run.add_argument("--learned-model", default=None,
                        help="JSON page-kind model from `learn` to guide auto decisions")
     p_run.add_argument("--openvino-cache-dir", default=None,
@@ -338,8 +366,7 @@ def main(argv=None) -> int:
                             "(1 = the first page), e.g. '10,53,237-238' "
                             "(fast for debugging)")
     p_run.add_argument("--no-nombre-align", action="store_true",
-                       help="disable 3-pass folio-aligned margin refinement "
-                            "(use Pass-1 type-area alignment only)")
+                       help="ノンブル基準の追加整列を省略し、版面基準の調整を行う")
 
     p_ocr = sub.add_parser(
         "ocr", help="replace the text layer of finished PDFs (images kept as is)")
@@ -391,7 +418,7 @@ def main(argv=None) -> int:
     p_web.add_argument("--port", type=int, default=8765)
 
     p_re = sub.add_parser("rebuild",
-                          help="regenerate a PDF from stored (corrected) params")
+                          help="DB に保存した処理結果と描画オプションから PDF を再生成")
     p_re.add_argument("source", help="original source PDF/image")
     p_re.add_argument("--doc", required=True, help="doc id (source basename)")
     p_re.add_argument("--out", required=True,
@@ -505,6 +532,29 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "run":
+        from .model import OutputStages
+        from .pipeline import StageOptions
+
+        if args.keep_text_layer and not (args.corrected_input and args.no_ocr):
+            p_run.error("--keep-text-layer には --corrected-input と --no-ocr が必要です。")
+        stages = StageOptions(
+            crop_paper=not args.no_paper_crop,
+            deskew=not args.no_deskew,
+            clean_blanks=not args.no_blank_cleanup,
+            folio_reader=not args.no_folio_reader,
+            output=OutputStages(
+                normalize_margins=not args.no_margin_normalize,
+                remove_shadows=not args.no_shadow_removal,
+                binarize=not args.no_binarize,
+                restore_tone=not args.no_tone_restore,
+                tone_overlays=not args.no_tone_overlays,
+                despeckle=not args.no_despeckle,
+                text_layer=not args.no_text_layer,
+                corrected_input=args.corrected_input,
+                keep_text_layer=args.keep_text_layer,
+                insert_blanks=not args.no_blank_insert,
+            ),
+        )
         if (args.runtime or args.paddle_engine) == "mlx":
             os.environ["HOKUSAI_MLX_MODEL"] = args.mlx_model
             os.environ["HOKUSAI_MLX_SERVER_URL"] = args.mlx_server_url
@@ -578,6 +628,7 @@ def main(argv=None) -> int:
                 "pages": pages_sel,
                 "keep_orientation": args.keep_orientation,
                 "align_nombre": not args.no_nombre_align,
+                **({"stages": stages} if stages != StageOptions() else {}),
             }
 
         flagged_docs = 0

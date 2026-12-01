@@ -189,7 +189,7 @@ class MrcPageBuilder:
                     photo_boxes_px: list, mode: str,
                     vector_fills: list | None = None,
                     tint_zones: list | None = None,
-                    tone_alpha: np.ndarray | None = None) -> dict:
+                    tone_alpha: np.ndarray | None = None, *, despeckle: bool = True) -> dict:
         """Pure per-page encode (G4/JPEG/posterize): reads only this call's
         arguments plus read-only config set in __init__ (self.compress/scale/
         tint_scale/jpeg_quality/ink_valley, never mutated after construction).
@@ -420,7 +420,8 @@ class MrcPageBuilder:
                         "pdf": encode_masked_image_pdf(ds_crop, ds_alpha, cmode, self.jpeg_quality),
                         "rect": (tx0, h - ty1, tx1, h - ty0),
                     })
-            binary = _despeckle_bilevel(binary)
+            if despeckle:
+                binary = _despeckle_bilevel(binary)
             base_pdf = encode_page_pdf(binary, "bw", self.compress)
 
         return {

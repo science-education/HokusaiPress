@@ -270,12 +270,13 @@ def apply_duplex_translation_exceptions(
     return result
 
 
-def _binary_without_streaks(img_bgr: np.ndarray, rotate: int = 0) -> tuple[np.ndarray, list]:
+def _binary_without_streaks(img_bgr: np.ndarray, rotate: int = 0, *,
+                            remove_shadows: bool = True) -> tuple[np.ndarray, list]:
     """Binarize for deskew scoring and zero out detected scanner streaks."""
     from .geometry.deskew import _binary
     from .streak import page_streaks
 
-    b = _binary(img_bgr)
+    b = _binary(img_bgr, remove_shadows=remove_shadows)
     bh, bw = b.shape
     ih, iw = img_bgr.shape[:2]
     scale = bw / max(1, iw)
@@ -372,6 +373,7 @@ def measure_residual_skew_independent(
     img_bgr: np.ndarray,
     angle_deg: float,
     rotate: int = 0,
+    *, remove_shadows: bool = True,
 ) -> Optional[float]:
     """Measure residual skew (deg) after rotating by ``angle_deg``, independent of projection sharpness.
 
@@ -381,7 +383,7 @@ def measure_residual_skew_independent(
     """
     from .geometry.deskew import _rotate
 
-    b, _ = _binary_without_streaks(img_bgr, rotate)
+    b, _ = _binary_without_streaks(img_bgr, rotate, remove_shadows=remove_shadows)
     if float(b.sum()) < 150.0:
         return None
 
@@ -528,6 +530,7 @@ def apply_duplex_skew_exceptions(
     threshold_deg: float = SKEW_PAIR_DIFF_DEG,
     min_diff_deg: float = SKEW_INDEP_MIN_DIFF_DEG,
     max_residual_deg: float = SKEW_INDEP_MAX_RESIDUAL_DEG,
+    *, remove_shadows: bool = True,
 ) -> list[dict]:
     """Part C: evaluate discrepant pairs (|theta_a + theta_b| > threshold_deg) using
     the independent residual skew metric.
@@ -540,6 +543,7 @@ def apply_duplex_skew_exceptions(
     if not pairing.known:
         return []
     changes: list[dict] = []
+    shadow_options = {} if remove_shadows else {"remove_shadows": False}
     n = len(pages)
     for i in range(n):
         j = pairing.partner_of(i)
@@ -562,8 +566,8 @@ def apply_duplex_skew_exceptions(
             (pa, pb, img_a, rot_a, ang_a, -ang_b),
             (pb, pa, img_b, rot_b, ang_b, -ang_a),
         ):
-            res_curr = measure_residual_skew_independent(img, old_ang, rot)
-            res_cand = measure_residual_skew_independent(img, cand_ang, rot)
+            res_curr = measure_residual_skew_independent(img, old_ang, rot, **shadow_options)
+            res_cand = measure_residual_skew_independent(img, cand_ang, rot, **shadow_options)
             if res_curr is None or res_cand is None:
                 continue
             diff = abs(res_curr) - abs(res_cand)

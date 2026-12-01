@@ -117,6 +117,48 @@ hokusai-press run "元データ/*.pdf" --out "補正済み/OCR済/" --image-only
 - `--image-only-out`: 文字層を取り除いた版の出力先です。画像は文字層つきの版とバイト単位で同じです。
 - `--skip-existing`: 出力済みの本を飛ばします。途中で止まったバッチを再開するときに使います。
 
+### 補正済み PDF を二値化する（`run --corrected-input`）
+
+ScanTailor などで切り抜き・傾き・余白を補正した PDF に、本文の二値化と
+写真・図版の階調処理を適用します。各頁を元 PDF の表示範囲に描画するので、
+元の頁寸法と内容位置を使います。
+
+```powershell
+hokusai-press run "補正済み/書籍.pdf" --out "出力/" --suffix _HP --db corrected.db --corrected-input --no-ocr --keep-text-layer
+```
+
+上の例では元 PDF の検索用文字層を引き継ぎます。新しい文字層を作る場合は
+`--no-ocr --keep-text-layer` を外して実行します。OCR は既定で有効です。
+OCR の切り替えは `--no-ocr` で明示します。
+
+| オプション | 効果 |
+| --- | --- |
+| `--corrected-input` | 用紙切り抜き、向き・傾き補正、影除去、余白・版面・ノンブルの処理、白紙の挿入・白塗りを省略。PDF の各頁の寸法と表示範囲を保持 |
+| `--no-paper-crop` | スキャナ台から用紙を切り抜く処理を省略 |
+| `--keep-orientation` | 本の向きに揃える回転を省略 |
+| `--no-deskew` | 傾き補正と両面ペアによる傾きの再補正を省略 |
+| `--no-shadow-removal` | 幾何解析・OCR 前処理・描画時の影除去を省略 |
+| `--no-margin-normalize` | 余白・版面・ノンブルの整列と余白の白塗りを省略 |
+| `--no-nombre-align` | ノンブル基準の追加整列を省略し、版面基準の調整を行う |
+| `--no-folio-reader` | ノンブル専用の認識を省略。本文 OCR のノンブル情報は使用可能 |
+| `--no-blank-insert` | 両面スキャンで欠落した白紙の補いを省略 |
+| `--no-blank-cleanup` | OCR 結果に基づく既存白紙の全面白塗りを省略 |
+| `--no-binarize` | 二値化を省略し、ページ全体をカラー画像として出力 |
+| `--no-tone-restore` | `tone_restore` による自動階調復元を省略。検出済みの写真レイヤーは出力 |
+| `--no-tone-overlays` | 二値ページ上の写真・図版の階調レイヤーを省略 |
+| `--no-despeckle` | 二値画像の微小な黒点の除去を省略 |
+| `--no-ocr` | 本文 OCR を省略。ノンブル専用の認識も省くには `--no-folio-reader` を併用 |
+| `--no-text-layer` | OCR の結果を解析に使い、出力 PDF の検索用文字層を省略 |
+| `--keep-text-layer` | 元 PDF の文字・座標を使う。`--corrected-input --no-ocr` が必要 |
+
+`--keep-text-layer` と `--no-text-layer` は排他です。階調レイヤーと微小黒点除去は
+二値ページに適用されます。余白正規化を省略すると、両面ペアによる傾きの再補正に
+必要な版面座標が得られません。白紙補いは、全頁を処理し、ノンブルや版面から
+欠落を確認できた場合に行います。
+
+`rebuild` は DB に保存した解析結果と描画オプションを使います。
+解析段階の設定を変えるときは `run` を実行してください。
+
 ### 余白処理をせずに作り直す（`rebuild --margin-mode none`）
 
 余白の切り抜き・白塗り・縁の影の除去をせず、スキャンした紙面全体を残して作り直します（傾きの補正と二値化だけ行います）。

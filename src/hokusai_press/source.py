@@ -95,7 +95,7 @@ def pdf_page_sizes(path: str) -> list[tuple[float, float]]:
 
 
 def load_page(
-    path: str, pages: "set[int] | None" = None
+    path: str, pages: "set[int] | None" = None, *, exact_frame: bool = False
 ) -> Iterator[tuple[SourceRef, np.ndarray, np.ndarray, float | None]]:
     """Yield (SourceRef, original_bgr, ocr_bgr, dpi) for each page.
 
@@ -125,7 +125,7 @@ def load_page(
                 continue
             # extract under the lock; downscale (pure numpy) outside it
             with _PDFIUM_LOCK:
-                original, dpi, img_id = _extract_original(doc[i], doc, i)
+                original, dpi, img_id = _extract_original(doc[i], doc, i, exact_frame=exact_frame)
             ocr, scale = _downscale_for_ocr(original, dpi)
             yield (
                 SourceRef(path=path, page_index=i, embedded_image_id=img_id,
@@ -139,7 +139,7 @@ def load_page(
             doc.close()
 
 
-def load_single(path: str, page_index: int) -> tuple[np.ndarray, float | None]:
+def load_single(path: str, page_index: int, *, exact_frame: bool = False) -> tuple[np.ndarray, float | None]:
     """Re-extract one page's original image (for the review UI / re-render)."""
     if not os.path.exists(path):
         raise ValueError(f"source file not found: '{path}'")
@@ -166,7 +166,8 @@ def load_single(path: str, page_index: int) -> tuple[np.ndarray, float | None]:
                     f"page {page_index + 1} (index {page_index}); re-run "
                     f"`hokusai-press run` on '{path}' to update the DB"
                 )
-            original, dpi, _ = _extract_original(doc[page_index], doc, page_index)
+            original, dpi, _ = _extract_original(
+                doc[page_index], doc, page_index, exact_frame=exact_frame)
         finally:
             doc.close()
     return original, dpi
@@ -211,12 +212,16 @@ def _simple_image_ctm_rotation(
     return None
 
 
-def _can_extract_single_image(page) -> tuple[object, int] | None:
+def _can_extract_single_image(page, *, exact_frame: bool = False) -> tuple[object, int] | None:
     """Return (img_obj, ctm_rotation_deg) when the page consists solely of one
     full-page embedded image (plus optional invisible text-render-mode-3 OCR
     glyphs and container Form XObjects), else None."""
     import pypdfium2.raw as pdfium_c
 
+    if exact_frame and (
+        pdfium_c.FPDFPage_GetAnnotCount(page) or pdfium_c.FPDFPage_HasTransparency(page)
+    ):
+        return None
     images = []
     for obj in page.get_objects(max_depth=16):
         t = obj.type
@@ -246,6 +251,13 @@ def _can_extract_single_image(page) -> tuple[object, int] | None:
         return None
 
     il, ib, ir, it = img_obj.get_pos()
+    if exact_frame:
+        # A nearly full-page image can still have deliberate padding or clipping.
+        # Render those pages with PDFium to retain that placement.
+        if img_obj.level != 0 or max(
+            abs(il - cb_l), abs(ib - cb_b), abs(ir - cb_r), abs(it - cb_t)
+        ) > 0.001:
+            return None
     if (
         abs(il - cb_l) > _FULL_PAGE_EDGE_TOL * cw
         or abs(ir - cb_r) > _FULL_PAGE_EDGE_TOL * cw
@@ -255,6 +267,11 @@ def _can_extract_single_image(page) -> tuple[object, int] | None:
         return None
 
     a, b, c, d, _, _ = img_obj.get_matrix().get()
+    if exact_frame and (
+        (max(abs(b), abs(c)) > 0.001 and max(abs(a), abs(d)) > 0.001)
+        or a * d - b * c <= 0
+    ):
+        return None
     ctm_rot = _simple_image_ctm_rotation(a, b, c, d)
     if ctm_rot is None:
         return None
@@ -262,7 +279,7 @@ def _can_extract_single_image(page) -> tuple[object, int] | None:
     return img_obj, ctm_rot
 
 
-def _extract_original(page, doc, index: int) -> tuple[np.ndarray, float | None, str | None]:
+def _extract_original(page, doc, index: int, *, exact_frame: bool = False) -> tuple[np.ndarray, float | None, str | None]:
     """Prefer the single embedded full-page image (lossless original). Fall
     back to a 300 dpi rasterization when a page is not a simple scan."""
     # get_size() already reflects /Rotate (it's the page's DISPLAY size), but
@@ -276,7 +293,7 @@ def _extract_original(page, doc, index: int) -> tuple[np.ndarray, float | None, 
     page_w_pt, _ = page.get_size()
     rotation = page.get_rotation() % 360
 
-    cand = _can_extract_single_image(page)
+    cand = _can_extract_single_image(page, exact_frame=exact_frame)
     if cand is not None:
         img_obj, ctm_rot = cand
         try:
