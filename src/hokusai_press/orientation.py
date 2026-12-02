@@ -23,8 +23,11 @@ import re
 import cv2
 import numpy as np
 
+from .model import PageParams, Region, RegionKind
+
 _KANA = re.compile(r"[ぁ-ゖァ-ヺー]")
 _WORD = re.compile(r"[A-Za-z]{3,}")
+_JAPANESE_CHAR = r"[ぁ-ゖァ-ヺー一-龯]"
 
 
 def text_score(lines) -> float:
@@ -87,6 +90,92 @@ def choose_rotation(img: np.ndarray, engine, candidates=(90, 270)) -> tuple[int,
             scores[r] = (-1e9, -1.0)
     best = max(scores, key=lambda r: (scores[r], -candidates.index(r)))
     return best, scores
+
+
+def folio_position(index: int, pages: dict[int, PageParams]) -> np.ndarray | None:
+    """Learn a local folio position from neighboring upright scans of the same side."""
+    positions = []
+    for i in range(max(0, index - 18), index + 19, 2):
+        page = pages.get(i)
+        if page is None or i == index or page.blank or page.source.rotate:
+            continue
+        m = page.margin
+        if not (m and m.nombre_box and m.page_w and m.page_h):
+            continue
+        b, w, h = m.nombre_box, m.page_w, m.page_h
+        x, y = (b.x0 + b.x1) / (2 * w), (b.y0 + b.y1) / (2 * h)
+        if b.width <= 0.14 * w and 0.005 * h <= b.height <= 0.04 * h and (y <= 0.16 or y >= 0.84):
+            positions.append((x, y, b.height / h))
+    if len(positions) < 4:
+        return None
+    coords = np.asarray(positions)
+    center = np.median(coords, axis=0)
+    inliers = np.all(np.abs(coords - center) < (0.035, 0.022, 0.009), axis=1)
+    if int(inliers.sum()) < max(4, len(positions) * 0.65):
+        return None
+    return np.median(coords[inliers], axis=0)
+
+
+def _folio_glyph_count(gray: np.ndarray, position: np.ndarray) -> int:
+    h, w = gray.shape
+    x, y, digit_h = position * (w, h, h)
+    pad_x, pad_y = max(0.05 * w, 2 * digit_h), max(0.022 * h, 1.4 * digit_h)
+    left, right = max(0, int(x - pad_x)), min(w, int(x + pad_x))
+    top, bottom = max(0, int(y - pad_y)), min(h, int(y + pad_y))
+    roi = gray[top:bottom, left:right]
+    if not roi.size:
+        return 0
+    _, _, stats, _ = cv2.connectedComponentsWithStats((roi < 170).astype(np.uint8))
+    baselines = []
+    for gx, gy, gw, gh, area in stats[1:]:
+        if (gx > 0 and gy > 0 and gx + gw < roi.shape[1] and gy + gh < roi.shape[0]
+                and 0.48 * digit_h <= gh <= 1.55 * digit_h and 0.15 * gh <= gw <= 1.25 * gh
+                and area >= 0.14 * gw * gh and abs(gy + gh / 2 + top - y) < 0.022 * h):
+            baselines.append(int(gy + gh))
+    tolerance = max(3, 0.4 * digit_h)
+    return max((sum(abs(y - ref) <= tolerance for y in baselines) for ref in baselines), default=0)
+
+
+def folio_points_to_half_turn(gray: np.ndarray, position: np.ndarray) -> bool:
+    """Override sideways-page OCR only if the book's folio appears on one side."""
+    return (_folio_glyph_count(gray, position) == 0
+            and 2 <= _folio_glyph_count(gray[::-1, ::-1], position) <= 5)
+
+
+def plate_caption(page: PageParams, *, below: bool) -> Region | None:
+    """Return a lone short horizontal caption separated from a dominant illustration."""
+    m = page.margin
+    if not (m and m.page_w and m.page_h):
+        return None
+    figures = [r.box for r in page.regions if r.kind in (RegionKind.PHOTO, RegionKind.FIGURE)]
+    if not figures:
+        return None
+    figure = max(figures, key=lambda b: b.width * b.height)
+    if figure.width < 0.55 * m.page_w or figure.height < 0.40 * m.page_h:
+        return None
+    text = [r for r in page.regions if r.kind == RegionKind.TEXT and r.ocr_text
+            and (r.box.y1 <= figure.y0 or r.box.y0 >= figure.y1)]
+    if not text:
+        return None
+    caption = max(text, key=lambda r: r.ocr_conf or 0.0)
+    if any(r.box != caption.box or r.ocr_text != caption.ocr_text for r in text):
+        return None
+    b = caption.box
+    if b.width < 2 * b.height or b.width > 0.30 * m.page_w:
+        return None
+    if (below and b.y0 < figure.y1) or (not below and b.y1 > figure.y0):
+        return None
+    return caption
+
+
+def mixed_japanese_caption(text: str) -> bool:
+    return text.isalnum() and bool(re.search(r"[A-Za-z]", text)) and bool(re.search(_JAPANESE_CHAR, text))
+
+
+def japanese_caption_points_to_half_turn(original: Region, rotated: Region) -> bool:
+    """Require the alternate reading to turn a mixed-script fragment into Japanese."""
+    before, after = original.ocr_text or "", rotated.ocr_text or ""
+    return mixed_japanese_caption(before) and re.fullmatch(_JAPANESE_CHAR + r"{3,12}", after) is not None
 
 
 def _crop_rect(paper: list[float] | None, raw_w: float, raw_h: float) -> tuple[float, float, float, float]:

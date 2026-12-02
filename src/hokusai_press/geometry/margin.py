@@ -135,15 +135,15 @@ def whiten_scanner_bed(img: np.ndarray) -> np.ndarray:
     return out
 
 
-def remove_edge_shadows(img: np.ndarray) -> np.ndarray:
+def remove_edge_shadows(img: np.ndarray, *, protected: Box | None = None) -> np.ndarray:
     """Whiten dark binding/ADF shadow bands along the page edges (gray or BGR).
 
     Connected-component rule (deterministic, no ML): a single dark component that
     lives in the outer 15% of a side, runs for >= half that side, and stays thin
     is a scan shadow -> set its pixels white. Component-based (not whole-column)
     so a slanted/curved shadow is removed in full, not left as a triangular
-    remnant. A real text line is many short components, never one long bar, so
-    content is preserved. Otsu makes it catch soft gray shadows too.
+    remnant. Otsu makes it catch soft gray shadows too. The renderer can
+    protect a verified folio when it sits on a connected footer band.
 
     Used once on the original before everything (content detection, deskew,
     render) so a shadow can neither be mistaken for content nor survive into the
@@ -165,6 +165,14 @@ def remove_edge_shadows(img: np.ndarray) -> np.ndarray:
     ew, eh = w * SHADOW_EDGE_FRAC, h * SHADOW_EDGE_FRAC
     xew, xeh = w * EXTREME_EDGE_FRAC, h * EXTREME_EDGE_FRAC
     out = img.copy()
+    protected_labels = set()
+    if protected is not None:
+        x0 = max(0, int(np.floor(protected.x0)))
+        y0 = max(0, int(np.floor(protected.y0)))
+        x1 = min(w, int(np.ceil(protected.x1)))
+        y1 = min(h, int(np.ceil(protected.y1)))
+        if x0 < x1 and y0 < y1:
+            protected_labels.update(np.unique(lbl[y0:y1, x0:x1]))
     for i in range(1, n):
         x, y, cw, ch, _ = stats[i]
         v = (ch >= SHADOW_SIDE_FRAC * h and cw <= SHADOW_THIN_FRAC * w
@@ -175,7 +183,7 @@ def remove_edge_shadows(img: np.ndarray) -> np.ndarray:
               and (x <= xew or x + cw >= w - xew))
         xh = (cw >= EXTREME_SIDE_FRAC * w and ch <= EXTREME_THIN_FRAC * h
               and (y <= xeh or y + ch >= h - xeh))
-        if v or hsh or xv or xh:
+        if (v or hsh or xv or xh) and i not in protected_labels:
             out[lbl == i] = 255
     return out
 
@@ -338,6 +346,15 @@ def _text_bbox(regions):
     return Box(min(xs0), min(ys0), max(xs1), max(ys1))
 
 
+def _has_compact_glyphs(ink: np.ndarray, width: int) -> bool:
+    """Distinguish a string of compact ink components from a thin stroke."""
+    _, _, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    widths, heights = stats[1:, 2:4].T
+    compact = ((widths >= max(8, width * 0.35)) &
+               (heights >= 8) & (heights <= 3 * widths))
+    return np.count_nonzero(compact) >= 3
+
+
 def region_shadow_mask(gray: np.ndarray, regions) -> np.ndarray:
     """Boolean mask of binding/ADF shadow pixels in the left/right margins
     (outside the OCR text box, excluding figure/photo regions)."""
@@ -391,7 +408,18 @@ def region_shadow_mask(gray: np.ndarray, regions) -> np.ndarray:
         ]
         if not line_labels:
             continue
-        comp = np.isin(lbl, line_labels)
+        # Vertical dilation can join a whole column of unrecognized type.
+        # Inspect the original ink before accepting an elongated component.
+        shadows = []
+        for i in line_labels:
+            x, y, cw, ch, _ = stats[i]
+            member = lbl[y:y + ch, x:x + cw] == i
+            ink = dark[y:y + ch, ea + x:ea + x + cw] * member
+            if not _has_compact_glyphs(ink, cw):
+                shadows.append(i)
+        if not shadows:
+            continue
+        comp = np.isin(lbl, shadows)
         comp = cv2.dilate(comp.astype(np.uint8), np.ones((1, 2 * halo + 1), np.uint8)) > 0
         out[:, a:b] |= comp[:, a - ea:b - ea]
     # protect figures/photos: never whiten inside a non-text region
@@ -450,6 +478,7 @@ EDGE_LINE_MIN_H = 0.10           # a line column's ink spans >=10% of the page h
 #                                  (low is safe: only the binding line lives this far
 #                                  out -- catches a steep line's inward-drifting end)
 EDGE_LINE_MIN_COL_INK = 5        # a candidate column has at least this many ink px
+EDGE_LINE_MIN_OCCUPANCY = 0.20   # isolated print at distant heights is not a line
 EDGE_LINE_MAX_GROUP = 0.05       # safety cap: a line group is < 5% of page width
 EDGE_LINE_HALO_FRAC = 0.002      # whiten this many px BEYOND the group (penumbra)
 
@@ -476,7 +505,10 @@ def _remove_fragmented_edge_lines(img: np.ndarray) -> np.ndarray:
     line_cols = []
     for x in cols:
         ys = np.flatnonzero(binv[:, x])
-        if ys.size >= EDGE_LINE_MIN_COL_INK and (ys[-1] - ys[0]) >= EDGE_LINE_MIN_H * h:
+        if ys.size < EDGE_LINE_MIN_COL_INK:
+            continue
+        span = int(ys[-1]) - int(ys[0]) + 1
+        if span >= EDGE_LINE_MIN_H * h and ys.size >= EDGE_LINE_MIN_OCCUPANCY * span:
             line_cols.append(x)
     if not line_cols:
         return out
@@ -490,8 +522,15 @@ def _remove_fragmented_edge_lines(img: np.ndarray) -> np.ndarray:
             groups.append((a, p)); a = p = x
     groups.append((a, p))
     for a, b in groups:
-        if (b - a + 1) <= EDGE_LINE_MAX_GROUP * w:  # thin edge group => binding line
-            out[:, max(0, a - halo):min(w, b + 1 + halo)] = 255
+        width = b - a + 1
+        if width > EDGE_LINE_MAX_GROUP * w:
+            continue
+        # Include the full neighborhood of a putative shadow column. The
+        # column may cut through the center of a vertical line of type.
+        guard = max(width, 2 * halo)
+        if _has_compact_glyphs(binv[:, max(0, a - guard):min(w, b + 1 + guard)], width):
+            continue
+        out[:, max(0, a - halo):min(w, b + 1 + halo)] = 255
     return out
 
 
@@ -559,6 +598,40 @@ TINY_AREA_FRAC = 3e-5         # a component this small is a dot ...
 ISOLATED_FRAC = 0.02          # ... and garbage when nothing else is within this
 
 
+def _marginal_text_rows(stats: np.ndarray, w: int, h: int, top: float, bottom: float) -> list[Box]:
+    """Find short horizontal runs of glyphs in the outer top or bottom band."""
+    x, y, cw, ch, area = stats[1:].T
+    edges = ((y + ch <= top) & (y < 0.06 * h)) | ((y >= bottom) & (y + ch > 0.94 * h))
+    valid = ((x > 0) & (x + cw < w) & (y > 0) & (y + ch < h)
+             & (ch >= 0.003 * h) & (ch <= 0.025 * h)
+             & (cw >= 0.18 * ch) & (cw <= 2.4 * ch) & (area >= 0.14 * cw * ch) & edges)
+    glyphs = [tuple(map(int, row)) for row in np.column_stack((x, y, x + cw, y + ch))[valid]]
+    rows = []
+    while glyphs:
+        anchor = max(glyphs, key=lambda g: g[3] - g[1])
+        height = anchor[3] - anchor[1]
+        line = sorted(g for g in glyphs if abs(g[3] - anchor[3]) <= 0.35 * height
+                      and g[3] - g[1] >= 0.55 * height)
+        line_set = set(line)
+        glyphs = [g for g in glyphs if g not in line_set]
+        breaks = [i for i in range(1, len(line)) if line[i][0] - line[i - 1][2] > 4 * height]
+        starts, ends = [0, *breaks], [*breaks, len(line)]
+        for start, end in zip(starts, ends):
+            if end - start >= 5:
+                run = line[start:end]
+                rows.append(Box(run[0][0], min(t[1] for t in run),
+                                max(t[2] for t in run), max(t[3] for t in run)))
+    return rows
+
+
+def marginal_text_lines(stats: np.ndarray, w: int, h: int, box: Box) -> list[Box]:
+    """Find isolated horizontal and vertical text just outside a content boundary."""
+    lines = _marginal_text_rows(stats, w, h, box.y0, box.y1)
+    columns = _marginal_text_rows(stats[:, [1, 0, 3, 2, 4]], h, w, box.x0, box.x1)
+    lines.extend(Box(row.y0, row.x0, row.y1, row.x1) for row in columns)
+    return lines
+
+
 def content_ink_box(img_bgr: np.ndarray, deskew: Deskew, regions=(), *, remove_shadows: bool = True) -> "Box | None":
     """Bounding box (deskewed frame) of every printed mark on the page.
 
@@ -623,6 +696,9 @@ def content_ink_box(img_bgr: np.ndarray, deskew: Deskew, regions=(), *, remove_s
             if near[b:d, a:c].any():
                 boxes.append(Box(float(a), float(b), float(c), float(d)))
     boxes += [_clip_box(r.box, w, h) for r in regions]
+    # A small running head can be made entirely of components normally treated
+    # as edge specks. A row of aligned glyphs is evidence of print.
+    boxes += marginal_text_lines(stats, w, h, Box(ez_x, ez_y, w - ez_x, h - ez_y))
     if not boxes:
         return None
     return Box(min(b.x0 for b in boxes), min(b.y0 for b in boxes),
