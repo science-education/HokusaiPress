@@ -355,3 +355,17 @@ def test_inverted_tab_consensus_needs_both_parities_and_rejects_outlier():
     assert _read_inverted_tabs(records, Reader([*range(1, 12), 20]), 30) == 11
     assert pages[10].page_number_source == "inverted_folio"
     assert pages[11].page_number is None
+def test_folio_token_blur_can_recover_from_opencv_error(monkeypatch):
+    import cv2
+    import numpy as np
+    from hokusai_press.nombre_reader import _blur_folio_token
+
+    page = np.random.default_rng(0).integers(0, 256, (20, 40), dtype=np.uint8)
+    token = page[2:16, 10:28]
+    expected = cv2.GaussianBlur(token, (3, 3), 0)
+
+    def fail(*args, **kwargs):
+        raise cv2.error("Unknown C++ exception from OpenCV code")
+
+    monkeypatch.setattr(cv2, "GaussianBlur", fail)
+    np.testing.assert_array_equal(_blur_folio_token(token), expected)

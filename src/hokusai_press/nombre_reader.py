@@ -7,6 +7,7 @@ small CTC digit recognizer exported to ONNX.
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from functools import lru_cache
@@ -462,10 +463,26 @@ GUIDED_MIN_GROUP_PAGES = 5
 GUIDED_SEQ_CONF_FLOOR = 0.45
 
 
+def _blur_folio_token(gray: np.ndarray, page_label: str = "") -> np.ndarray:
+    """Apply the 3x3 binomial blur with reflect-101 borders."""
+    try:
+        return cv2.GaussianBlur(gray, (3, 3), 0)
+    except cv2.error as exc:
+        # The native Gaussian path can throw on a small, strided token ROI.
+        # Keep the same kernel and uint8 rounding without calling it again.
+        if page_label:
+            logging.getLogger(__name__).warning("%s: retrying folio blur after OpenCV error: %s", page_label, exc)
+        padded = np.pad(gray.astype(np.uint16), 1, mode="reflect")
+        horizontal = padded[:, :-2] + 2 * padded[:, 1:-1] + padded[:, 2:]
+        return ((horizontal[:-2] + 2 * horizontal[1:-1] + horizontal[2:] + 8) >> 4).astype(np.uint8)
+
+
 def _detect_band_tokens(
     gray_band: np.ndarray,
     y_offset: int,
     px_per_mm: float = GUIDED_PX_PER_MM,
+    *,
+    page_label: str = "",
 ) -> list[tuple[float, float, float, float]]:
     """Extract candidate folio token boxes (x0, y0, x1, y1) in WORK_DPI output coords.
 
@@ -523,7 +540,7 @@ def _detect_band_tokens(
         if ix1 - ix0 < 4 or iy1 - iy0 < 4:
             return [(bx0, by0, bx1, by1)]
         roi = gray_band[iy0:iy1, ix0:ix1]
-        sm = cv2.GaussianBlur(roi, (3, 3), 0)
+        sm = _blur_folio_token(roi, page_label)
         bg = float(np.percentile(sm, 75))
         fg = float(np.percentile(sm, 5))
         if not (140.0 <= bg <= 232.0 and (bg - float(sm.min())) >= 30.0 and (bg - fg) >= 25.0):
@@ -1275,6 +1292,17 @@ def localize_folios_guided(
         return pdf
 
     def _extract_one(item):
+        _, p = item
+        try:
+            return _extract_bands(item)
+        except cv2.error as exc:
+            logging.getLogger(__name__).warning(
+                "%s p%d: guided folio detection failed: %s",
+                p.source.path, p.source.page_index + 1, exc,
+            )
+            return {"top": [], "bottom": [], "box_M": None, "ow": out_w0, "oh": out_h0}, None
+
+    def _extract_bands(item):
         i, p = item
         if p.blank or not p.margin or not p.margin.content or not p.margin.crop:
             return {"top": [], "bottom": [], "box_M": None, "ow": out_w0, "oh": out_h0}, None
@@ -1295,8 +1323,9 @@ def localize_folios_guided(
         M_bot[1, 2] -= float(b_y0)
         bot_strip = cv2.warpAffine(gray_clean, M_bot, (ow, oh - b_y0), flags=cv2.INTER_AREA, borderValue=255)
 
-        t_toks = _detect_band_tokens(top_strip, 0)
-        b_toks = _detect_band_tokens(bot_strip, b_y0)
+        page_label = f"{p.source.path} p{p.source.page_index + 1}"
+        t_toks = _detect_band_tokens(top_strip, 0, page_label=page_label)
+        b_toks = _detect_band_tokens(bot_strip, b_y0, page_label=page_label)
         return (
             {"top": t_toks, "bottom": b_toks, "box_M": box_M, "ow": ow, "oh": oh, "bot_y0": b_y0},
             (top_strip, bot_strip),
