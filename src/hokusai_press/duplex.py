@@ -526,7 +526,7 @@ def measure_residual_skew_independent(
 def apply_duplex_skew_exceptions(
     pages: list[PageParams],
     pairing: DuplexPairing,
-    load_image_fn: Callable[[int], np.ndarray],
+    load_image_fn: Callable[[int], Optional[np.ndarray]],
     threshold_deg: float = SKEW_PAIR_DIFF_DEG,
     min_diff_deg: float = SKEW_INDEP_MIN_DIFF_DEG,
     max_residual_deg: float = SKEW_INDEP_MAX_RESIDUAL_DEG,
@@ -566,6 +566,8 @@ def apply_duplex_skew_exceptions(
             (pa, pb, img_a, rot_a, ang_a, -ang_b),
             (pb, pa, img_b, rot_b, ang_b, -ang_a),
         ):
+            if img is None:
+                continue  # a partial run may have only the stored partner angle
             res_curr = measure_residual_skew_independent(img, old_ang, rot, **shadow_options)
             res_cand = measure_residual_skew_independent(img, cand_ang, rot, **shadow_options)
             if res_curr is None or res_cand is None:

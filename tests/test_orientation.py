@@ -94,6 +94,36 @@ def test_layout_score_tells_upright_from_upside_down_tategaki():
     assert up > 0 > orientation.layout_score(flipped)
 
 
+def test_folio_in_book_margin_overrides_sideways_table():
+    from hokusai_press.model import Box, Margin, PageParams
+
+    pages = {
+        i: PageParams(source=SourceRef(path="book.pdf", page_index=i),
+                      margin=Margin(content=None, nombre_box=Box(583, 921, 615, 938),
+                                    page_w=700, page_h=1000))
+        for i in range(0, 20, 2) if i != 10
+    }
+    upright = np.full((1000, 700), 255, dtype=np.uint8)
+    upright[925:940, 584:591] = 0
+    upright[925:940, 594:601] = 0
+    upright[925:940, 604:611] = 0
+    upright[150:850, 150:550] = 100  # dominant table area
+    position = orientation.folio_position(10, pages)
+    assert position is not None
+    assert orientation.folio_points_to_half_turn(upright[::-1, ::-1], position)
+    assert not orientation.folio_points_to_half_turn(upright, position)
+    assert not orientation.folio_points_to_half_turn(np.full_like(upright, 255), position)
+
+
+def test_plate_caption_alternate_reading_requires_japanese_text():
+    from hokusai_press.model import Box, Region, RegionKind
+
+    original = Region(RegionKind.TEXT, Box(0, 0, 80, 20), ocr_text="耳の図Y")
+    corrected = Region(RegionKind.TEXT, Box(0, 0, 80, 20), ocr_text="人間の耳")
+    assert orientation.japanese_caption_points_to_half_turn(original, corrected)
+    assert not orientation.japanese_caption_points_to_half_turn(corrected, original)
+
+
 def _bars_img(h=380, w=240, span=170):
     img = np.full((h, w, 3), 255, dtype=np.uint8)
     x1 = min(w - 16, 16 + span)

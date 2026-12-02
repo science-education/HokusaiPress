@@ -294,6 +294,22 @@ def test_skew_unmeasurable_sparse_page_is_not_changed():
     assert changes == []
 
 
+def test_skew_uses_stored_partner_angle_in_partial_run(monkeypatch):
+    from hokusai_press import duplex
+
+    pages = _make_duplex_book(n_pages=24, parity=0)
+    pairing = determine_duplex_pairing(pages)
+    pages[0].deskew = Deskew(angle_deg=-4.0, confidence=8.0)
+    pages[1].deskew = Deskew(angle_deg=0.0, confidence=1.0)
+    available = {1: np.full((100, 80, 3), 255, dtype=np.uint8)}
+    monkeypatch.setattr(duplex, "measure_residual_skew_independent",
+                        lambda image, angle, *args, **kwargs: 4.0 - angle)
+    changes = apply_duplex_skew_exceptions(pages, pairing, available.get)
+    assert [c["page_index"] for c in changes] == [1]
+    assert pages[0].deskew.angle_deg == -4.0
+    assert pages[1].deskew.angle_deg == 4.0
+
+
 def test_blank_insertion_preserves_dimensions_and_text_layer(tmp_path):
     pages = _make_duplex_book(n_pages=6, parity=1)
     # Shifted book: page 0 is title (no folio), page 1 has folio=1 (first_fn=1)

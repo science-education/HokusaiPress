@@ -10,7 +10,7 @@ params, so a corrected page is just re-rendered.
 from __future__ import annotations
 
 import os
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from functools import partial
 from time import perf_counter
@@ -203,6 +203,82 @@ def _analyze_one_page(args, stages: StageOptions) -> tuple[PageParams, np.ndarra
     everything else here works on this page's own local arrays."""
     sk, ocr_up = _prep_page(args, stages)
     return _finish_page(args, sk, ocr_up, stages)
+
+
+def _correct_half_turns(doc, originals, worker_args, norm_pages, stages, align_nombre):
+    """Use page furniture and isolated captions to check the initial OCR direction."""
+    import cv2
+    from copy import deepcopy
+    from . import nombre, orientation
+
+    by_index = {p.source.page_index: p for p in norm_pages}
+    captions = {
+        i: c for i, p in by_index.items()
+        if not p.blank and not p.source.rotate
+        and (c := orientation.plate_caption(p, below=False)) is not None
+    }
+    caption_counts = Counter(c.ocr_text for c in captions.values())
+    changes = {}
+    for i, (page, args) in enumerate(zip(doc.pages, worker_args)):
+        if page.blank:
+            continue
+        source, original, ocr_img, dpi, reoriented, *ocr_args = args
+        caption = None
+        if source.rotate in (90, 270):
+            position = orientation.folio_position(source.page_index, by_index)
+            if position is None:
+                continue
+            gray = cv2.cvtColor(original, cv2.COLOR_BGR2GRAY)
+            if not orientation.folio_points_to_half_turn(
+                _apply_deskew(gray, page.deskew.angle_deg), position
+            ):
+                continue
+        elif not source.rotate:
+            caption = captions.get(source.page_index)
+            if caption is None:
+                continue
+            text = caption.ocr_text or ""
+            if (caption.ocr_conf is None or caption.ocr_conf >= 0.88
+                    or caption_counts[text] > 1 or not orientation.mixed_japanese_caption(text)):
+                continue
+        else:
+            continue
+        rotated_source = replace(source, rotate=(source.rotate + 180) % 360)
+        rotated_args = (rotated_source, cv2.rotate(original, cv2.ROTATE_180),
+                        cv2.rotate(ocr_img, cv2.ROTATE_180), dpi,
+                        reoriented | {source.page_index}, *ocr_args)
+        rotated, image, _ = _analyze_one_page(rotated_args, stages)
+        if Flag.OCR_FAILED in rotated.flags:
+            continue
+        if caption is not None:
+            alternate = orientation.plate_caption(rotated, below=True)
+            if alternate is None or not orientation.japanese_caption_points_to_half_turn(caption, alternate):
+                continue
+            a, b = caption.box, alternate.box
+            h, w = original.shape[:2]
+            if (abs((a.x0 + a.x1 + b.x0 + b.x1) / 2 - w) > 0.06 * w
+                    or abs((a.y0 + a.y1 + b.y0 + b.y1) / 2 - h) > 0.06 * h):
+                continue
+        if page.margin and rotated.margin:
+            rotated.margin.tinted = page.margin.tinted
+        changes[source.page_index] = rotated
+        doc.pages[i], originals[i] = rotated, image
+    if not changes:
+        return None
+    # Fit the corrected scans in the existing book geometry. The reference
+    # pages can be needed by normalization and remain untouched.
+    context = [changes.get(i) or deepcopy(p) for i, p in sorted(by_index.items())]
+    nombre.infer_folio_runs(context)
+    if align_nombre:
+        margin_mod.normalize_margins(context, doc.render.output_margin_mm)
+    elif stages.output.normalize_margins:
+        margin_mod.normalize_margins_pass1(context, doc.render.output_margin_mm)
+    if stages.output.normalize_margins:
+        _apply_edge_folio_protection(context, originals_by_idx={
+            p.source.page_index: img for p, img in zip(doc.pages, originals)
+            if p.source.page_index in changes
+        })
+    return nombre.refresh_gap_warnings(context)
 
 
 def _analyze_pages_npu_pipelined(worker_args, stages: StageOptions | None = None):
@@ -636,7 +712,7 @@ def analyze_document(
             pairing = determine_duplex_pairing(norm_pages, logical_indices=slots)
         if stages.output.normalize_margins and stages.deskew and pairing.known:
             skew_changes = apply_duplex_skew_exceptions(
-                norm_pages, pairing, orig_by_idx.__getitem__,
+                norm_pages, pairing, orig_by_idx.get,
                 remove_shadows=stages.output.remove_shadows,
             )
             if skew_changes:
@@ -677,6 +753,10 @@ def analyze_document(
             doc.blank_insert_before = ins["insert_before"]
         if align_nombre:
             align_illustrated_folios(norm_pages, orig_by_idx.get)
+    if use_ocr and not keep_orientation:
+        updated_gaps = _correct_half_turns(doc, originals, worker_args, norm_pages, stages, align_nombre)
+        if updated_gaps is not None:
+            warnings = [w for w in warnings if "page(s) may be missing" not in w] + updated_gaps
     prof["nombre+normalize"] += perf_counter() - t
 
     # 6. learned page-kind override (from accumulated review decisions)
