@@ -338,6 +338,15 @@ def _text_bbox(regions):
     return Box(min(xs0), min(ys0), max(xs1), max(ys1))
 
 
+def _has_compact_glyphs(ink: np.ndarray, width: int) -> bool:
+    """Distinguish a string of compact ink components from a thin stroke."""
+    _, _, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    widths, heights = stats[1:, 2:4].T
+    compact = ((widths >= max(8, width * 0.35)) &
+               (heights >= 8) & (heights <= 3 * widths))
+    return np.count_nonzero(compact) >= 3
+
+
 def region_shadow_mask(gray: np.ndarray, regions) -> np.ndarray:
     """Boolean mask of binding/ADF shadow pixels in the left/right margins
     (outside the OCR text box, excluding figure/photo regions)."""
@@ -391,7 +400,18 @@ def region_shadow_mask(gray: np.ndarray, regions) -> np.ndarray:
         ]
         if not line_labels:
             continue
-        comp = np.isin(lbl, line_labels)
+        # Vertical dilation can join a whole column of unrecognized type.
+        # Inspect the original ink before accepting an elongated component.
+        shadows = []
+        for i in line_labels:
+            x, y, cw, ch, _ = stats[i]
+            member = lbl[y:y + ch, x:x + cw] == i
+            ink = dark[y:y + ch, ea + x:ea + x + cw] * member
+            if not _has_compact_glyphs(ink, cw):
+                shadows.append(i)
+        if not shadows:
+            continue
+        comp = np.isin(lbl, shadows)
         comp = cv2.dilate(comp.astype(np.uint8), np.ones((1, 2 * halo + 1), np.uint8)) > 0
         out[:, a:b] |= comp[:, a - ea:b - ea]
     # protect figures/photos: never whiten inside a non-text region
@@ -450,6 +470,7 @@ EDGE_LINE_MIN_H = 0.10           # a line column's ink spans >=10% of the page h
 #                                  (low is safe: only the binding line lives this far
 #                                  out -- catches a steep line's inward-drifting end)
 EDGE_LINE_MIN_COL_INK = 5        # a candidate column has at least this many ink px
+EDGE_LINE_MIN_OCCUPANCY = 0.20   # isolated print at distant heights is not a line
 EDGE_LINE_MAX_GROUP = 0.05       # safety cap: a line group is < 5% of page width
 EDGE_LINE_HALO_FRAC = 0.002      # whiten this many px BEYOND the group (penumbra)
 
@@ -476,7 +497,10 @@ def _remove_fragmented_edge_lines(img: np.ndarray) -> np.ndarray:
     line_cols = []
     for x in cols:
         ys = np.flatnonzero(binv[:, x])
-        if ys.size >= EDGE_LINE_MIN_COL_INK and (ys[-1] - ys[0]) >= EDGE_LINE_MIN_H * h:
+        if ys.size < EDGE_LINE_MIN_COL_INK:
+            continue
+        span = int(ys[-1]) - int(ys[0]) + 1
+        if span >= EDGE_LINE_MIN_H * h and ys.size >= EDGE_LINE_MIN_OCCUPANCY * span:
             line_cols.append(x)
     if not line_cols:
         return out
@@ -490,8 +514,15 @@ def _remove_fragmented_edge_lines(img: np.ndarray) -> np.ndarray:
             groups.append((a, p)); a = p = x
     groups.append((a, p))
     for a, b in groups:
-        if (b - a + 1) <= EDGE_LINE_MAX_GROUP * w:  # thin edge group => binding line
-            out[:, max(0, a - halo):min(w, b + 1 + halo)] = 255
+        width = b - a + 1
+        if width > EDGE_LINE_MAX_GROUP * w:
+            continue
+        # Include the full neighborhood of a putative shadow column. The
+        # column may cut through the center of a vertical line of type.
+        guard = max(width, 2 * halo)
+        if _has_compact_glyphs(binv[:, max(0, a - guard):min(w, b + 1 + guard)], width):
+            continue
+        out[:, max(0, a - halo):min(w, b + 1 + halo)] = 255
     return out
 
 

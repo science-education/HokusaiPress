@@ -257,6 +257,35 @@ def test_region_shadow_keeps_glyph_crossing_tight_text_boundary():
     assert (out[40:360, 285:288] == 255).all()
 
 
+def test_region_shadow_keeps_a_vertical_text_column_missed_by_ocr():
+    gray = np.full((800, 500), 255, dtype=np.uint8)
+    gray[120:220, 100:320] = 0
+    gray[:, 5:8] = 20
+    for y in range(290, 455, 22):
+        gray[y:y + 15, 465:480] = 0
+    out = remove_region_shadows(gray, [_txt(100, 120, 320, 220)])
+    assert np.array_equal(out[:, 460:], gray[:, 460:])
+    assert (out[:, 5:8] == 255).all()
+
+
+def test_fragmented_edge_cleanup_keeps_print_in_the_same_columns():
+    gray = np.full((1000, 600), 255, dtype=np.uint8)
+    gray[100:118, 563:581] = 0  # end of a text line
+    gray[900:918, 566:578] = 0  # printed folio
+    for y in range(130, 800, 30):
+        gray[y:y + 12, 12:14] = 0  # stationary scanner streak
+    out = remove_edge_shadows(gray)
+    assert np.array_equal(out[:, 550:], gray[:, 550:])
+    assert (out[:, 12:14] == 255).all()
+
+
+def test_fragmented_edge_cleanup_keeps_a_short_vertical_text_column():
+    gray = np.full((1000, 600), 255, dtype=np.uint8)
+    for y in range(200, 400, 22):
+        gray[y:y + 15, 562:579] = 0
+    assert np.array_equal(remove_edge_shadows(gray), gray)
+
+
 def test_compute_margin_keeps_text_no_region_covers():
     from hokusai_press.pipeline import compute_margin
 
