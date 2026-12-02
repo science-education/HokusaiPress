@@ -242,7 +242,13 @@ def render_page_image(
         clean = original_bgr          # no shadow removal: the page as scanned
     else:
         clean = remove_region_shadows(original_bgr, params.regions)
-        clean = remove_edge_shadows(clean)
+        margin = params.margin
+        protected = None
+        if margin and margin.nombre_box and margin.nombre_source in ("folio", "ocr", "manual"):
+            h, w = clean.shape[:2]
+            undo_deskew = cv2.getRotationMatrix2D((w / 2, h / 2), -params.deskew.angle_deg, 1.0)
+            protected = _map_box(margin.nombre_box, undo_deskew)
+        clean = remove_edge_shadows(clean, protected=protected) if protected else remove_edge_shadows(clean)
     if stages.corrected_input and out_size == clean.shape[1::-1] and not params.deskew.angle_deg:
         out = clean.copy()
     else:

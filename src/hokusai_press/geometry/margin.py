@@ -135,15 +135,15 @@ def whiten_scanner_bed(img: np.ndarray) -> np.ndarray:
     return out
 
 
-def remove_edge_shadows(img: np.ndarray) -> np.ndarray:
+def remove_edge_shadows(img: np.ndarray, *, protected: Box | None = None) -> np.ndarray:
     """Whiten dark binding/ADF shadow bands along the page edges (gray or BGR).
 
     Connected-component rule (deterministic, no ML): a single dark component that
     lives in the outer 15% of a side, runs for >= half that side, and stays thin
     is a scan shadow -> set its pixels white. Component-based (not whole-column)
     so a slanted/curved shadow is removed in full, not left as a triangular
-    remnant. A real text line is many short components, never one long bar, so
-    content is preserved. Otsu makes it catch soft gray shadows too.
+    remnant. Otsu makes it catch soft gray shadows too. The renderer can
+    protect a verified folio when it sits on a connected footer band.
 
     Used once on the original before everything (content detection, deskew,
     render) so a shadow can neither be mistaken for content nor survive into the
@@ -165,6 +165,14 @@ def remove_edge_shadows(img: np.ndarray) -> np.ndarray:
     ew, eh = w * SHADOW_EDGE_FRAC, h * SHADOW_EDGE_FRAC
     xew, xeh = w * EXTREME_EDGE_FRAC, h * EXTREME_EDGE_FRAC
     out = img.copy()
+    protected_labels = set()
+    if protected is not None:
+        x0 = max(0, int(np.floor(protected.x0)))
+        y0 = max(0, int(np.floor(protected.y0)))
+        x1 = min(w, int(np.ceil(protected.x1)))
+        y1 = min(h, int(np.ceil(protected.y1)))
+        if x0 < x1 and y0 < y1:
+            protected_labels.update(np.unique(lbl[y0:y1, x0:x1]))
     for i in range(1, n):
         x, y, cw, ch, _ = stats[i]
         v = (ch >= SHADOW_SIDE_FRAC * h and cw <= SHADOW_THIN_FRAC * w
@@ -175,7 +183,7 @@ def remove_edge_shadows(img: np.ndarray) -> np.ndarray:
               and (x <= xew or x + cw >= w - xew))
         xh = (cw >= EXTREME_SIDE_FRAC * w and ch <= EXTREME_THIN_FRAC * h
               and (y <= xeh or y + ch >= h - xeh))
-        if v or hsh or xv or xh:
+        if (v or hsh or xv or xh) and i not in protected_labels:
             out[lbl == i] = 255
     return out
 
