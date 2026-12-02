@@ -286,6 +286,19 @@ def test_fragmented_edge_cleanup_keeps_a_short_vertical_text_column():
     assert np.array_equal(remove_edge_shadows(gray), gray)
 
 
+def test_content_box_keeps_a_row_of_small_glyphs_in_the_outer_margin():
+    from hokusai_press.geometry.margin import content_ink_box
+
+    gray = np.full((1000, 600), 255, dtype=np.uint8)
+    gray[200:440, 130:470] = 0
+    gray[7:15, 75:82] = 0  # isolated edge speck
+    for x in range(275, 405, 13):
+        gray[18:26, x:x + 7] = 0
+    content = content_ink_box(gray, Deskew())
+    assert content.y0 == 18
+    assert content.x0 == 130
+
+
 def test_compute_margin_keeps_text_no_region_covers():
     from hokusai_press.pipeline import compute_margin
 

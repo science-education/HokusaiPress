@@ -590,6 +590,40 @@ TINY_AREA_FRAC = 3e-5         # a component this small is a dot ...
 ISOLATED_FRAC = 0.02          # ... and garbage when nothing else is within this
 
 
+def _marginal_text_rows(stats: np.ndarray, w: int, h: int, top: float, bottom: float) -> list[Box]:
+    """Find short horizontal runs of glyphs in the outer top or bottom band."""
+    x, y, cw, ch, area = stats[1:].T
+    edges = ((y + ch <= top) & (y < 0.06 * h)) | ((y >= bottom) & (y + ch > 0.94 * h))
+    valid = ((x > 0) & (x + cw < w) & (y > 0) & (y + ch < h)
+             & (ch >= 0.003 * h) & (ch <= 0.025 * h)
+             & (cw >= 0.18 * ch) & (cw <= 2.4 * ch) & (area >= 0.14 * cw * ch) & edges)
+    glyphs = [tuple(map(int, row)) for row in np.column_stack((x, y, x + cw, y + ch))[valid]]
+    rows = []
+    while glyphs:
+        anchor = max(glyphs, key=lambda g: g[3] - g[1])
+        height = anchor[3] - anchor[1]
+        line = sorted(g for g in glyphs if abs(g[3] - anchor[3]) <= 0.35 * height
+                      and g[3] - g[1] >= 0.55 * height)
+        line_set = set(line)
+        glyphs = [g for g in glyphs if g not in line_set]
+        breaks = [i for i in range(1, len(line)) if line[i][0] - line[i - 1][2] > 4 * height]
+        starts, ends = [0, *breaks], [*breaks, len(line)]
+        for start, end in zip(starts, ends):
+            if end - start >= 5:
+                run = line[start:end]
+                rows.append(Box(run[0][0], min(t[1] for t in run),
+                                max(t[2] for t in run), max(t[3] for t in run)))
+    return rows
+
+
+def marginal_text_lines(stats: np.ndarray, w: int, h: int, box: Box) -> list[Box]:
+    """Find isolated horizontal and vertical text just outside a content boundary."""
+    lines = _marginal_text_rows(stats, w, h, box.y0, box.y1)
+    columns = _marginal_text_rows(stats[:, [1, 0, 3, 2, 4]], h, w, box.x0, box.x1)
+    lines.extend(Box(row.y0, row.x0, row.y1, row.x1) for row in columns)
+    return lines
+
+
 def content_ink_box(img_bgr: np.ndarray, deskew: Deskew, regions=(), *, remove_shadows: bool = True) -> "Box | None":
     """Bounding box (deskewed frame) of every printed mark on the page.
 
@@ -654,6 +688,9 @@ def content_ink_box(img_bgr: np.ndarray, deskew: Deskew, regions=(), *, remove_s
             if near[b:d, a:c].any():
                 boxes.append(Box(float(a), float(b), float(c), float(d)))
     boxes += [_clip_box(r.box, w, h) for r in regions]
+    # A small running head can be made entirely of components normally treated
+    # as edge specks. A row of aligned glyphs is evidence of print.
+    boxes += marginal_text_lines(stats, w, h, Box(ez_x, ez_y, w - ez_x, h - ez_y))
     if not boxes:
         return None
     return Box(min(b.x0 for b in boxes), min(b.y0 for b in boxes),

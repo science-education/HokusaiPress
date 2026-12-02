@@ -79,6 +79,23 @@ def test_margin_fill_keeps_complete_glyph_crossing_tight_content_box():
     assert (out[150:170, 180:190] == 255).all()
 
 
+def test_rebuild_fill_keeps_a_running_head_missing_from_stored_content():
+    settings = RenderSettings(target_dpi=600, output_margin_mm=0.0)
+    img = np.full((800, 600, 3), 255, dtype=np.uint8)
+    img[150:550, 130:470] = 0
+    for x in range(275, 405, 13):
+        img[22:30, x:x + 7] = 0
+    for y in range(200, 330, 13):
+        img[y:y + 7, 568:576] = 0
+    img[8:15, 275:281] = 0  # isolated mark above the header
+    params = _params(Box(130, 150, 470, 550), dpi=600)
+    params.margin.crop = Box(0, 0, 600, 800)
+    out, _, _, _ = render_page_image(img, params, settings)
+    assert np.array_equal(out[22:30], img[22:30])
+    assert np.array_equal(out[200:330, 568:576], img[200:330, 568:576])
+    assert (out[:15] == 255).all()
+
+
 def test_remove_edge_shadows_whitens_band_keeps_content():
     img = np.full((400, 300, 3), 255, dtype=np.uint8)
     img[:, 294:300] = 0          # full-height dark bar at the right edge = shadow

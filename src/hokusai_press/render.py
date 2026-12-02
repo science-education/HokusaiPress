@@ -165,9 +165,11 @@ def _expand_fill_box_to_connected_ink(
     an antialiased glyph.  Using such a box directly as a destructive white-fill
     boundary slices the outside edge off that glyph.  Components which have any
     ink inside the box are real content, so grow the box to their full extent.
-    Disconnected scanner shadows and margin specks remain outside and are still
-    removed by the caller.
+    An isolated running head also counts as content when its glyphs form a row.
+    Disconnected scanner shadows and isolated specks remain outside.
     """
+    from .geometry.margin import marginal_text_lines
+
     h, w = image_bgr.shape[:2]
     if x0 >= x1 or y0 >= y1:
         return x0, y0, x1, y1
@@ -188,6 +190,9 @@ def _expand_fill_box_to_connected_ink(
     top = int(selected[:, cv2.CC_STAT_TOP].min())
     right = int((selected[:, cv2.CC_STAT_LEFT] + selected[:, cv2.CC_STAT_WIDTH]).max())
     bottom = int((selected[:, cv2.CC_STAT_TOP] + selected[:, cv2.CC_STAT_HEIGHT]).max())
+    for line in marginal_text_lines(stats, w, h, Box(x0, y0, x1, y1)):
+        left, top = min(left, line.x0), min(top, line.y0)
+        right, bottom = max(right, line.x1), max(bottom, line.y1)
 
     # One extra pixel protects the lighter antialias fringe around the dark
     # connected core without materially enlarging the retained margin.
