@@ -1,3 +1,5 @@
+import pytest
+
 from hokusai_press import nombre
 from hokusai_press.model import (
     Box,
@@ -355,6 +357,8 @@ def test_inverted_tab_consensus_needs_both_parities_and_rejects_outlier():
     assert _read_inverted_tabs(records, Reader([*range(1, 12), 20]), 30) == 11
     assert pages[10].page_number_source == "inverted_folio"
     assert pages[11].page_number is None
+
+
 def test_folio_token_blur_can_recover_from_opencv_error(monkeypatch):
     import cv2
     import numpy as np
@@ -369,3 +373,28 @@ def test_folio_token_blur_can_recover_from_opencv_error(monkeypatch):
 
     monkeypatch.setattr(cv2, "GaussianBlur", fail)
     np.testing.assert_array_equal(_blur_folio_token(token), expected)
+
+
+@pytest.mark.parametrize("method", ["otsu", "adaptive_gaussian"])
+def test_folio_recognizer_tensor_survives_gaussian_blur_exception(method, monkeypatch, caplog):
+    import cv2
+    import numpy as np
+    from hokusai_press.nombre_reader import _image_to_tensor
+
+    band = np.full((36, 80), 235, dtype=np.uint8)
+    band[12:25, 22:25] = 25
+    crop = band[4:32, 12:44]
+    expected = _image_to_tensor(crop, method)
+    assert expected.min() < expected.max()
+
+    def fail(gray, kernel, sigma):
+        assert gray.strides == (80, 1)
+        assert kernel == (3, 3) and sigma == 0
+        raise cv2.error("Unknown C++ exception from OpenCV code")
+
+    monkeypatch.setattr(cv2, "GaussianBlur", fail)
+    actual = _image_to_tensor(crop, method, page_label="scan.pdf p12")
+
+    np.testing.assert_array_equal(actual, expected)
+    assert f"scan.pdf p12 ({method} binarization): using NumPy for folio GaussianBlur" in caplog.text
+    assert "shape=(28, 32), dtype=uint8, strides=(80, 1)" in caplog.text
