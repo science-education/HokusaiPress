@@ -738,7 +738,11 @@ def test_workers_partial_pages_upserts_only_without_overwriting_profile(tmp_path
         st.close()
 
 
-def test_workers_one_book_fails_other_succeeds_and_merges(tmp_path, capsys, monkeypatch):
+@pytest.mark.parametrize("workers", ["1", "2"])
+@pytest.mark.parametrize("show_traceback", [False, True])
+def test_workers_one_book_fails_other_succeeds_and_merges(
+    tmp_path, capsys, monkeypatch, workers, show_traceback,
+):
     """When 1 of 2 books raises an exception in a worker, the successful book is
     still merged into the target DB, [FAIL] is printed for the broken book, and
     main returns exit code 1."""
@@ -763,11 +767,18 @@ def test_workers_one_book_fails_other_succeeds_and_merges(tmp_path, capsys, monk
 
     monkeypatch.setattr(pipeline_mod, "run", _flaky_run)
 
-    rc = main(["run", pdf_ok, pdf_bad, "--out", str(out_dir), "--db", db, "--no-ocr", "--workers", "2"])
-    out_text = capsys.readouterr().out
+    args = ["run", pdf_ok, pdf_bad, "--out", str(out_dir), "--db", db,
+            "--no-ocr", "--workers", workers]
+    if show_traceback:
+        args.append("--traceback")
+    rc = main(args)
+    captured = capsys.readouterr()
     assert rc == 1
-    assert "[FAIL] bad.pdf: corrupt scan simulation" in out_text
-    assert "[OK] good.pdf:" in out_text
+    assert "[FAIL] bad.pdf: corrupt scan simulation" in captured.out
+    assert "[OK] good.pdf:" in captured.out
+    assert ("Traceback (most recent call last):" in captured.err) == show_traceback
+    if show_traceback:
+        assert "RuntimeError: corrupt scan simulation" in captured.err
 
     st = Store(db)
     try:

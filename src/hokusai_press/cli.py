@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 import time
+import traceback
 
 from .ocr.factory import DEFAULT_OCR_ENGINE
 
@@ -347,6 +348,8 @@ def main(argv=None) -> int:
                        help="OpenVINO compiled-model cache dir (speeds up NPU reuse)")
     p_run.add_argument("--profile", action="store_true",
                        help="print per-stage timing (raster/deskew/ocr/.../render)")
+    p_run.add_argument("--traceback", action="store_true",
+                       help="print a traceback to stderr for each failed file")
     p_run.add_argument("--workers", type=int, default=1,
                        help="process this many files in parallel threads sharing "
                             "one OCR engine (overlaps CPU work with NPU inference; "
@@ -661,6 +664,8 @@ def main(argv=None) -> int:
                     except Exception as e:
                         failed += 1
                         print(f"[FAIL] {os.path.basename(src)}: {e}", flush=True)
+                        if args.traceback:
+                            traceback.print_exc()
                         if os.path.exists(wdb):
                             try:
                                 os.remove(wdb)
@@ -676,6 +681,8 @@ def main(argv=None) -> int:
                             f"temp DB kept at {wdb}",
                             flush=True,
                         )
+                        if args.traceback:
+                            traceback.print_exc()
                         continue
                     if _print_summary(summary, args.profile):
                         flagged_docs += 1
@@ -690,6 +697,8 @@ def main(argv=None) -> int:
                 except Exception as e:
                     failed += 1
                     print(f"[FAIL] {os.path.basename(src)}: {e}", flush=True)
+                    if args.traceback:
+                        traceback.print_exc()
                     continue
                 if _print_summary(summary, args.profile):
                     flagged_docs += 1

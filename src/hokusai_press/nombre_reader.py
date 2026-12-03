@@ -276,8 +276,9 @@ class _Recognizer:
         self.model_path = Path(model_path) if model_path else _default_model_path()
         self.session = _session(self.model_path)
 
-    def predict(self, image: np.ndarray, method: str | None) -> tuple[str, float]:
-        x = _image_to_tensor(image, method)
+    def predict(self, image: np.ndarray, method: str | None, *,
+                page_label: str = "") -> tuple[str, float]:
+        x = _image_to_tensor(image, method, page_label=page_label)
         logits = self.session.run(None, {"image": x})[0][0]
         probs = _softmax(logits, axis=1)
         idx = np.argmax(probs, axis=1)
@@ -301,13 +302,14 @@ def _session(model_path: Path):
     return ort.InferenceSession(str(model_path), providers=use)
 
 
-def _image_to_tensor(image: np.ndarray, method: str | None) -> np.ndarray:
+def _image_to_tensor(image: np.ndarray, method: str | None, *,
+                     page_label: str = "") -> np.ndarray:
     if image.ndim == 3:
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     else:
         gray = image
     if method:
-        gray = _binarize(gray, method)
+        gray = _binarize(gray, method, page_label=page_label)
     im = _normalize_image(gray)
     arr = im.astype(np.float32) / 255.0
     arr = (arr - 0.5) / 0.5
@@ -398,20 +400,19 @@ def _binarize_methods() -> list[str]:
     return [method]
 
 
-def _binarize(gray_or_bgr: np.ndarray, method: str) -> np.ndarray:
+def _binarize(gray_or_bgr: np.ndarray, method: str, *, page_label: str = "") -> np.ndarray:
     gray = _as_white_bg_gray(gray_or_bgr)
     if gray.size == 0:
         return gray.copy()
+    if method == "sauvola":
+        return _sauvola(gray)
+    work = _blur_folio_token(gray, f"{page_label or 'folio reader'} ({method} binarization)")
     if method == "adaptive_gaussian":
-        work = cv2.GaussianBlur(gray, (3, 3), 0)
         win = _odd_window(gray.shape, frac=0.62, minimum=15, maximum=39)
         out = cv2.adaptiveThreshold(
             work, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, win, 2
         )
         return _clean_binary(out)
-    if method == "sauvola":
-        return _sauvola(gray)
-    work = cv2.GaussianBlur(gray, (3, 3), 0)
     out = cv2.threshold(work, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
     return _clean_binary(out)
 
@@ -470,8 +471,10 @@ def _blur_folio_token(gray: np.ndarray, page_label: str = "") -> np.ndarray:
     except cv2.error as exc:
         # The native Gaussian path can throw on a small, strided token ROI.
         # Keep the same kernel and uint8 rounding without calling it again.
-        if page_label:
-            logging.getLogger(__name__).warning("%s: retrying folio blur after OpenCV error: %s", page_label, exc)
+        logging.getLogger(__name__).warning(
+            "%s: using NumPy for folio GaussianBlur (shape=%s, dtype=%s, strides=%s): %s",
+            page_label or "folio reader", gray.shape, gray.dtype, gray.strides, exc,
+        )
         padded = np.pad(gray.astype(np.uint16), 1, mode="reflect")
         horizontal = padded[:, :-2] + 2 * padded[:, 1:-1] + padded[:, 2:]
         return ((horizontal[:-2] + 2 * horizontal[1:-1] + horizontal[2:] + 8) >> 4).astype(np.uint8)
@@ -658,6 +661,7 @@ def _read_token_crop(
     *,
     expected_v: int | None = None,
     try_sauvola: bool = True,
+    page_label: str = "",
 ) -> tuple[int | None, str, float, bool]:
     """Read a candidate token crop with folio_digit.onnx.
 
@@ -684,7 +688,7 @@ def _read_token_crop(
     exp_conf = -1.0
 
     for meth in methods:
-        txt, conf = rec.predict(crop, meth)
+        txt, conf = rec.predict(crop, meth, page_label=page_label)
         v = parse_numeral(txt)
         if v is None or v <= 0 or v > max_v:
             continue
@@ -1410,6 +1414,7 @@ def localize_folios_guided(
     rec = _Recognizer(mpath)
     max_v = max(len(pages), max((p.source.page_index + 1 for p in pages), default=0)) + 50
     by_pidx_pt = {p.source.page_index: pt for p, pt in zip(pages, page_tokens)}
+    log_path = source_path or have[0].source.path
 
     def _score_cluster_sequence(cluster: dict) -> tuple[int, int | None, int]:
         items = sorted(cluster["items"], key=lambda q: q[0])
@@ -1421,7 +1426,10 @@ def localize_folios_guided(
         for idx, _, _, _, box in items:
             strip = band_grays_cache[idx][0 if band == "top" else 1]
             y_off = 0 if band == "top" else by_pidx_pt[idx].get("bot_y0", bot_y0)
-            v, _, _, _ = _read_token_crop(rec, strip, y_off, box, max_v, try_sauvola=True)
+            v, _, _, _ = _read_token_crop(
+                rec, strip, y_off, box, max_v, try_sauvola=True,
+                page_label=f"{log_path} p{idx + 1}",
+            )
             if v is not None:
                 votes[v - idx] += 1
         if not votes:
@@ -1534,17 +1542,18 @@ def localize_folios_guided(
         strip = band_grays_cache[idx][0 if band == "top" else 1]
         y_off = 0 if band == "top" else pt.get("bot_y0", bot_y0)
         expected_v = (idx + dom_off) if dom_off is not None else None
+        page_label = f"{p.source.path} p{idx + 1}"
 
         scored = []
         for dx, dy, box in cands:
             v_best, t_best, conf_best, is_seq = _read_token_crop(
                 rec, strip, y_off, box, max_v,
-                expected_v=expected_v, try_sauvola=False,
+                expected_v=expected_v, try_sauvola=False, page_label=page_label,
             )
             if expected_v is not None and not is_seq:
                 v2, t2, c2, is_seq2 = _read_token_crop(
                     rec, strip, y_off, box, max_v,
-                    expected_v=expected_v, try_sauvola=True,
+                    expected_v=expected_v, try_sauvola=True, page_label=page_label,
                 )
                 if is_seq2:
                     v_best, t_best, conf_best, is_seq = v2, t2, c2, True
