@@ -90,10 +90,19 @@ def document_ink_valley(grays) -> "int | None":
     """Robust per-document binarization valley: the median of each page's Otsu
     over an iterable of page grays. Used by the 2-pass binarization so a
     show-through page (no dark mode -> Otsu shoots high) can fall back to the
-    book's normal valley instead of a fixed floor. None if no pages."""
+    book's normal valley instead of a fixed floor. None if no pages.
+
+    Pages scanned as 1-bit (only 0 and 255) are left out: Otsu on them is 0,
+    a valley with no meaning. A book scanned all 1-bit then got valley 0, so
+    the resampled output kept only fully black pixels and strokes broke up;
+    a book mixing 1-bit and color pages also got 0, and its color pages
+    (Otsu ~100 > 0 + delta) clamped to 0 and came out blank
+    (img20260421_0004 p150-232, every 2nd). None if every page is 1-bit."""
     otsus = []
     for g in grays:
         if g is None or g.ndim != 2 or not g.size:
+            continue
+        if not np.any((g > 0) & (g < 255)):
             continue
         o, _ = cv2.threshold(g, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         otsus.append(int(o))
