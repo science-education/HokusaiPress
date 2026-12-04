@@ -168,6 +168,19 @@ def test_ink_threshold_book_valley_handles_showthrough():
     assert with_valley <= valley + 1
 
 
+def test_document_ink_valley_ignores_bilevel_pages():
+    from hokusai_press.geometry.margin import document_ink_valley
+    bilevel = np.full((200, 200), 255, dtype=np.uint8)
+    bilevel[40:160, 40:160] = 0
+    gray = np.full((200, 200), 240, dtype=np.uint8)
+    gray[40:160, 40:160] = 40
+    # all 1-bit: no meaningful valley (was 0, which broke strokes up)
+    assert document_ink_valley([bilevel] * 10) is None
+    # mixed: the 1-bit majority must not drag the valley to 0
+    v = document_ink_valley([bilevel] * 8 + [gray] * 2)
+    assert v is not None and v > 30
+
+
 def test_flag_skew_outliers_flags_large_book_relative_outlier():
     from hokusai_press.geometry.deskew import flag_skew_outliers
     # a mostly-straight book (angles ~0) with two genuinely skewed pages
