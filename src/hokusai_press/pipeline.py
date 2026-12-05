@@ -13,6 +13,7 @@ import os
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from functools import partial
+from itertools import groupby
 from time import perf_counter
 from typing import Optional
 
@@ -31,9 +32,11 @@ from .model import (
     PageKind,
     PageParams,
     ReviewStatus,
+    SourceRef,
 )
 from .ocr.factory import DEFAULT_OCR_ENGINE
 from .source import OCR_DPI
+from .spread import SpreadOptions
 from .store import Store
 
 MIN_CONTENT_AREA_FRAC = 0.12   # content smaller than this share of the page =
@@ -357,8 +360,11 @@ def analyze_document(
     stored_pages: "dict[int, PageParams] | list[PageParams] | None" = None,
     align_nombre: bool = True,
     stages: StageOptions = StageOptions(),
+    spread: SpreadOptions = SpreadOptions(),
+    spread_reference: tuple[SourceRef, ...] = (),
 ) -> AnalyzeResult:
     from .source import load_page
+    from .spread import inspect_source, split_spreads
 
     import cv2
 
@@ -392,8 +398,28 @@ def analyze_document(
     # all pages in hand; originals are retained and returned anyway, so this adds
     # no peak memory beyond the work rasters.
     t = perf_counter()
-    loaded = list(load_page(path, pages, exact_frame=True) if stages.output.corrected_input
-                  else load_page(path, pages))
+    plan = inspect_source(path, spread, exact_frame=stages.output.corrected_input)
+    if plan and stages.output.keep_text_layer:
+        raise ValueError("spread splitting requires a new text layer")
+    if pages is not None and (spread_reference or stored_pages):
+        stored = stored_pages.values() if isinstance(stored_pages, dict) else stored_pages or ()
+        refs = spread_reference or tuple(p.source for p in stored)
+        planned = ([(s.measurement.raw_index, side, list(box))
+                    for s in plan for side, box in s.pages] if plan else [])
+        for ref in refs:
+            if plan:
+                idx = ref.page_index
+                matches = idx < len(planned) and planned[idx] == (
+                    ref.source_page_index, ref.spread_side, ref.paper)
+            else:
+                matches = ref.source_page_index is None
+            if not matches:
+                raise ValueError("spread settings differ from stored pages; run the whole document")
+    frames = load_page(path, pages, exact_frame=stages.output.corrected_input,
+                       prepare_ocr=False) if plan else (
+        load_page(path, pages, exact_frame=True) if stages.output.corrected_input
+        else load_page(path, pages))
+    loaded = list(split_spreads(frames, plan) if plan else frames)
     prof["raster"] += perf_counter() - t
 
     # One page orientation per book (a uniform page size is meaningless across
@@ -409,12 +435,14 @@ def analyze_document(
         find_paper, find_paper_by_book_size, orient, pdf_page_sizes,
     )
 
-    page_sizes = pdf_page_sizes(path) if pages is not None else []
+    page_sizes = pdf_page_sizes(path) if pages is not None and not plan else []
     total_pages: int | None = (
         len(loaded) if pages is None else (len(page_sizes) if page_sizes else None)
     )
     stored_map: dict[int, PageParams] | None = None
-    if (pages is not None and stored_pages and stages.crop_paper
+    if plan:
+        total_pages = sum(len(s.pages) for s in plan)
+    elif (pages is not None and stored_pages and stages.crop_paper
             and not stages.output.corrected_input):
         cand_map = (
             dict(stored_pages)
@@ -434,7 +462,7 @@ def analyze_document(
             total_pages = len(cand_map)
 
     reoriented: set[int] = set()
-    if pages is not None and stored_map is not None:
+    if not plan and pages is not None and stored_map is not None:
         fixed = []
         for s, o, w, d in loaded:
             sp = stored_map.get(s.page_index)
@@ -449,7 +477,7 @@ def analyze_document(
                     w = orient(w, s, s.ocr_scale)
             fixed.append((s, o, w, d))
         loaded = fixed
-    else:
+    elif not plan:
         is_landscape = [o.shape[1] > o.shape[0] for (_s, o, _w, _d) in loaded]
         dominant_landscape: bool | None = None
         if pages is not None and len(page_sizes) >= 3:
@@ -780,6 +808,11 @@ def analyze_document(
         params.review_status = (
             ReviewStatus.NEEDS_REVIEW if params.flags else ReviewStatus.AUTO
         )
+    if plan:
+        # The analysis buffers may already have had shadows whitened. Pass the
+        # raw crop to the renderer, just as rebuild does with the saved ref.
+        originals = [orient(raw, replace(p.source, paper=None))
+                     for p, (_, raw, _, _) in zip(doc.pages, loaded)]
     return AnalyzeResult(document=doc, originals=originals, warnings=warnings,
                          profile=dict(prof))
 
@@ -831,6 +864,8 @@ def run(
     align_nombre: bool = True,
     stages: StageOptions = StageOptions(),
     highlighter_stroke_adjust: float = 0.0,
+    spread: SpreadOptions = SpreadOptions(),
+    spread_reference: tuple[SourceRef, ...] = (),
 ) -> dict:
     """Full batch run: analyze, persist params, render the PDF."""
     from . import learn
@@ -864,7 +899,8 @@ def run(
                               runtime=runtime, pages=pages,
                               keep_orientation=keep_orientation,
                               stored_pages=existing_pages,
-                              align_nombre=align_nombre, stages=stages)
+                              align_nombre=align_nombre, stages=stages, spread=spread,
+                              spread_reference=spread_reference)
     t = perf_counter()
     store = Store(db_path)
     try:
@@ -879,8 +915,7 @@ def run(
             if result.document.blank_insert_before or "blank_insert_before" in meta:
                 meta["blank_insert_before"] = result.document.blank_insert_before
         else:
-            # key by the TRUE pdf page index (not enumeration) so a --pages subset
-            # keeps real page numbers in the queue / UI / rebuild
+            # Keys retain the book-wide numbering in a --pages subset.
             for params in result.document.pages:
                 store.upsert_page(doc_id, params.source.page_index, params)
         meta["highlighter_stroke_adjust"] = highlighter_stroke_adjust
@@ -960,7 +995,7 @@ def rebuild(doc_id: str, source_path: str, out_pdf: str,
     """
     from .model import refuse_overwrite
     from .render import build_pdf
-    from .source import load_single
+    from .source import load_single, orient
 
     refuse_overwrite(source_path, out_pdf)
 
@@ -991,30 +1026,31 @@ def rebuild(doc_id: str, source_path: str, out_pdf: str,
             page.output_stages = replace(page.output_stages or OutputStages(),
                                          remove_highlighter=remove_highlighter)
     doc.blank_insert_before = list(doc_meta.get("blank_insert_before", []))
-    def load(p: PageParams) -> np.ndarray:
-        if p.output_stages and p.output_stages.corrected_input:
-            return load_single(source_path, p.source.page_index, exact_frame=True)[0]
-        return load_single(source_path, p.source.page_index)[0]
+
+    def frame_key(p: PageParams) -> tuple[int, bool]:
+        return p.source.raw_page_index, bool(p.output_stages and p.output_stages.corrected_input)
+
+    def load(group) -> list[np.ndarray]:
+        (index, exact_frame), refs = group
+        raw = (load_single(source_path, index, exact_frame=True)[0] if exact_frame
+               else load_single(source_path, index)[0])
+        return [orient(raw, p.source) for p in refs]
+
+    frames = [(key, list(group)) for key, group in groupby(doc.pages, frame_key)]
 
     if max_workers > 1 and len(doc.pages) > 1:
         from concurrent.futures import ThreadPoolExecutor
 
         with ThreadPoolExecutor(max_workers=max_workers) as ex:
-            originals = list(ex.map(load, doc.pages))
+            originals = [img for group in ex.map(load, frames) for img in group]
     else:
-        originals = [load(p) for p in doc.pages]
-    # every stored box (deskew, margin, OCR regions) is in the frame analyze
-    # saw: the sheet cropped from the scanner bed and turned upright (see
-    # SourceRef.paper/rotate); without this such pages render wrong.
-    from .source import orient
-
-    originals = [orient(o, p.source) for o, p in zip(originals, doc.pages)]
-    # rebuild makes a fresh Document, so the shadow-band model isn't carried in
-    # the stored per-page params -- recompute it from the originals (same
-    # document-level detector as analyze) so render applies the identical bands.
-    doc.render.shadow_bands = margin_mod.detect_shadow_bands(
-        cv2.cvtColor(o, cv2.COLOR_BGR2GRAY) if o.ndim == 3 else o for o in originals
-    )
+        originals = [img for group in map(load, frames) for img in group]
+    # Preserve legacy rebuild behavior for ordinary scans. Split pages match
+    # the per-page shadow treatment used by run on the cropped rasters.
+    if not any(p.source.spread_side for p in doc.pages):
+        doc.render.shadow_bands = margin_mod.detect_shadow_bands(
+            cv2.cvtColor(o, cv2.COLOR_BGR2GRAY) if o.ndim == 3 else o for o in originals
+        )
     doc.render.ink_valley = margin_mod.document_ink_valley(
         cv2.cvtColor(o, cv2.COLOR_BGR2GRAY) if o.ndim == 3 else o for o in originals
     )
@@ -1069,7 +1105,7 @@ def recompute_margins(store: Store, doc_id: str,
 
     def load(idx: int) -> np.ndarray:
         ref = by_index[idx]
-        return orient(load_single(ref.path, idx)[0], ref)
+        return orient(load_single(ref.path, ref.raw_page_index)[0], ref)
 
     if inserts:
         legacy = _legacy_blank_insertions(pages, determine_duplex_pairing(pages))
@@ -1091,7 +1127,7 @@ def _load_and_compute_margin(args):
     source_path, p = args
     from .source import load_single, orient
 
-    original, _ = load_single(source_path, p.source.page_index)
+    original, _ = load_single(source_path, p.source.raw_page_index)
     oriented = orient(original, p.source)
     tint_stats = margin_mod.compute_page_tint_stats(oriented)
     cleaned, mg = compute_margin(oriented, p.deskew, p.regions, p.dpi)
@@ -1116,7 +1152,7 @@ def _apply_edge_folio_protection(pages: list[PageParams],
             if img is None:
                 continue
         elif source_path is not None:
-            img, _ = load_single(source_path, p.source.page_index)
+            img, _ = load_single(source_path, p.source.raw_page_index)
             img = orient(img, p.source)
         else:
             continue
@@ -1183,7 +1219,6 @@ def _fix_oversized_paper_pages(pages: list[PageParams], source_path: str) -> Non
     detection failed or yielded a wrong-aspect/wrong-size sheet."""
     import statistics
     from . import orientation as orient_mod
-    from .model import SourceRef
     from .source import find_paper_by_book_size, load_single, orient, pdf_page_sizes
 
     normal = [
@@ -1210,7 +1245,7 @@ def _fix_oversized_paper_pages(pages: list[PageParams], source_path: str) -> Non
 
     pdf_sizes = pdf_page_sizes(source_path)
     for p in pages:
-        if not (p.margin and p.margin.page_w and p.margin.page_h):
+        if p.source.spread_side or not (p.margin and p.margin.page_w and p.margin.page_h):
             continue
         cur_w, cur_h = float(p.margin.page_w), float(p.margin.page_h)
         if med_dpi is not None and book_w_pt is not None:
@@ -1221,7 +1256,7 @@ def _fix_oversized_paper_pages(pages: list[PageParams], source_path: str) -> Non
             exp_w, exp_h = book_w_px, book_h_px
 
         # Fast pre-filter using PDF page size when available
-        idx = p.source.page_index
+        idx = p.source.raw_page_index
         if pdf_sizes and idx < len(pdf_sizes) and book_w_pt is not None:
             rw_pt, rh_pt = pdf_sizes[idx]
             if rw_pt * rh_pt < 1.4 * book_w_pt * book_h_pt:
@@ -1250,7 +1285,7 @@ def _fix_oversized_paper_pages(pages: list[PageParams], source_path: str) -> Non
             new_rot = cands[0]
 
         new_ref = SourceRef(
-            path=p.source.path, page_index=idx,
+            path=p.source.path, page_index=p.source.page_index,
             embedded_image_id=p.source.embedded_image_id,
             ocr_scale=p.source.ocr_scale,
             paper=new_paper, rotate=new_rot,
@@ -1407,7 +1442,7 @@ def recompute_shadows_and_margins(store: Store, doc_id: str, source_path: str,
     by_index = {p.source.page_index: p for p in pages}
 
     def _load_oriented(idx: int) -> np.ndarray:
-        img, _ = load_single(source_path, idx)
+        img, _ = load_single(source_path, by_index[idx].source.raw_page_index)
         return orient(img, by_index[idx].source)
 
     ins = detect_blank_insertions(pages, pairing, _load_oriented)

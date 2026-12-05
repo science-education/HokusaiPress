@@ -1,0 +1,329 @@
+"""Find book spreads and describe their halves in original raster coordinates."""
+
+from collections.abc import Iterable, Iterator
+from contextlib import closing
+from dataclasses import dataclass, replace
+from math import isfinite
+from statistics import median
+
+import cv2
+import numpy as np
+
+from .model import SourceRef
+from .source import _downscale_for_ocr, load_page, orient, pdf_page_sizes
+
+AUTO_MIN_ASPECT = 1.25
+AUTO_MIN_GUTTER_CONF = 8.0
+ANALYSIS_WIDTH = 800
+
+LoadedPage = tuple[SourceRef, np.ndarray, np.ndarray, float | None]
+
+
+@dataclass(frozen=True)
+class SpreadOptions:
+    mode: str = "never"
+    order: str = "auto"
+    keep_color_chart: bool = False
+    gutter_overlap_mm: float = 0.0
+
+    def __post_init__(self):
+        if self.mode not in ("auto", "always", "never"):
+            raise ValueError(f"invalid spread mode: {self.mode!r}")
+        if self.order not in ("auto", "rtl", "ltr"):
+            raise ValueError(f"invalid spread order: {self.order!r}")
+        if not isfinite(self.gutter_overlap_mm) or self.gutter_overlap_mm < 0:
+            raise ValueError("gutter overlap must be finite and nonnegative")
+
+
+@dataclass(frozen=True)
+class Half:
+    coverage: float
+    width: int
+    saturation: float
+    dark: float
+    box: tuple[int, int, int, int]
+    chart_patches: bool
+
+
+@dataclass(frozen=True)
+class Measurement:
+    raw_index: int
+    width: int
+    height: int
+    dpi: float | None
+    sheet: tuple[int, int, int, int]
+    gutter: float
+    confidence: float
+    vote: float | None
+    has_bed: bool
+    left: Half
+    right: Half
+
+
+@dataclass(frozen=True)
+class Spread:
+    measurement: Measurement
+    gutter: float
+    repaired: bool
+    excluded: str | None
+    reason: str | None
+    pages: tuple[tuple[str, tuple[int, int, int, int]], ...]
+
+
+def _span(valid: np.ndarray) -> tuple[int, int]:
+    indices = np.flatnonzero(valid)
+    return (int(indices[0]), int(indices[-1]) + 1) if indices.size else (0, len(valid))
+
+
+def measure(ref: SourceRef, original: np.ndarray, dpi: float | None) -> Measurement:
+    """Measure paper, fold shadow, and text direction on one reduced raster."""
+    h, w = original.shape[:2]
+    sw = min(w, ANALYSIS_WIDTH)
+    sh = max(1, round(h * sw / w))
+    image = cv2.resize(original, (sw, sh), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    mx, my = max(1, round(.015 * sw)), max(1, round(.015 * sh))
+    a, b = round(.40 * sw), round(.60 * sw)
+    def perimeter(raster):
+        channels = raster.shape[2:]
+        return np.concatenate([part.reshape((-1, *channels)) for part in
+                               (raster[:, :mx], raster[:, -mx:], raster[:my, :a],
+                                raster[:my, b:], raster[-my:, :a], raster[-my:, b:])])
+
+    edge = perimeter(gray)
+    bed = float(np.median(edge))
+    mad = 1.4826 * np.median(np.abs(edge - bed))
+    paper = float(np.percentile(gray[int(.15 * sh):max(1, int(.85 * sh)),
+                                     int(.15 * sw):max(1, int(.85 * sw))], 80))
+    has_bed = paper - bed >= 22 and mad <= 15
+    sx0, sy0, sx1, sy1 = 0, 0, sw, sh
+    bright = gray >= bed + .45 * (paper - bed)
+    saturated = np.zeros_like(gray, dtype=bool)
+    hue = saturated
+    if image.ndim == 3:
+        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+        saturated = (hsv[:, :, 1] >= 80) & (hsv[:, :, 2] >= 50)
+        hue = hsv[:, :, 0]
+        # Colored endpapers (12132165 p2-p3 and p99-p100) and dark covers
+        # (3046010 p1) may be as dark as the neutral scanner bed.
+        chroma = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)[:, :, 1:].astype(np.float32)
+        bed_chroma = np.median(perimeter(chroma), axis=0)
+        colored = np.max(np.abs(chroma - bed_chroma), axis=2) >= 8
+        if not has_bed and mad <= 15 and colored.mean() > .20:
+            bright = (gray >= bed + 12) | colored
+            has_bed = True
+        elif has_bed:
+            bright |= colored
+    if has_bed:
+        sy0, sy1 = _span(bright.mean(axis=1) >= .25)
+        sx0, sx1 = _span(bright[sy0:sy1].mean(axis=0) >= .35)
+    sheet = (round(sx0 * w / sw), round(sy0 * h / sh),
+             round(sx1 * w / sw), round(sy1 * h / sh))
+
+    def half(x0, x1):
+        rows = np.s_[sy0:sy1, x0:x1]
+        mask = bright[rows]
+        if not mask.size:
+            return Half(0.0, 0, 0.0, 0.0, sheet, False)
+        coverage = float(mask.mean()) if has_bed else 1.0
+        cols = mask.mean(axis=0) >= .35
+        left, right = _span(cols)
+        top, bottom = _span(mask.mean(axis=1) >= .25)
+        box = (round((x0 + left) * w / sw), round((sy0 + top) * h / sh),
+               round((x0 + right) * w / sw), round((sy0 + bottom) * h / sh))
+        # The narrow target in 3046010 p1 still has multiple patches stacked
+        # in the same columns. A cover or library stamp seldom has that layout.
+        patch_hues = ((0, 10), (20, 38), (40, 85), (86, 105), (106, 140), (141, 169))
+        hue_counts = sum((((hue[rows] >= lo) & (hue[rows] <= hi) & saturated[rows])
+                          .mean(axis=0) >= .025) for lo, hi in patch_hues)
+        patches = bool(np.count_nonzero(hue_counts >= 4) >= max(2, round(.006 * sw)))
+        width = int(cols.sum()) if has_bed else x1 - x0
+        return Half(coverage, width, float(saturated[rows].mean()),
+                    float((gray[rows] < 110).mean()), box, patches)
+
+    mid = .5 * (sx0 + sx1)
+    lo = max(round(sx0 + .32 * (sx1 - sx0)), a)
+    hi = min(round(sx1 - .32 * (sx1 - sx0)), b)
+    gutter, confidence = .5, 0.0
+    if hi > lo and sy1 - sy0 >= 3:
+        # Blur across the whole raster before slicing the search interval.
+        # A nearby edge of the interval must not create its own shadow.
+        band = gray[sy0:sy1].astype(np.float32)
+        smoothed = cv2.GaussianBlur(band, (7, 1), 2)
+        rim = max(1, round(.10 * len(band)))
+        profile = smoothed.mean(axis=0)
+        margins = (smoothed[:rim].mean(axis=0) + smoothed[-rim:].mean(axis=0)) / 2
+        wide = max(3, round(.06 * sw) | 1)
+
+        def valley(values):
+            return cv2.GaussianBlur(values[None, :], (wide, 1), 0)[0] - values
+
+        val_all, val_margin = valley(profile), valley(margins)
+        inner = band[rim:-rim]
+        ink = ((inner if len(inner) else band) < paper - 55).mean(axis=0)
+        # The blur spreads a printed rule into adjacent columns. Apply its
+        # penalty there too when the margins give little evidence of a fold.
+        nearby_ink = cv2.dilate(ink[None, :], np.ones((1, 7), np.uint8))[0]
+        ink = np.where(val_margin < .10 * val_all, nearby_ink, ink)
+        score = (.55 * val_all + .45 * val_margin + .60 * np.minimum(val_all, val_margin)
+                 - 140 * ink - .20 * np.abs(np.arange(sw) - mid) / (.08 * sw))
+        best = lo + int(np.argmax(score[lo:hi]))
+        gutter = best / sw
+        confidence = float(val_all[best] + val_margin[best])
+
+    dy = round(.12 * (sy1 - sy0))
+    votes = []
+    seam = round(gutter * sw)
+    for left, right in ((sx0, seam), (seam, sx1)):
+        dx = round(.10 * (right - left))
+        body = gray[sy0 + dy:sy1 - dy, left + dx:right - dx]
+        if min(body.shape) < 2:
+            continue
+        # Compare each glyph with nearby paper: the darker pages of
+        # 3035925 p4-p10 otherwise vote for the binding shadow over the text.
+        local_paper = cv2.GaussianBlur(body, (19, 19), 0).astype(np.float32)
+        ink = local_paper - body > 14
+        if ink.mean() <= .015:
+            continue
+        energy = []
+        for axis in (1, 0):
+            projection = ink.mean(axis=axis)[None, :].astype(np.float32)
+            smooth = cv2.GaussianBlur(projection, (7, 1), 1.4)
+            energy.append(float(np.square(np.diff(smooth)).mean()))
+        row, col = energy
+        if row + col > 0:
+            votes.append((col - row) / (col + row))
+    vote = median(votes) if votes else None
+    return Measurement(ref.raw_page_index, w, h, dpi, sheet, gutter, confidence,
+                       vote, bool(has_bed), half(0, sw // 2), half(sw // 2, sw))
+
+
+def is_spread_document(measurements: list[Measurement]) -> bool:
+    """Require a repeated fold shadow as well as wide source frames."""
+    wide = [m for m in measurements if m.width / m.height >= AUTO_MIN_ASPECT]
+    return bool(wide and len(wide) >= .60 * len(measurements)
+                and sum(m.has_bed for m in wide) >= .60 * len(wide)
+                and median(m.confidence for m in wide) >= AUTO_MIN_GUTTER_CONF)
+
+
+def plan_spreads(measurements: list[Measurement], options: SpreadOptions, *,
+                 ndl_stamp: bool = False) -> list[Spread]:
+    if options.mode == "never" or (options.mode == "auto" and not is_spread_document(measurements)):
+        return []
+    if not measurements:
+        return []
+    med_width = median(h.width for m in measurements for h in (m.left, m.right))
+    decisions = []
+    for i, m in enumerate(measurements):
+        excluded, reason = None, None
+        chart_side = None
+        for side, half, other in (("L", m.left, m.right), ("R", m.right, m.left)):
+            if (i < 2 or i >= len(measurements) - 2) and (
+                (half.chart_patches and not other.chart_patches and other.saturation < .06)
+                or (half.saturation >= .06 and other.saturation < .03
+                    and (half.width < .70 * med_width or half.dark >= .12))
+            ):
+                chart_side = side
+                if not options.keep_color_chart:
+                    excluded, reason = side, "color chart"
+            elif m.has_bed and half.coverage < .18 and other.coverage >= .45:
+                excluded, reason = side, "empty bed"
+        decisions.append((excluded, reason, chart_side))
+
+    pairs = [m for m, (side, _, chart) in zip(measurements, decisions) if side is None and chart is None]
+    votes = [m.vote for m in pairs if m.vote is not None]
+    order = options.order if options.order != "auto" else (
+        "rtl" if not votes or median(votes) >= 0 else "ltr")
+    floor = max(4.0, float(np.percentile([m.confidence for m in pairs], 20))) if pairs else 4.0
+    anchors = [m for m in pairs if m.confidence >= floor]
+
+    result = []
+    for m, (excluded, reason, chart_side) in zip(measurements, decisions):
+        nearest = sorted(anchors, key=lambda a: abs(a.raw_index - m.raw_index))[:9]
+        local = median(a.gutter for a in nearest) if nearest else .5
+        repaired = m.confidence < 6 or (m.confidence < 12 and abs(m.gutter - local) > .035)
+        gutter = local if repaired else m.gutter
+        w, h = m.width, m.height
+        x0, y0, x1, y1 = m.sheet
+        if x1 - x0 < 2:
+            raise ValueError(f"source page {m.raw_index + 1} is too narrow to split")
+        single = chart_side or excluded
+        if single and m.has_bed:
+            x0, y0, x1, y1 = (m.left if single == "R" else m.right).box
+            gutter = (x1 if single == "R" else x0) / w
+        inset = max(1, round(h * .005))
+        if m.has_bed:
+            x0, x1 = min(x0 + inset, x1 - 1), max(x1 - inset, x0 + 1)
+            y0, y1 = min(y0 + inset, y1 - 1), max(y1 - inset, y0 + 1)
+        safe_bottom = h
+        if ndl_stamp:
+            # The NDL download stamp is placed on the scanner bed at a fixed
+            # offset proportional to raster width: e.g. 12155404 p1 and
+            # 3046010 p1 have different heights but the same bottom band.
+            safe_bottom = max(1, h - round(.027 * w))
+            y1 = min(y1, safe_bottom)
+            y0 = min(y0, y1 - 1)
+        cut = min(x1 - 1, max(x0 + 1, round(gutter * w)))
+        dpi = m.dpi or h * .005 * 25.4
+        overlap = round(options.gutter_overlap_mm * dpi / 25.4)
+        if single:
+            book = (x0, y0, x1, y1)
+            chart = ((max(0, round(gutter * w) - overlap), 0, w, safe_bottom)
+                     if single == "R" else
+                     (0, 0, min(w, round(gutter * w) + overlap), safe_bottom))
+            if not m.has_bed:
+                book = (x0, y0, cut, y1) if single == "R" else (cut, y0, x1, y1)
+            boxes = {single: chart, ("L" if single == "R" else "R"): book}
+        else:
+            boxes = {"R": (max(x0, cut - overlap), y0, x1, y1),
+                     "L": (x0, y0, min(x1, cut + overlap), y1)}
+        sides = ("R", "L") if order == "rtl" else ("L", "R")
+        pages = tuple((side, boxes[side]) for side in sides if side != excluded)
+        result.append(Spread(m, gutter, repaired and not single, excluded, reason, pages))
+    return result
+
+
+def inspect_source(path: str, options: SpreadOptions, *, exact_frame: bool = False) -> list[Spread]:
+    """Build a whole-document plan without retaining the source rasters."""
+    if options.mode == "never":
+        return []
+    sizes = pdf_page_sizes(path)
+    if options.mode == "auto" and sizes:
+        if sum(w / h >= AUTO_MIN_ASPECT for w, h in sizes) < .60 * len(sizes):
+            return []
+    ndl_stamp = False
+    if sizes:
+        import pypdfium2 as pdfium
+
+        from .source import _PDFIUM_LOCK
+
+        with _PDFIUM_LOCK, closing(pdfium.PdfDocument(path)) as pdf:
+            metadata = pdf.get_metadata_dict()
+        ndl_stamp = "dl.ndl.go.jp/pid/" in metadata.get("Keywords", "")
+
+    # These NDL downloads wrap the pixel raster at 96 DPI for screen viewing
+    # without recording scanner resolution. A nominal 300 DPI yields a book
+    # sized PDF and avoids treating a single leaf as a poster at export.
+    measurements = [measure(ref, original, 300.0 if ndl_stamp and dpi == 96 else dpi)
+                    for ref, original, _, dpi in
+                    load_page(path, exact_frame=exact_frame, prepare_ocr=False)]
+    return plan_spreads(measurements, options, ndl_stamp=ndl_stamp)
+
+
+def split_spreads(loaded: Iterable[LoadedPage], plan: list[Spread]) -> Iterator[LoadedPage]:
+    """Expand selected frames while indexing them in the complete book's order."""
+    by_raw = {}
+    logical = 0
+    for spread in plan:
+        by_raw[spread.measurement.raw_index] = (logical, spread.pages, spread.measurement.dpi)
+        logical += len(spread.pages)
+    for ref, original, _, _ in loaded:
+        first, halves, dpi = by_raw[ref.raw_page_index]
+        for index, (side, crop) in enumerate(halves, first):
+            split_ref = replace(ref, page_index=index, source_page_index=ref.raw_page_index,
+                                spread_side=side, paper=list(crop))
+            page = orient(original, split_ref)
+            # Downsample after cropping so pixels outside the paper cannot
+            # bleed into the raster passed to the OCR engine.
+            ocr, split_ref.ocr_scale = _downscale_for_ocr(page, dpi)
+            yield split_ref, page, ocr, dpi

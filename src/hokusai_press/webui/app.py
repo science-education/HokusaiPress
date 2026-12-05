@@ -69,26 +69,28 @@ def create_app(db_path: str):
 
     # Small cache of extracted originals: a single page view fires analysis.png
     # and output.png back to back, both needing the same original. Re-extracting
-    # (a pdfium render) twice per view is wasteful and adds lock contention, so
-    # keep the few most-recent originals keyed by (path, page_index).
-    from collections import OrderedDict
+    # (a pdfium render) twice per view is wasteful. The same raw frame also
+    # serves both halves of a spread.
+    from threading import Lock
 
-    _orig_cache: "OrderedDict[tuple, object]" = OrderedDict()
-    _ORIG_CACHE_MAX = 4
+    _orig_lock = Lock()
+    _orig_key, _orig_image = None, None
 
     def _load_original(params):
         from ..source import load_single, orient
 
+        nonlocal _orig_key, _orig_image
         src = params.source
-        key = (src.path, src.page_index, tuple(src.paper or ()), src.rotate)
-        if key in _orig_cache:
-            _orig_cache.move_to_end(key)
-            return _orig_cache[key]
-        original = orient(load_single(src.path, src.page_index)[0], src)
-        _orig_cache[key] = original
-        while len(_orig_cache) > _ORIG_CACHE_MAX:
-            _orig_cache.popitem(last=False)
-        return original
+        exact = bool(src.spread_side and params.output_stages
+                     and params.output_stages.corrected_input)
+        key = (src.path, src.raw_page_index, exact)
+        with _orig_lock:
+            if key != _orig_key:
+                _orig_image = (load_single(src.path, src.raw_page_index, exact_frame=True)[0]
+                               if exact else load_single(src.path, src.raw_page_index)[0])
+                _orig_key = key
+            original = _orig_image
+        return orient(original, src)
 
     _ink_valley_cache: "dict[tuple[str, int], Optional[int]]" = {}
 
@@ -99,16 +101,10 @@ def create_app(db_path: str):
             return _ink_valley_cache[key]
         import cv2
         from ..geometry.margin import document_ink_valley
-        from ..source import load_single, orient
 
         def _grays():
             for r in rows:
-                src = r.params.source
-                ckey = (src.path, src.page_index, tuple(src.paper or ()), src.rotate)
-                if ckey in _orig_cache:
-                    img = _orig_cache[ckey]
-                else:
-                    img = orient(load_single(src.path, src.page_index)[0], src)
+                img = _load_original(r.params)
                 yield cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
 
         valley = document_ink_valley(_grays())
@@ -432,10 +428,10 @@ setMode(localStorage.getItem('hp_mode') || 'gray');   // restore last mode
             raise HTTPException(404, "page not found")
         from dataclasses import asdict
 
-        from ..model import _enc
+        from ..model import _enc, _model_fields
         import json
 
-        return json.loads(json.dumps(asdict(row.params), default=_enc))
+        return json.loads(json.dumps(asdict(row.params, dict_factory=_model_fields), default=_enc))
 
     @app.put("/api/page/{doc_id}/{page}/highlighter")
     def set_highlighter(doc_id: str, page: int, edit: HighlighterEdit):

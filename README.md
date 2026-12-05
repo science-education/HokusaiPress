@@ -140,6 +140,10 @@ OCR の切り替えは `--no-ocr` で明示します。
 | `--no-shadow-removal` | 幾何解析・OCR 前処理・描画時の影除去を省略 |
 | `--no-margin-normalize` | 余白・版面・ノンブルの整列と余白の白塗りを省略 |
 | `--no-nombre-align` | ノンブル基準の追加整列を省略し、版面基準の調整を行う |
+| `--split-spreads {auto,always,never}` | スキャンした見開きを単ページへ展開する。既定の `auto` は横長比率・スキャナ台・のどの影から冊子全体を判定する |
+| `--split-order {auto,rtl,ltr}` | 両面の順序。既定の `auto` は縦書きなら右から、横書きなら左から並べる |
+| `--keep-color-chart` | 見開き分割時に表紙の隣のカラーチャートも出力する |
+| `--gutter-overlap-mm FLOAT` | 分割時にのどを越えて相手ページ側を含める幅。既定は `0.0` mm |
 | `--no-folio-reader` | ノンブル専用の認識を省略。本文 OCR のノンブル情報は使用可能 |
 | `--no-blank-insert` | 両面スキャンで欠落した白紙の補いを省略 |
 | `--no-blank-cleanup` | OCR 結果に基づく既存白紙の全面白塗りを省略 |
@@ -150,6 +154,9 @@ OCR の切り替えは `--no-ocr` で明示します。
 | `--no-ocr` | 本文 OCR を省略。ノンブル専用の認識も省くには `--no-folio-reader` を併用 |
 | `--no-text-layer` | OCR の結果を解析に使い、出力 PDF の検索用文字層を省略 |
 | `--keep-text-layer` | 元 PDF の文字・座標を使う。`--corrected-input --no-ocr` が必要 |
+
+見開きを分割するときも `run --pages` は原本PDFのコマ番号で指定します。
+分割後の左右・順序・切り抜き位置を DB に保存し、`rebuild` で再利用します。
 
 `--keep-text-layer` と `--no-text-layer` は排他です。階調レイヤーと微小黒点除去は
 二値ページに適用されます。余白正規化を省略すると、両面ペアによる傾きの再補正に

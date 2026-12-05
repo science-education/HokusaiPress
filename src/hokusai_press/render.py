@@ -239,6 +239,10 @@ def render_page_image(
     stages = params.output_stages or OutputStages()
     keep_page = settings.margin_mode == "none" or not stages.normalize_margins
     tinted = bool(params.margin and getattr(params.margin, "tinted", False))
+    if params.source.spread_side and stages.remove_shadows and settings.margin_mode != "none":
+        # Analysis uses this pass even on tinted paper. Apply it to the saved
+        # crop here so run and rebuild start with the same pixels.
+        original_bgr = remove_region_shadows(original_bgr, params.regions)
     if settings.margin_mode == "none" or not stages.remove_shadows or tinted:
         clean = original_bgr          # no shadow removal: the page as scanned
     else:
@@ -591,6 +595,7 @@ def render_output_preview(
 
 def _page_render_settings(params: PageParams, settings: RenderSettings) -> RenderSettings:
     if (params.output_stages and params.output_stages.corrected_input
+            and params.source.spread_side is None
             and params.dpi and params.source.path.lower().endswith(".pdf")):
         return replace(settings, target_dpi=params.dpi)
     return settings
@@ -686,7 +691,8 @@ def build_pdf(
         builder.add_encoded_page(encoded)
         page_sources.append(
             (params.source.page_index, stages.keep_text_layer)
-            if stages.corrected_input and document.source_path.lower().endswith(".pdf")
+            if (stages.corrected_input and params.source.spread_side is None
+                and document.source_path.lower().endswith(".pdf"))
             else None
         )
     if any(info is not None for info in page_sources):

@@ -1313,7 +1313,7 @@ def localize_folios_guided(
         if originals is not None:
             orig = originals[i]
         else:
-            orig = _extract_page_bgr_fast(_get_thread_pdf(), p.source.page_index, source_path, p)
+            orig = _extract_page_bgr_fast(_get_thread_pdf(), p.source.raw_page_index, source_path, p)
         gray_orig = cv2.cvtColor(orig, cv2.COLOR_BGR2GRAY) if orig.ndim == 3 else orig
         gray_clean = remove_edge_shadows(gray_orig)
         M, (ow, oh), _ = compose_transform(orig.shape, p, settings)
