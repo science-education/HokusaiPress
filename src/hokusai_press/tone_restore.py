@@ -40,9 +40,9 @@ _LOSS_BLACK_DELTA: float = 26.0
 
 _CORE_PAPER_MARGIN: float = 13.0
 _OFFWHITE_SCAN_MIN: float = 225.0
-_OFFWHITE_SCAN_MAX: float = 246.0
+_OFFWHITE_SCAN_MAX: float = 250.0
 _OFFWHITE_PAPER_MARGIN: float = 40.0
-_OFFWHITE_YELLOW_RB_MIN: float = 8.0
+_OFFWHITE_YELLOW_RB_MIN: float = 10.0
 _WHITE_FILL_MIN: int = 253
 
 _MIN_AREA_PX: int = 120
@@ -429,6 +429,14 @@ def _find_tone_candidates(
             or area < _HOLLOW_FRAME_AREA_FRAC * sil_area
         ) and (w * h > page_area * _SILHOUETTE_BBOX_FRAC):
             silhouette = label.astype(np.uint8)
+
+        if is_offwhite_paper:
+            # On yellowed paper, dense small text (e.g. footnote columns) can blur
+            # into a connected component whose filled silhouette is mostly bare
+            # paper.  Reject candidates whose median brightness stays close to paper.
+            sil_vals = original_gray[patch][silhouette > 0]
+            if sil_vals.size > 0 and float(np.median(sil_vals)) >= paper - 26.0:
+                continue
 
         chosen[patch] |= silhouette
         rows.append((x, y, w, h, area, stable, changed, strips))
