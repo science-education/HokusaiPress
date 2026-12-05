@@ -39,6 +39,11 @@ _LOSS_BLACK_MAX: float = 42.0
 _LOSS_BLACK_DELTA: float = 26.0
 
 _CORE_PAPER_MARGIN: float = 13.0
+_OFFWHITE_SCAN_MIN: float = 225.0
+_OFFWHITE_SCAN_MAX: float = 246.0
+_OFFWHITE_PAPER_MARGIN: float = 40.0
+_OFFWHITE_YELLOW_RB_MIN: float = 8.0
+_WHITE_FILL_MIN: int = 253
 
 _MIN_AREA_PX: int = 120
 _MIN_AREA_FRAC: float = 0.00014
@@ -258,6 +263,7 @@ def _find_tone_candidates(
     original_gray: np.ndarray,
     current_gray: np.ndarray,
     body: list[tuple[tuple[int, int, int, int], bool]],
+    original_bgr: np.ndarray | None = None,
 ) -> tuple[np.ndarray, list[tuple[int, int, int, int, int, int, int, int]], np.ndarray]:
     """Detect connected diagram components where continuous tone was lost."""
     height, width = original_gray.shape
@@ -266,19 +272,54 @@ def _find_tone_candidates(
         int(_INTERIOR_Y0 * height):int(_INTERIOR_Y1 * height),
         int(_INTERIOR_X0 * width):int(_INTERIOR_X1 * width),
     ]
-    paper = float(np.percentile(original_gray[interior], _PAPER_PERCENTILE)) if interior[0].stop > interior[0].start and interior[1].stop > interior[1].start else float(np.percentile(original_gray, _PAPER_PERCENTILE))
+    interior_px = (
+        original_gray[interior]
+        if interior[0].stop > interior[0].start and interior[1].stop > interior[1].start
+        else original_gray
+    )
+    paper = float(np.percentile(interior_px, _PAPER_PERCENTILE))
+    # Margin normalization fills outer margins with pure white (255). On yellowed
+    # or off-white paper, this pulls the 94th percentile to 255 so the content-box
+    # paper looks like a midtone fill. Measure the actual scanned paper level
+    # excluding white-fill pixels; white-paper books (>= 246) take the exact
+    # original path unchanged.
+    scan_px = interior_px[interior_px < _WHITE_FILL_MIN]
+    is_offwhite_paper = False
+    if scan_px.size >= max(500, int(0.005 * interior_px.size)):
+        scan_paper = float(np.percentile(scan_px, _PAPER_PERCENTILE))
+        if _OFFWHITE_SCAN_MIN <= scan_paper < _OFFWHITE_SCAN_MAX:
+            if original_bgr is not None and original_bgr.ndim == 3 and original_bgr.shape[2] >= 3:
+                int_bgr = (
+                    original_bgr[interior]
+                    if interior[0].stop > interior[0].start and interior[1].stop > interior[1].start
+                    else original_bgr
+                )
+                paper_mask = (interior_px >= 200) & (interior_px < _WHITE_FILL_MIN)
+                if int(paper_mask.sum()) >= 500:
+                    pts = int_bgr[paper_mask]
+                    rb_diff = float(np.median(pts[:, 2].astype(np.float32) - pts[:, 0].astype(np.float32)))
+                    if rb_diff >= _OFFWHITE_YELLOW_RB_MIN:
+                        is_offwhite_paper = True
+                        paper = min(paper, scan_paper)
+            else:
+                is_offwhite_paper = True
+                paper = min(paper, scan_paper)
+
+    mid_margin = _OFFWHITE_PAPER_MARGIN if is_offwhite_paper else _MID_PAPER_MARGIN
+    core_margin = _OFFWHITE_PAPER_MARGIN if is_offwhite_paper else _CORE_PAPER_MARGIN
+
     source = original_gray.astype(np.float32)
     local = cv2.boxFilter(source, -1, (5, 5))
     std = np.sqrt(np.maximum(0.0, cv2.boxFilter(source * source, -1, (5, 5)) - local * local))
     final = cv2.boxFilter(current_gray.astype(np.float32), -1, (3, 3))
 
-    mid = (local >= _MID_MIN_LOCAL) & (local <= paper - _MID_PAPER_MARGIN) & (std <= _MID_MAX_STD)
+    mid = (local >= _MID_MIN_LOCAL) & (local <= paper - mid_margin) & (std <= _MID_MAX_STD)
     loss = mid & (
         ((final >= paper - _LOSS_WHITE_MARGIN) & (final - local >= _LOSS_WHITE_DELTA))
         | ((final <= _LOSS_BLACK_MAX) & (local - final >= _LOSS_BLACK_DELTA))
     )
 
-    core = cv2.GaussianBlur(source, (3, 3), 0.65) < (paper - _CORE_PAPER_MARGIN)
+    core = cv2.GaussianBlur(source, (3, 3), 0.65) < (paper - core_margin)
     core8 = cv2.morphologyEx(core.astype(np.uint8), cv2.MORPH_CLOSE, _ellipse(1))
     count, labels, stats, _ = cv2.connectedComponentsWithStats(core8)
 
@@ -348,7 +389,7 @@ def _find_tone_candidates(
             is_solid_tone and area < _FULLPAGE_SOLID_MAX_AREA_FRAC * page_area and changed >= _FULLPAGE_SOLID_MIN_CHANGED
         ):
             continue
-        if at_border and not is_solid_tone:
+        if at_border and (is_offwhite_paper or not is_solid_tone):
             continue
 
         is_solid_small_label = (
@@ -637,12 +678,14 @@ def detect_tone_restore(
     if aw != w or ah != h:
         src_gray = cv2.resize(src_gray_full, (aw, ah), interpolation=cv2.INTER_AREA)
         cur_gray = cv2.resize(cur_gray_full, (aw, ah), interpolation=cv2.INTER_AREA)
+        src_bgr = cv2.resize(out_bgr, (aw, ah), interpolation=cv2.INTER_AREA) if out_bgr.ndim == 3 else None
     else:
         src_gray = src_gray_full
         cur_gray = cur_gray_full
+        src_bgr = out_bgr if out_bgr.ndim == 3 else None
 
     body = extract_body_lines(lines, aw / float(w), ah / float(h), aw, ah)
-    mask, zones, loss = _find_tone_candidates(src_gray, cur_gray, body)
+    mask, zones, loss = _find_tone_candidates(src_gray, cur_gray, body, original_bgr=src_bgr)
     if not zones:
         return ToneRestoreResult(loss_before=int(loss.sum()), loss_after=int(loss.sum()), reason="no_candidates")
 

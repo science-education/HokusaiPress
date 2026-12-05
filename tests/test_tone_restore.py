@@ -462,3 +462,71 @@ def test_photo_box_overlapping_tone_candidate_is_not_overwritten():
     assert np.array_equal(canvas[py0:py1, px0:px1], out_bgr[py0:py1, px0:px1])
     # Outer gray frame is still restored
     assert 175 <= float(np.median(canvas[185:210, 120:580, 0])) <= 225
+
+
+def test_yellowed_aged_paper_does_not_emit_color_layer(tmp_path):
+    """Aged/yellowed paper with margin fill and shading must not trigger tone_restore."""
+    import pikepdf
+    from hokusai_press.model import Margin
+
+    w, h = 700, 1000
+    # Simulate yellowed paper (BGR ~ (198, 226, 238), gray ~ 227) with uneven illumination
+    # ranging from ~240 near the top to ~218 in the lower-middle.
+    y_grad = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+    img = np.zeros((h, w, 3), dtype=np.float32)
+    img[:, :, 0] = 212.0 - 22.0 * y_grad
+    img[:, :, 1] = 238.0 - 20.0 * y_grad
+    img[:, :, 2] = 246.0 - 16.0 * y_grad
+    img_u8 = np.clip(img, 0, 255).astype(np.uint8)
+    regions = _add_horizontal_body_lines(img_u8, 180, 820)
+
+    params = _make_params(w, h, regions=regions)
+    params.margin = Margin(
+        content=Box(70, 100, 630, 900),
+        confidence=1.0,
+        page_w=float(w),
+        page_h=float(h),
+        target_w=float(w),
+        target_h=float(h),
+        bg_tint_frac=0.99,
+        tinted=False,
+    )
+    settings = RenderSettings(target_dpi=144, output_margin_mm=0.0)
+    out_bgr, lines, mode, photo_boxes = render_page_image(img_u8, params, settings)
+    assert mode == "bw"
+    _, _, tone_alpha, canvas, restore = _prepare_bilevel_layers(
+        out_bgr, params, settings, lines, photo_boxes, img_u8.shape
+    )
+    assert restore.adopted is False
+    assert tone_alpha is None
+    assert set(np.unique(canvas).tolist()).issubset({0, 255})
+
+    out_pdf = tmp_path / "yellowed.pdf"
+    doc = Document(source_path="yellowed.pdf", pages=[params], render=settings)
+    build_pdf(doc, [img_u8], str(out_pdf))
+    with pikepdf.open(str(out_pdf)) as pdf:
+        xobjs = pdf.pages[0].get("/Resources", {}).get("/XObject", {})
+        for v in xobjs.values():
+            if v.get("/Subtype") == "/Form":
+                for fv in v.get("/Resources", {}).get("/XObject", {}).values():
+                    assert "RGB" not in str(fv.get("/ColorSpace", ""))
+
+
+def test_white_paper_tint_panel_still_restored():
+    """White-paper pages with a midtone tint panel still restore the panel as before."""
+    w, h = 700, 1000
+    img = np.full((h, w, 3), 255, dtype=np.uint8)
+    # Soft gray tint panel (gray=200) on white paper (255)
+    img[180:300, 100:600] = 200
+    regions = _add_horizontal_body_lines(img, 360, 860)
+
+    params = _make_params(w, h, regions=regions)
+    settings = RenderSettings(target_dpi=144, output_margin_mm=0.0)
+    out_bgr, lines, _, photo_boxes = render_page_image(img, params, settings)
+    _, _, tone_alpha, canvas, restore = _prepare_bilevel_layers(
+        out_bgr, params, settings, lines, photo_boxes, img.shape
+    )
+    assert restore.adopted is True
+    assert tone_alpha is not None
+    assert 185 <= float(np.median(canvas[200:280, 150:550, 0])) <= 215
+
