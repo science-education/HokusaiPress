@@ -75,7 +75,7 @@ class SourceRef:
     """Where a page's original pixels come from."""
 
     path: str                       # source file (PDF or image)
-    page_index: int = 0             # 0-based page within a PDF
+    page_index: int = 0             # 0-based logical page / store key
     embedded_image_id: Optional[str] = None  # pikepdf XObject key, if extracted
     ocr_scale: float = 1.0          # original_px = ocr_px / ocr_scale
     # How the raw page image becomes the page the rest of the pipeline sees
@@ -85,6 +85,12 @@ class SourceRef:
     # by `rotate` degrees (0/90/180/270), for a page stored sideways.
     paper: Optional[list] = None
     rotate: int = 0
+    source_page_index: Optional[int] = None
+    spread_side: Optional[str] = None
+
+    @property
+    def raw_page_index(self) -> int:
+        return self.page_index if self.source_page_index is None else self.source_page_index
 
 
 @dataclass
@@ -268,11 +274,18 @@ class Document:
 
     # --- serialization: the whole document state is a single JSON blob ---
     def to_json(self) -> str:
-        return json.dumps(asdict(self), ensure_ascii=False, indent=2, default=_enc)
+        return json.dumps(asdict(self, dict_factory=_model_fields), ensure_ascii=False,
+                          indent=2, default=_enc)
 
     @staticmethod
     def from_json(text: str) -> "Document":
         return _decode_document(json.loads(text))
+
+
+def _model_fields(fields):
+    """Keep the serialized payload of an unsplit page backward-compatible."""
+    return {key: value for key, value in fields
+            if value is not None or key not in ("source_page_index", "spread_side")}
 
 
 def _enc(obj):

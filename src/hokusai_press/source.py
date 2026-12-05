@@ -95,7 +95,8 @@ def pdf_page_sizes(path: str) -> list[tuple[float, float]]:
 
 
 def load_page(
-    path: str, pages: "set[int] | None" = None, *, exact_frame: bool = False
+    path: str, pages: "set[int] | None" = None, *, exact_frame: bool = False,
+    prepare_ocr: bool = True,
 ) -> Iterator[tuple[SourceRef, np.ndarray, np.ndarray, float | None]]:
     """Yield (SourceRef, original_bgr, ocr_bgr, dpi) for each page.
 
@@ -110,7 +111,7 @@ def load_page(
             return
         img = _imread_unicode(path)
         dpi = _read_image_dpi(path)
-        ocr, scale = _downscale_for_ocr(img, dpi)
+        ocr, scale = _downscale_for_ocr(img, dpi) if prepare_ocr else (img, 1.0)
         yield SourceRef(path=path, ocr_scale=scale), img, ocr, dpi
         return
 
@@ -126,7 +127,7 @@ def load_page(
             # extract under the lock; downscale (pure numpy) outside it
             with _PDFIUM_LOCK:
                 original, dpi, img_id = _extract_original(doc[i], doc, i, exact_frame=exact_frame)
-            ocr, scale = _downscale_for_ocr(original, dpi)
+            ocr, scale = _downscale_for_ocr(original, dpi) if prepare_ocr else (original, 1.0)
             yield (
                 SourceRef(path=path, page_index=i, embedded_image_id=img_id,
                           ocr_scale=scale),
@@ -632,5 +633,5 @@ def orient(img: np.ndarray, ref: SourceRef, scale: float = 1.0) -> np.ndarray:
 
 def load_oriented(ref: SourceRef) -> np.ndarray:
     """The page image as analyzed: raw extraction + orient()."""
-    original, _ = load_single(ref.path, ref.page_index)
+    original, _ = load_single(ref.path, ref.raw_page_index)
     return orient(original, ref)

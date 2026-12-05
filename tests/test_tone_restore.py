@@ -462,3 +462,122 @@ def test_photo_box_overlapping_tone_candidate_is_not_overwritten():
     assert np.array_equal(canvas[py0:py1, px0:px1], out_bgr[py0:py1, px0:px1])
     # Outer gray frame is still restored
     assert 175 <= float(np.median(canvas[185:210, 120:580, 0])) <= 225
+
+
+def test_yellowed_aged_paper_does_not_emit_color_layer(tmp_path):
+    """Aged/yellowed paper with margin fill and shading must not trigger tone_restore."""
+    import pikepdf
+    from hokusai_press.model import Margin
+
+    w, h = 700, 1000
+    # Simulate yellowed paper (BGR ~ (198, 226, 238), gray ~ 227) with uneven illumination
+    # ranging from ~240 near the top to ~218 in the lower-middle.
+    y_grad = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+    img = np.zeros((h, w, 3), dtype=np.float32)
+    img[:, :, 0] = 212.0 - 22.0 * y_grad
+    img[:, :, 1] = 238.0 - 20.0 * y_grad
+    img[:, :, 2] = 246.0 - 16.0 * y_grad
+    img_u8 = np.clip(img, 0, 255).astype(np.uint8)
+    regions = _add_horizontal_body_lines(img_u8, 180, 820)
+
+    params = _make_params(w, h, regions=regions)
+    params.margin = Margin(
+        content=Box(70, 100, 630, 900),
+        confidence=1.0,
+        page_w=float(w),
+        page_h=float(h),
+        target_w=float(w),
+        target_h=float(h),
+        bg_tint_frac=0.99,
+        tinted=False,
+    )
+    settings = RenderSettings(target_dpi=144, output_margin_mm=0.0)
+    out_bgr, lines, mode, photo_boxes = render_page_image(img_u8, params, settings)
+    assert mode == "bw"
+    _, _, tone_alpha, canvas, restore = _prepare_bilevel_layers(
+        out_bgr, params, settings, lines, photo_boxes, img_u8.shape
+    )
+    assert restore.adopted is False
+    assert tone_alpha is None
+    assert set(np.unique(canvas).tolist()).issubset({0, 255})
+
+    out_pdf = tmp_path / "yellowed.pdf"
+    doc = Document(source_path="yellowed.pdf", pages=[params], render=settings)
+    build_pdf(doc, [img_u8], str(out_pdf))
+    with pikepdf.open(str(out_pdf)) as pdf:
+        xobjs = pdf.pages[0].get("/Resources", {}).get("/XObject", {})
+        for v in xobjs.values():
+            if v.get("/Subtype") == "/Form":
+                for fv in v.get("/Resources", {}).get("/XObject", {}).values():
+                    assert "RGB" not in str(fv.get("/ColorSpace", ""))
+
+
+def test_white_paper_tint_panel_still_restored():
+    """White-paper pages with a midtone tint panel still restore the panel as before."""
+    w, h = 700, 1000
+    img = np.full((h, w, 3), 255, dtype=np.uint8)
+    # Soft gray tint panel (gray=200) on white paper (255)
+    img[180:300, 100:600] = 200
+    regions = _add_horizontal_body_lines(img, 360, 860)
+
+    params = _make_params(w, h, regions=regions)
+    settings = RenderSettings(target_dpi=144, output_margin_mm=0.0)
+    out_bgr, lines, _, photo_boxes = render_page_image(img, params, settings)
+    _, _, tone_alpha, canvas, restore = _prepare_bilevel_layers(
+        out_bgr, params, settings, lines, photo_boxes, img.shape
+    )
+    assert restore.adopted is True
+    assert tone_alpha is not None
+    assert 185 <= float(np.median(canvas[200:280, 150:550, 0])) <= 215
+
+
+def test_yellowed_paper_dense_small_text_does_not_emit_color_layer():
+    """Yellowed paper at 600 DPI with dense footnote-like strokes must not trigger tone_restore."""
+    from hokusai_press.model import Margin
+
+    w, h = 1400, 2000
+    img = np.full((h, w, 3), (195, 224, 238), dtype=np.uint8)
+    # Dense narrow footnote-like strokes on the right column (mirrors 12155404 p24)
+    for y in range(220, 1750, 22):
+        for x in range(900, 1220, 14):
+            img[y:y + 10, x:x + 6] = (95, 110, 120)
+
+    params = _make_params(w, h, regions=[])
+    params.margin = Margin(
+        content=Box(180, 180, 1250, 1820),
+        confidence=1.0,
+        page_w=float(w),
+        page_h=float(h),
+        target_w=float(w),
+        target_h=float(h),
+        bg_tint_frac=0.99,
+        tinted=False,
+    )
+    settings = RenderSettings(target_dpi=600, output_margin_mm=0.0)
+    out_bgr, lines, mode, photo_boxes = render_page_image(img, params, settings)
+    assert mode == "bw"
+    _, _, tone_alpha, _, restore = _prepare_bilevel_layers(
+        out_bgr, params, settings, lines, photo_boxes, img.shape
+    )
+    assert restore.adopted is False
+    assert tone_alpha is None
+
+
+def test_yellowed_sparse_title_page_is_not_blank():
+    """A sparse chapter-title page on yellowed paper must not be misclassified as blank."""
+    import cv2
+    from hokusai_press.geometry.margin import ink_threshold, remove_edge_shadows
+    from hokusai_press.pipeline import BLANK_INK_FRAC
+
+    w, h = 700, 1000
+    img = np.full((h, w, 3), (200, 226, 236), dtype=np.uint8)
+    # Three sparse vertical title columns (mimicking a chapter title page)
+    for cx, y0, y1 in [(520, 220, 620), (440, 260, 560), (360, 300, 520)]:
+        for y in range(y0, y1, 24):
+            img[y:y + 14, cx:cx + 12] = (55, 60, 65)
+
+    cleaned = remove_edge_shadows(img)
+    gg = cv2.cvtColor(cleaned, cv2.COLOR_BGR2GRAY)
+    ink_frac = float((gg <= ink_threshold(gg)).mean())
+    assert ink_frac >= BLANK_INK_FRAC
+

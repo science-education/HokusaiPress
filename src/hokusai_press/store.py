@@ -550,9 +550,9 @@ class Store:
 def _page_to_dict(params: PageParams) -> dict:
     from dataclasses import asdict
 
-    from .model import _enc
+    from .model import _enc, _model_fields
 
-    return json.loads(json.dumps(asdict(params), default=_enc))
+    return json.loads(json.dumps(asdict(params, dict_factory=_model_fields), default=_enc))
 
 
 def _row_to_page(row: sqlite3.Row) -> PageRow:

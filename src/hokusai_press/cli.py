@@ -175,6 +175,9 @@ def _run_one(payload: dict) -> dict:
         align_nombre=payload.get("align_nombre", True),
         highlighter_stroke_adjust=payload.get("highlighter_stroke_adjust", 0.0),
         **({"stages": payload["stages"]} if "stages" in payload else {}),
+        **({"spread": payload["spread"]} if "spread" in payload else {}),
+        **({"spread_reference": payload["spread_reference"]}
+           if "spread_reference" in payload else {}),
     )
     summary["tpb"] = time.perf_counter() - t0
     if payload.get("image_only"):
@@ -370,6 +373,14 @@ def main(argv=None) -> int:
     p_run.add_argument("--skip-existing", action="store_true",
                        help="skip sources whose output PDF already exists "
                             "(resume an interrupted batch)")
+    p_run.add_argument("--split-spreads", choices=["auto", "always", "never"], default="auto",
+                       help="split scanned book spreads into single pages")
+    p_run.add_argument("--split-order", choices=["auto", "rtl", "ltr"], default="auto",
+                       help="reading order of the two halves of each spread")
+    p_run.add_argument("--keep-color-chart", action="store_true",
+                       help="include color-chart halves when splitting spreads")
+    p_run.add_argument("--gutter-overlap-mm", type=float, default=0.0, metavar="FLOAT",
+                       help="extend each crop across the gutter by this many millimeters")
     p_run.add_argument("--pages", default=None,
                        help="process only these pages, numbered as in the PDF "
                             "(1 = the first page), e.g. '10,53,237-238' "
@@ -628,8 +639,12 @@ def main(argv=None) -> int:
             if not sources:
                 return 0
 
+        from .spread import SpreadOptions
+
         try:
             pages_sel = _parse_pages(args.pages)
+            spread = SpreadOptions(args.split_spreads, args.split_order, args.keep_color_chart,
+                                   args.gutter_overlap_mm)
         except ValueError as e:
             print(f"error: {e}")
             return 1
@@ -650,6 +665,7 @@ def main(argv=None) -> int:
                 "keep_orientation": args.keep_orientation,
                 "align_nombre": not args.no_nombre_align,
                 "highlighter_stroke_adjust": args.highlighter_stroke_adjust,
+                **({"spread": spread} if spread != SpreadOptions() else {}),
                 **({"stages": stages} if stages != StageOptions() else {}),
             }
 
@@ -667,6 +683,17 @@ def main(argv=None) -> int:
             # Each thread writes its own temp db (no sqlite lock contention),
             # merged serially on the main thread into --db as each book succeeds.
             from concurrent.futures import ThreadPoolExecutor, as_completed
+            from .store import Store
+
+            spread_refs = {}
+            if not full_run and os.path.isfile(args.db):
+                target = Store(args.db)
+                try:
+                    for src in sources:
+                        rows = target.list_pages(os.path.basename(src))
+                        spread_refs[src] = tuple(row.params.source for row in rows)
+                finally:
+                    target.close()
 
             tmpdir = tempfile.mkdtemp(prefix="hokusai-")
             futures = {}
@@ -674,7 +701,10 @@ def main(argv=None) -> int:
                     max_workers=min(args.workers, len(sources))) as ex:
                 for k, src in enumerate(sources):
                     wdb = os.path.join(tmpdir, f"w{k}.db")
-                    fut = ex.submit(_run_one, _payload(src, wdb))
+                    payload = _payload(src, wdb)
+                    if spread_refs.get(src):
+                        payload["spread_reference"] = spread_refs[src]
+                    fut = ex.submit(_run_one, payload)
                     futures[fut] = (src, wdb)
                 for fut in as_completed(futures):
                     src, wdb = futures[fut]
