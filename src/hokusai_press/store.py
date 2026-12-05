@@ -410,13 +410,18 @@ class Store:
         When *full_run* is True (whole-book analysis), replaces each doc's pages
         via replace_doc_pages (pruning stale trailing rows) and copies the
         per-book profile tables (book, scan_profile, page_feature, region_feature).
-        When *full_run* is False (--pages subset), only upserts the processed
-        pages and leaves profile tables untouched.
+        When *full_run* is False (--pages subset), upserts the processed
+        pages and leaves profile tables untouched. The document's stroke
+        adjustment is copied in either mode when present.
         Any rows in decisions and bucket_profile present in *other* are also
         merged.
         """
         doc_ids = other.doc_ids()
         pages_by_doc = {doc: other.list_pages(doc) for doc in doc_ids}
+        stroke_adjusts = {
+            doc: other.get_doc_meta(doc).get("highlighter_stroke_adjust")
+            for doc in doc_ids
+        }
         with other._lock:
             books = other.conn.execute("SELECT * FROM book").fetchall()
             scan_profiles = other.conn.execute("SELECT * FROM scan_profile").fetchall()
@@ -435,6 +440,14 @@ class Store:
                 else:
                     for row in rows:
                         self.upsert_page(doc, row.page_index, row.params)
+                adjust = stroke_adjusts[doc]
+                if full_run and adjust is None:
+                    adjust = 0.0
+                if adjust is not None:
+                    meta = self.get_doc_meta(doc)
+                    if meta.get("highlighter_stroke_adjust") != adjust:
+                        meta["highlighter_stroke_adjust"] = adjust
+                        self.set_doc_meta(doc, meta)
 
             with self.conn:
                 if full_run:

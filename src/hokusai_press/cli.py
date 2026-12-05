@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import traceback
+from math import isfinite
 
 from .ocr.factory import DEFAULT_OCR_ENGINE
 
@@ -172,6 +173,7 @@ def _run_one(payload: dict) -> dict:
         runtime=payload["runtime"], pages=payload["pages"],
         keep_orientation=payload.get("keep_orientation", False),
         align_nombre=payload.get("align_nombre", True),
+        highlighter_stroke_adjust=payload.get("highlighter_stroke_adjust", 0.0),
         **({"stages": payload["stages"]} if "stages" in payload else {}),
     )
     summary["tpb"] = time.perf_counter() - t0
@@ -327,6 +329,10 @@ def main(argv=None) -> int:
                        help="白紙と判定したページの全面白塗りを省略")
     p_run.add_argument("--no-binarize", action="store_true",
                        help="本文の二値化を省略し、ページ全体をカラー画像として出力")
+    p_run.add_argument("--no-highlighter-removal", action="store_true",
+                       help="蛍光マーカー除去を省略")
+    p_run.add_argument("--highlighter-stroke-adjust", type=float, default=0.0, metavar="FLOAT",
+                       help="マーカー下の文字の線幅補正率（例: -0.08 で 8%% 細く）")
     p_run.add_argument("--no-tone-overlays", action="store_true",
                        help="写真・図版の階調レイヤーをすべて省略")
     p_run.add_argument("--no-tone-restore", action="store_true",
@@ -435,6 +441,10 @@ def main(argv=None) -> int:
     p_re.add_argument("--margin-mode", choices=["normalize", "none"], default="normalize",
                       help="none = keep the whole scanned page (deskew and "
                            "binarize only; no crop, margin fill or shadow removal)")
+    p_re.add_argument("--no-highlighter-removal", action="store_false",
+                      dest="remove_highlighter", default=None, help="蛍光マーカー除去を省略")
+    p_re.add_argument("--highlighter-stroke-adjust", type=float, metavar="FLOAT",
+                      help="マーカー下の文字の線幅補正率（例: -0.08 で 8%% 細く）")
     p_re.add_argument("--image-only-out", default=None,
                       help="also write the result without its text layer to this folder or file")
     p_re.add_argument("--suffix", default="",
@@ -462,6 +472,10 @@ def main(argv=None) -> int:
                             help="output PDF path, or a folder (saves <source>.pdf)")
     p_remargin.add_argument("--db", default="hokusai.db")
     p_remargin.add_argument("--output-margin-mm", type=float, default=5.0)
+    p_remargin.add_argument("--no-highlighter-removal", action="store_false",
+                            dest="remove_highlighter", default=None, help="蛍光マーカー除去を省略")
+    p_remargin.add_argument("--highlighter-stroke-adjust", type=float, metavar="FLOAT",
+                            help="蛍光マーカー下の文字の線幅補正率（例: -0.08）")
     p_remargin.add_argument("--workers", type=int, default=1,
                             help="parallelize per-page margin-recompute and "
                                  "render+encode across this many threads "
@@ -533,6 +547,9 @@ def main(argv=None) -> int:
     p_cover.add_argument("--runtime", default=None)
 
     args = parser.parse_args(argv)
+    adjust = getattr(args, "highlighter_stroke_adjust", None)
+    if adjust is not None and not isfinite(adjust):
+        parser.error("--highlighter-stroke-adjust must be finite")
 
     if args.command == "run":
         from .model import OutputStages
@@ -556,6 +573,7 @@ def main(argv=None) -> int:
                 corrected_input=args.corrected_input,
                 keep_text_layer=args.keep_text_layer,
                 insert_blanks=not args.no_blank_insert,
+                remove_highlighter=not args.no_highlighter_removal,
             ),
         )
         if (args.runtime or args.paddle_engine) == "mlx":
@@ -631,6 +649,7 @@ def main(argv=None) -> int:
                 "pages": pages_sel,
                 "keep_orientation": args.keep_orientation,
                 "align_nombre": not args.no_nombre_align,
+                "highlighter_stroke_adjust": args.highlighter_stroke_adjust,
                 **({"stages": stages} if stages != StageOptions() else {}),
             }
 
@@ -873,7 +892,9 @@ def main(argv=None) -> int:
             summary = rebuild(args.doc, args.source, out, db_path=args.db,
                               max_workers=args.workers,
                               use_processes=args.process_pool,
-                              margin_mode=args.margin_mode)
+                              margin_mode=args.margin_mode,
+                              remove_highlighter=args.remove_highlighter,
+                              highlighter_stroke_adjust=args.highlighter_stroke_adjust)
         except ValueError as e:
             print(f"error: {e}")
             return 1
@@ -923,7 +944,9 @@ def main(argv=None) -> int:
                     summary = rebuild(doc_id, src, out, db_path=args.db,
                                       max_workers=args.workers,
                                       use_processes=args.process_pool,
-                                      pages=pages_sel)
+                                      pages=pages_sel,
+                                      remove_highlighter=args.remove_highlighter,
+                                      highlighter_stroke_adjust=args.highlighter_stroke_adjust)
                 except ValueError as e:
                     print(f"error: {e}")
                     return 1

@@ -33,6 +33,7 @@ from .model import (
     ReviewStatus,
 )
 from .ocr.factory import DEFAULT_OCR_ENGINE
+from .source import OCR_DPI
 from .store import Store
 
 MIN_CONTENT_AREA_FRAC = 0.12   # content smaller than this share of the page =
@@ -162,6 +163,8 @@ def _finish_page(args, sk, ocr_up, stages: StageOptions = StageOptions()) -> tup
         text_engine=text_engine, use_ocr=use_ocr,
         layout_provider=layout_provider,
         openvino_cache_dir=openvino_cache_dir, runtime=runtime, **shadow_options,
+        remove_highlighter=stages.output.remove_highlighter,
+        ocr_dpi=(dpi or OCR_DPI) * source.ocr_scale,
     )
 
     if stages.output.corrected_input:
@@ -730,6 +733,8 @@ def analyze_document(
                             use_ocr=use_ocr, layout_provider=layout_provider,
                             openvino_cache_dir=openvino_cache_dir, runtime=runtime,
                             remove_shadows=stages.output.remove_shadows,
+                            remove_highlighter=stages.output.remove_highlighter,
+                            ocr_dpi=p.dpi or OCR_DPI,
                         )
                         p.regions = new_regs
                     old_margin = p.margin
@@ -825,6 +830,7 @@ def run(
     keep_orientation: bool = False,
     align_nombre: bool = True,
     stages: StageOptions = StageOptions(),
+    highlighter_stroke_adjust: float = 0.0,
 ) -> dict:
     """Full batch run: analyze, persist params, render the PDF."""
     from . import learn
@@ -862,26 +868,30 @@ def run(
     t = perf_counter()
     store = Store(db_path)
     try:
+        meta = store.get_doc_meta(doc_id)
+        saved_meta = dict(meta)
         if pages is None:
             store.replace_doc_pages(doc_id, result.document.pages)
             # parameter-profile features (docs/PARAM_PROFILE_PLAN.md): geometry /
             # structure / statistics only, never OCR text. Only on a full run -- a
             # --pages subset must not overwrite the whole-book profile.
             _save_profile(store, doc_id, result)
-            meta = store.get_doc_meta(doc_id)
             if result.document.blank_insert_before or "blank_insert_before" in meta:
                 meta["blank_insert_before"] = result.document.blank_insert_before
-                store.set_doc_meta(doc_id, meta)
         else:
             # key by the TRUE pdf page index (not enumeration) so a --pages subset
             # keeps real page numbers in the queue / UI / rebuild
             for params in result.document.pages:
                 store.upsert_page(doc_id, params.source.page_index, params)
+        meta["highlighter_stroke_adjust"] = highlighter_stroke_adjust
+        if meta != saved_meta:
+            store.set_doc_meta(doc_id, meta)
     finally:
         store.close()
     result.profile["db"] = perf_counter() - t
 
     t = perf_counter()
+    result.document.render.highlighter_stroke_adjust = highlighter_stroke_adjust
     build_pdf(result.document, result.originals, out_pdf)
     result.profile["render+pdf"] = perf_counter() - t
     flagged = [p.source.page_index for p in result.document.pages if p.needs_review()]
@@ -929,7 +939,8 @@ def rebuild(doc_id: str, source_path: str, out_pdf: str,
             db_path: str = "hokusai.db", max_workers: int = 1,
             use_processes: bool = False,
             pages: "set[int] | None" = None,
-            margin_mode: str = "normalize") -> dict:
+            margin_mode: str = "normalize", *, remove_highlighter: bool | None = None,
+            highlighter_stroke_adjust: float | None = None) -> dict:
     """Regenerate the PDF purely from stored (possibly corrected) parameters.
 
     margin_mode "none" renders the whole scanned page (deskew + binarize only,
@@ -971,6 +982,14 @@ def rebuild(doc_id: str, source_path: str, out_pdf: str,
     doc = Document(source_path=source_path)
     doc.render.margin_mode = margin_mode
     doc.pages = [row.params for row in rows]
+    doc.render.highlighter_stroke_adjust = (
+        doc_meta.get("highlighter_stroke_adjust", 0.0)
+        if highlighter_stroke_adjust is None else highlighter_stroke_adjust
+    )
+    if remove_highlighter is not None:
+        for page in doc.pages:
+            page.output_stages = replace(page.output_stages or OutputStages(),
+                                         remove_highlighter=remove_highlighter)
     doc.blank_insert_before = list(doc_meta.get("blank_insert_before", []))
     def load(p: PageParams) -> np.ndarray:
         if p.output_stages and p.output_stages.corrected_input:

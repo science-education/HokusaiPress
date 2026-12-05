@@ -190,6 +190,7 @@ class OutputStages:
     corrected_input: bool = False
     keep_text_layer: bool = False
     insert_blanks: bool = True
+    remove_highlighter: bool = True
 
 
 @dataclass
@@ -211,6 +212,7 @@ class PageParams:
     blank: bool = False
     page_number_source: Optional[str] = None
     output_stages: Optional[OutputStages] = None
+    highlighter_stroke_adjust: Optional[float] = None
 
     def needs_review(self) -> bool:
         return self.review_status == ReviewStatus.NEEDS_REVIEW
@@ -251,6 +253,8 @@ class RenderSettings:
     # processing is not trusted yet; switchable later by `rebuild` because
     # every page's parameters are stored.
     margin_mode: str = "normalize"
+    highlighter_stroke_auto: bool = True
+    highlighter_stroke_adjust: float = 0.0
 
 
 @dataclass
@@ -335,6 +339,7 @@ def _decode_page(d) -> PageParams:
                                  if d.get("page_number") is not None else None),
         blank=d.get("blank", False),
         output_stages=OutputStages(**d["output_stages"]) if d.get("output_stages") else None,
+        highlighter_stroke_adjust=d.get("highlighter_stroke_adjust"),
     )
 
 

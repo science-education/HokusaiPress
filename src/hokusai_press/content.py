@@ -28,9 +28,11 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
+from .highlighter import detect_highlighter_fast, remove_highlighter_two_stage
 from .model import Box, Flag, Region, RegionKind, SourceRef
 from .ocr.base import FIGURE_LIKE_LABELS
 from .ocr.factory import DEFAULT_OCR_ENGINE
+from .source import OCR_DPI
 
 PHOTO_AREA_FRAC = 0.01      # dense residual blob larger than this = photo
 PHOTO_FILL = 0.2           # connected-component fill ratio separating photo from line art
@@ -87,6 +89,8 @@ def analyze(
     openvino_cache_dir=None,
     runtime: str | None = "paddle",
     remove_shadows: bool = True,
+    remove_highlighter: bool = True,
+    ocr_dpi: float = OCR_DPI,
 ) -> tuple[list[Region], list[Flag]]:
     from .geometry.margin import remove_edge_shadows
 
@@ -216,6 +220,13 @@ def analyze(
     # Otsu turns faint show-through into "ink" and so invents a spurious photo on
     # a blank page; the absolute-floored threshold rejects it.
     from .geometry.margin import ink_threshold
+    if remove_highlighter and detect_highlighter_fast(
+        ocr_bgr, ocr_dpi, protected_boxes=layout_boxes_px,
+    ):
+        ocr_bgr = ocr_bgr.copy()
+        remove_highlighter_two_stage(
+            ocr_bgr, ocr_dpi, protected_boxes=layout_boxes_px, auto_calibrate_stroke=False,
+        )
     gray = cv2.cvtColor(ocr_bgr, cv2.COLOR_BGR2GRAY)
     ink = (gray <= ink_threshold(gray)).astype(np.uint8)
     total_ink = int(ink.sum())
