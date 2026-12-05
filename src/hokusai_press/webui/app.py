@@ -404,7 +404,10 @@ setMode(localStorage.getItem('hp_mode') || 'gray');   // restore last mode
         row = store.get_page(doc_id, page_index)
         if row is None:
             raise HTTPException(404, "page not found")
-        settings = RenderSettings(ink_valley=_doc_ink_valley(doc_id))
+        settings = RenderSettings(
+            ink_valley=_doc_ink_valley(doc_id),
+            highlighter_stroke_adjust=store.get_doc_meta(doc_id).get("highlighter_stroke_adjust", 0.0),
+        )
         png = output_preview(_load_original(row.params), row.params, settings)
         return Response(content=png, media_type="image/png",
                         headers={"Cache-Control": "no-store"})

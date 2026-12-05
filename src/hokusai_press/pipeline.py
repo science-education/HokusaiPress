@@ -825,6 +825,7 @@ def run(
     keep_orientation: bool = False,
     align_nombre: bool = True,
     stages: StageOptions = StageOptions(),
+    highlighter_stroke_adjust: float = 0.0,
 ) -> dict:
     """Full batch run: analyze, persist params, render the PDF."""
     from . import learn
@@ -869,8 +870,12 @@ def run(
             # --pages subset must not overwrite the whole-book profile.
             _save_profile(store, doc_id, result)
             meta = store.get_doc_meta(doc_id)
+            saved_meta = dict(meta)
             if result.document.blank_insert_before or "blank_insert_before" in meta:
                 meta["blank_insert_before"] = result.document.blank_insert_before
+            if highlighter_stroke_adjust or "highlighter_stroke_adjust" in meta:
+                meta["highlighter_stroke_adjust"] = highlighter_stroke_adjust
+            if meta != saved_meta:
                 store.set_doc_meta(doc_id, meta)
         else:
             # key by the TRUE pdf page index (not enumeration) so a --pages subset
@@ -882,6 +887,7 @@ def run(
     result.profile["db"] = perf_counter() - t
 
     t = perf_counter()
+    result.document.render.highlighter_stroke_adjust = highlighter_stroke_adjust
     build_pdf(result.document, result.originals, out_pdf)
     result.profile["render+pdf"] = perf_counter() - t
     flagged = [p.source.page_index for p in result.document.pages if p.needs_review()]
@@ -929,7 +935,8 @@ def rebuild(doc_id: str, source_path: str, out_pdf: str,
             db_path: str = "hokusai.db", max_workers: int = 1,
             use_processes: bool = False,
             pages: "set[int] | None" = None,
-            margin_mode: str = "normalize") -> dict:
+            margin_mode: str = "normalize", *, remove_highlighter: bool | None = None,
+            highlighter_stroke_adjust: float | None = None) -> dict:
     """Regenerate the PDF purely from stored (possibly corrected) parameters.
 
     margin_mode "none" renders the whole scanned page (deskew + binarize only,
@@ -971,6 +978,14 @@ def rebuild(doc_id: str, source_path: str, out_pdf: str,
     doc = Document(source_path=source_path)
     doc.render.margin_mode = margin_mode
     doc.pages = [row.params for row in rows]
+    doc.render.highlighter_stroke_adjust = (
+        doc_meta.get("highlighter_stroke_adjust", 0.0)
+        if highlighter_stroke_adjust is None else highlighter_stroke_adjust
+    )
+    if remove_highlighter is not None:
+        for page in doc.pages:
+            page.output_stages = replace(page.output_stages or OutputStages(),
+                                         remove_highlighter=remove_highlighter)
     doc.blank_insert_before = list(doc_meta.get("blank_insert_before", []))
     def load(p: PageParams) -> np.ndarray:
         if p.output_stages and p.output_stages.corrected_input:

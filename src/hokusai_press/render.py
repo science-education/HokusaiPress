@@ -26,6 +26,7 @@ from dataclasses import replace
 import numpy as np
 import cv2
 
+from .highlighter import remove_highlighter_two_stage
 from .model import (
     Box,
     Document,
@@ -312,6 +313,15 @@ def render_page_image(
                 "text": r.ocr_text,
                 "direction": "h" if b.width >= b.height else "v",
             })
+
+    if stages.remove_highlighter and not tinted:
+        adjust = params.highlighter_stroke_adjust
+        remove_highlighter_two_stage(
+            out, _page_render_settings(params, settings).target_dpi,
+            protected_boxes=photo_boxes, auto_calibrate_stroke=settings.highlighter_stroke_auto,
+            stroke_adjust=settings.highlighter_stroke_adjust if adjust is None else adjust,
+            book_valley=settings.ink_valley,
+        )
 
     if not stages.tone_overlays:
         photo_boxes = []

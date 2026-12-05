@@ -417,6 +417,10 @@ class Store:
         """
         doc_ids = other.doc_ids()
         pages_by_doc = {doc: other.list_pages(doc) for doc in doc_ids}
+        stroke_adjusts = {
+            doc: other.get_doc_meta(doc).get("highlighter_stroke_adjust", 0.0)
+            for doc in doc_ids
+        } if full_run else {}
         with other._lock:
             books = other.conn.execute("SELECT * FROM book").fetchall()
             scan_profiles = other.conn.execute("SELECT * FROM scan_profile").fetchall()
@@ -432,6 +436,11 @@ class Store:
             for doc, rows in pages_by_doc.items():
                 if full_run:
                     self.replace_doc_pages(doc, [r.params for r in rows])
+                    meta = self.get_doc_meta(doc)
+                    adjust = stroke_adjusts[doc]
+                    if meta.get("highlighter_stroke_adjust", 0.0) != adjust:
+                        meta["highlighter_stroke_adjust"] = adjust
+                        self.set_doc_meta(doc, meta)
                 else:
                     for row in rows:
                         self.upsert_page(doc, row.page_index, row.params)
