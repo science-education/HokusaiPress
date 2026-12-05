@@ -472,6 +472,10 @@ def main(argv=None) -> int:
                             help="output PDF path, or a folder (saves <source>.pdf)")
     p_remargin.add_argument("--db", default="hokusai.db")
     p_remargin.add_argument("--output-margin-mm", type=float, default=5.0)
+    p_remargin.add_argument("--no-highlighter-removal", action="store_false",
+                            dest="remove_highlighter", default=None, help="蛍光マーカー除去を省略")
+    p_remargin.add_argument("--highlighter-stroke-adjust", type=float, metavar="FLOAT",
+                            help="蛍光マーカー下の文字の線幅補正率（例: -0.08）")
     p_remargin.add_argument("--workers", type=int, default=1,
                             help="parallelize per-page margin-recompute and "
                                  "render+encode across this many threads "
@@ -940,7 +944,9 @@ def main(argv=None) -> int:
                     summary = rebuild(doc_id, src, out, db_path=args.db,
                                       max_workers=args.workers,
                                       use_processes=args.process_pool,
-                                      pages=pages_sel)
+                                      pages=pages_sel,
+                                      remove_highlighter=args.remove_highlighter,
+                                      highlighter_stroke_adjust=args.highlighter_stroke_adjust)
                 except ValueError as e:
                     print(f"error: {e}")
                     return 1

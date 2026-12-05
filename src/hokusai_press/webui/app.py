@@ -17,7 +17,7 @@ hints and break FastAPI's body-model resolution.
 
 from typing import Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, FiniteFloat
 
 from ..model import DecidedBy, PageKind, ReviewStatus
 from ..store import Store
@@ -46,6 +46,10 @@ class BoxEdit(BaseModel):       # for content / nombre overrides
     x1: float
     y1: float
     decided_by: str = "human"
+
+
+class HighlighterEdit(BaseModel):
+    highlighter_stroke_adjust: Optional[FiniteFloat]
 
 
 def create_app(db_path: str):
@@ -432,6 +436,19 @@ setMode(localStorage.getItem('hp_mode') || 'gray');   // restore last mode
         import json
 
         return json.loads(json.dumps(asdict(row.params), default=_enc))
+
+    @app.put("/api/page/{doc_id}/{page}/highlighter")
+    def set_highlighter(doc_id: str, page: int, edit: HighlighterEdit):
+        page_index = _page_index(page)
+        row = store.get_page(doc_id, page_index)
+        if row is None:
+            raise HTTPException(404, "page not found")
+        row.params.highlighter_stroke_adjust = edit.highlighter_stroke_adjust
+        store.upsert_page(doc_id, page_index, row.params)
+        return {
+            "highlighter_stroke_adjust": edit.highlighter_stroke_adjust,
+            "preview_url": str(app.url_path_for("output_png", doc_id=doc_id, page=page)),
+        }
 
     @app.post("/api/page/{doc_id}/{page}/decide")
     def decide(doc_id: str, page: int, decision: Decision):

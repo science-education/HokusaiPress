@@ -54,12 +54,69 @@ def _exclude(mask: np.ndarray, boxes: Sequence[tuple], sx: float, sy: float,
 
 def _gate_seed(norm: np.ndarray, chroma: np.ndarray, mx: np.ndarray,
                gray: np.ndarray) -> np.ndarray:
-    # The blue running heads on img20260427_0010 (p3 onward) have a lower
-    # peak channel, and its pastel panels have lower chroma than the marker
-    # paper between glyphs on img20260423_0001 p11 and p31.
     blue, green, red = cv2.split(norm)
-    red_ink = (red == mx) & (np.abs(blue.astype(np.int16) - green) < chroma * 0.20)
-    return ((chroma >= 48) & (mx >= 245) & (gray >= 162) & ~red_ink).astype(np.uint8)
+    red_ink = (red == mx) & (gray < 170) & (np.abs(blue.astype(np.int16) - green) < chroma * 0.20)
+    return ((chroma >= 34) & (mx >= 220) & (gray >= 165) & ~red_ink).astype(np.uint8)
+
+
+def _exclude_color_streaks(seed: np.ndarray, chroma: np.ndarray) -> None:
+    # ADF artifacts can run down nearly the entire page at one x-coordinate
+    # (img20260421_0004 p166), even if only a few segments survive the gate.
+    streaks = np.mean(chroma >= 26, axis=0) >= 0.85
+    seed[:, streaks] = 0
+
+
+def _marker_components(
+    mask: np.ndarray, seed: np.ndarray, norm: np.ndarray, gray: np.ndarray, mm: float,
+    min_area_mm2: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Separate marker bands and marked text blocks from printed color."""
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+    accepted = np.zeros(n, dtype=bool)
+    for i, (x, y, w, h, area) in enumerate(stats[1:], 1):
+        length, thickness = max(w, h), min(w, h)
+        if (area * mm**2 < min_area_mm2 or length * mm < 5
+                or w >= mask.shape[1] * 0.95 or h >= mask.shape[0] * 0.95):
+            continue
+        roi = np.s_[y:y+h, x:x+w]
+        member = labels[roi] == i
+        dye = member & (seed[roi] != 0)
+        if np.count_nonzero(dye) < max(3, 0.04 * area):
+            continue
+        # Ink inside the band's bounding box can split the seed even after
+        # closing, especially in short annotations and multicolumn text.
+        inner = cv2.erode(cv2.dilate(member.astype(np.uint8), _SQUARE), _SQUARE)
+        ink = (gray[roi] < 140) & (inner != 0)
+        has_ink = np.count_nonzero(ink) >= 0.025 * area
+        # A periwinkle printed glyph can itself have bright pixels that
+        # bridge into short bands (img20260421_0005 p1). The dark interior of
+        # its blue glyphs also differs from black text beneath a marker.
+        ink_colors = norm[roi][ink]
+        dark_ink = np.count_nonzero(np.max(ink_colors, axis=1) < 170)
+        if dark_ink < max(2, 0.025 * area):
+            blue, green, red = norm[roi][dye].astype(np.int16).T
+            blue_range = blue - np.minimum(green, red)
+            periwinkle = ((blue > green) & (blue > red)
+                          & (np.abs(green - red) < 0.24 * blue_range))
+            if np.mean(periwinkle) >= 0.5:
+                continue
+        if thickness * mm >= 7:
+            # Broad fields need text and uneven edges. A solid rectangular
+            # rule or panel can contain dark print but has straight borders.
+            edge_fill = min(member[0].mean(), member[-1].mean(),
+                            member[:, 0].mean(), member[:, -1].mean())
+            if not has_ink or edge_fill >= 0.80:
+                continue
+            if thickness * mm >= 12 and length < 1.35 * thickness:
+                # The scan of img20260423_0001 p78 includes an opaque,
+                # rotated label at the edge of the page.
+                _, (rw, rh), _ = cv2.minAreaRect(cv2.findNonZero(member.astype(np.uint8)))
+                if area >= 0.80 * (rw + 1) * (rh + 1):
+                    continue
+        elif length < 2 * thickness and not has_ink:
+            continue
+        accepted[i] = True
+    return labels, stats, accepted
 
 
 def _fast_gate(bgr: np.ndarray, dpi: float, protected_boxes: Sequence[tuple]) -> np.ndarray | None:
@@ -75,6 +132,10 @@ def _fast_gate(bgr: np.ndarray, dpi: float, protected_boxes: Sequence[tuple]) ->
         return None
     permitted = np.ones(sub.shape[:2], np.uint8)
     _exclude(permitted, protected_boxes, 1 / stride, 1 / stride, x // stride, y // stride)
+    return _gate_sample(sub, permitted, 25.4 * stride / dpi)
+
+
+def _gate_sample(sub: np.ndarray, permitted: np.ndarray, mm: float) -> np.ndarray | None:
     mx, mn = _extrema(sub)
     neutral = sub[(mx >= 210) & (mx - mn <= 22) & (permitted != 0)]
     if not neutral.size:
@@ -89,7 +150,6 @@ def _fast_gate(bgr: np.ndarray, dpi: float, protected_boxes: Sequence[tuple]) ->
     # Color editions can carry both pale panels and bright colored labels
     # (img20260427_0010 p20, p175, p207). A page-wide chromatic running
     # head is a cue to retain the printed palette, including those labels.
-    mm = 25.4 * stride / dpi
     top = chroma[:max(1, round(chroma.shape[0] * 0.12))]
     wide_rows = np.mean(top >= 26, axis=1) >= 0.72
     row_count = max(1, ceil(1.5 / mm))
@@ -100,18 +160,14 @@ def _fast_gate(bgr: np.ndarray, dpi: float, protected_boxes: Sequence[tuple]) ->
         return None
     gray = cv2.cvtColor(norm, cv2.COLOR_BGR2GRAY)
     seed = _gate_seed(norm, chroma, mx, gray) & permitted
+    _exclude_color_streaks(seed, chroma)
     if not cv2.countNonZero(seed):
         return None
     bands = cv2.morphologyEx(seed, cv2.MORPH_CLOSE, _SQUARE)
     bands = cv2.morphologyEx(bands, cv2.MORPH_OPEN, _SQUARE) & permitted
     if np.count_nonzero(bands) * mm**2 >= 1.5:
-        _, _, stats, _ = cv2.connectedComponentsWithStats(bands)
-        wd, ht, area = stats[1:, 2:5].T
-        length, thickness = np.maximum(wd, ht), np.minimum(wd, ht)
-        panels = (thickness * mm >= 7) & (area >= 0.75 * wd * ht)
-        if np.any((area * mm**2 >= 1.5) & (length * mm >= 5)
-                  & (length >= 2 * thickness) & ~panels
-                  & (wd < bands.shape[1] * 0.95) & (ht < bands.shape[0] * 0.95)):
+        _, _, accepted = _marker_components(bands, seed, norm, gray, mm, 1.5)
+        if np.any(accepted):
             return paper
     return None
 
@@ -125,29 +181,25 @@ def detect_highlighter_fast(bgr: np.ndarray, dpi: float, *,
 def _find_ribbons(norm: np.ndarray, ppm: float, protected_boxes: Sequence[tuple],
                   sx: float, sy: float) -> tuple[np.ndarray, np.ndarray]:
     mx, mn = norm.max(axis=2), norm.min(axis=2)
+    chroma = mx - mn
     gray = cv2.cvtColor(norm, cv2.COLOR_BGR2GRAY)
-    strong = ((mx - mn >= 32) & (mx >= 215) & (gray >= 165)).astype(np.uint8)
+    strong = ((chroma >= 32) & (mx >= 215) & (gray >= 165)).astype(np.uint8)
+    _exclude_color_streaks(strong, chroma)
     _exclude(strong, protected_boxes, sx, sy)
     bridge = _ellipse(0.55, ppm)
     bridged = cv2.morphologyEx(strong, cv2.MORPH_CLOSE, bridge)
     _exclude(bridged, protected_boxes, sx, sy)
     radius = cv2.distanceTransform(bridged, cv2.DIST_L2, 3)
-    n, labels, stats, _ = cv2.connectedComponentsWithStats(bridged)
-    anchor = _gate_seed(norm, mx - mn, mx, gray)
-    accepted = np.zeros(n, dtype=bool)
-    for i in range(1, n):
+    anchor = _gate_seed(norm, chroma, mx, gray) & strong
+    labels, stats, accepted = _marker_components(bridged, anchor, norm, gray, 1 / ppm, 4.0)
+    for i in np.flatnonzero(accepted):
         x, y, w, h, area = stats[i]
-        if area < 4.0 * ppm**2:
-            continue
         roi = np.s_[y:y+h, x:x+w]
         member = labels[roi] == i
-        if radius[roi][member].max() < 0.60 * ppm:
-            continue
-        if np.count_nonzero(member & (anchor[roi] != 0)) < max(3, 0.04 * area):
-            continue
-        accepted[i] = np.percentile(gray[roi][member & (strong[roi] != 0)], 75) >= 175
+        accepted[i] = (radius[roi][member].max() >= 0.60 * ppm
+                       and np.percentile(gray[roi][member & (strong[roi] != 0)], 75) >= 175)
     ribbon = accepted[labels].astype(np.uint8)
-    fringe = (cv2.dilate(ribbon, bridge) != 0) & (mx - mn >= 8) & (mx >= 70)
+    fringe = (cv2.dilate(ribbon, bridge) != 0) & (chroma >= 8) & (mx >= 70)
     work = cv2.dilate(ribbon | fringe, _ellipse(0.45, ppm))
     _exclude(work, protected_boxes, sx, sy)
     support = (ribbon != 0) & (strong != 0) & (mx >= 225)
@@ -188,7 +240,9 @@ def measure_glyph_stroke_width(ink: np.ndarray, dpi: float,
                 & (area >= 0.35 * ppm**2) & (area <= 28 * ppm**2)
                 & (fill >= 0.08) & (fill <= 0.78))
     selected[0] = False
-    selected[np.unique(labels[(ink != 0) & (allowed == 0)])] = False
+    rejected = np.zeros(n, dtype=bool)
+    rejected[labels[(ink != 0) & (allowed == 0)]] = True
+    selected[rejected] = False
     if not np.any(selected):
         return 0.0, 0
     boundary = ink - cv2.erode(ink, _SQUARE, borderType=cv2.BORDER_CONSTANT, borderValue=0)
@@ -228,18 +282,30 @@ def _stroke_gamma(bgr: np.ndarray, roi: tuple, luminance: np.ndarray,
     width, count = measure_glyph_stroke_width(binary, dpi * px, plain)
     if count < 25:
         return fallback
-    y, x = np.nonzero(marked)
-    crop = np.s_[y.min():y.max()+1, x.min():x.max()+1]
-    sample = gray[crop]
-    allowed = marked[crop]
+    # Preserve one row of real context at each band boundary so any glyph
+    # crossing out of the mask is rejected. A blank row separates distant bands.
+    rows = np.any(marked, axis=1)
+    context = rows.copy()
+    context[1:] |= rows[:-1]
+    context[:-1] |= rows[1:]
+    boundaries = np.flatnonzero(np.diff(np.r_[False, context, False]))
+    indices = np.concatenate([np.r_[np.arange(top, bottom), -1]
+                              for top, bottom in boundaries.reshape(-1, 2)])[:-1]
+    columns = np.flatnonzero(np.any(marked, axis=0))
+    cols = slice(max(0, columns[0] - 1), columns[-1] + 2)
+    sample = gray[indices, cols]
+    allowed = marked[indices, cols]
+    sample[indices == -1] = 255
+    allowed[indices == -1] = 0
     target = width * (1 + adjust)
-    baseline, count = measure_glyph_stroke_width(binary[crop], dpi * px, allowed)
+    baseline, count = measure_glyph_stroke_width(sample <= threshold, dpi * px, allowed)
     if count < 3:
         return fallback
     # A marked caption can use a different font from the reference body
     # text (img20260423_0001 p76). Bound the feedback around the requested
     # correction so a font mismatch cannot bleach the caption's ink cores.
-    lo, hi = max(lo, 0.82 * fallback), min(hi, 1.24 * fallback)
+    lower, upper = (0.65, 1.55) if count >= 40 else (0.85, 1.20)
+    lo, hi = max(lo, lower * fallback), min(hi, upper * fallback)
     best_gamma, best_error = fallback, float("inf")
     if lo <= 1.0 <= hi:
         best_gamma, best_error = 1.0, abs(baseline - target)

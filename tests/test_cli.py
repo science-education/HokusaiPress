@@ -39,10 +39,22 @@ def test_remargin_skips_ocr(tmp_path, monkeypatch):
                         lambda *a, **k: calls.append(1) or (None, None))
 
     out = str(tmp_path / "remargin.pdf")
-    rc = main(["remargin", src, "--out", out, "--db", db])
+    from hokusai_press import render
+    rendered = []
+    build_pdf = render.build_pdf
+
+    def check_options(document, *args, **kwargs):
+        rendered.append((document.pages[0].output_stages.remove_highlighter,
+                         document.render.highlighter_stroke_adjust))
+        return build_pdf(document, *args, **kwargs)
+
+    monkeypatch.setattr(render, "build_pdf", check_options)
+    rc = main(["remargin", src, "--out", out, "--db", db,
+               "--no-highlighter-removal", "--highlighter-stroke-adjust", "-0.08"])
     assert rc == 0
     assert os.path.exists(out)
     assert calls == []  # content.analyze (OCR) was never invoked
+    assert rendered == [(False, -0.08)]
 
 
 def test_rebuild_pages_filter_limits_output_without_touching_stored_data(tmp_path):
@@ -546,13 +558,15 @@ def test_partial_pages_run_preserves_other_pages(tmp_path):
     db = str(tmp_path / "hokusai.db")
 
     assert main(["run", src, "--out", str(out_dir), "--db", db, "--no-ocr"]) == 0
-    assert main(["run", src, "--out", str(out_dir), "--db", db, "--no-ocr", "--pages", "1"]) == 0
+    assert main(["run", src, "--out", str(out_dir), "--db", db, "--no-ocr", "--pages", "1",
+                 "--highlighter-stroke-adjust", "0.08"]) == 0
 
     store = Store(db)
     try:
         rows = store.list_pages("scan.pdf")
         assert [r.page_index for r in rows] == [0, 1, 2]
         assert len(store.page_features("scan.pdf")) == 3
+        assert store.get_doc_meta("scan.pdf")["highlighter_stroke_adjust"] == 0.08
     finally:
         store.close()
 
@@ -723,7 +737,8 @@ def test_workers_partial_pages_upserts_only_without_overwriting_profile(tmp_path
     assert len(before["page_feature"]) == 6
 
     # Partial run of page 1 only with --workers 2
-    assert main(["run", pdf_a, pdf_b, "--out", str(out_dir), "--db", db, "--no-ocr", "--workers", "2", "--pages", "1"]) == 0
+    assert main(["run", pdf_a, pdf_b, "--out", str(out_dir), "--db", db, "--no-ocr",
+                 "--workers", "2", "--pages", "1", "--highlighter-stroke-adjust", "0.08"]) == 0
     after = _dump_db_tables(db)
     assert len(after["pages"]) == 6
     assert after["book"] == before["book"]
@@ -734,6 +749,8 @@ def test_workers_partial_pages_upserts_only_without_overwriting_profile(tmp_path
     try:
         assert [r.page_index for r in st.list_pages("a.pdf")] == [0, 1, 2]
         assert [r.page_index for r in st.list_pages("b.pdf")] == [0, 1, 2]
+        assert st.get_doc_meta("a.pdf")["highlighter_stroke_adjust"] == 0.08
+        assert st.get_doc_meta("b.pdf")["highlighter_stroke_adjust"] == 0.08
     finally:
         st.close()
 
