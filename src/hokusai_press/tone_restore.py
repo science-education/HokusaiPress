@@ -39,10 +39,11 @@ _LOSS_BLACK_MAX: float = 42.0
 _LOSS_BLACK_DELTA: float = 26.0
 
 _CORE_PAPER_MARGIN: float = 13.0
-_OFFWHITE_SCAN_MIN: float = 225.0
+_OFFWHITE_SCAN_MIN: float = 195.0
 _OFFWHITE_SCAN_MAX: float = 250.0
 _OFFWHITE_PAPER_MARGIN: float = 40.0
 _OFFWHITE_YELLOW_RB_MIN: float = 10.0
+_OFFWHITE_PAPER_MASK_MIN: int = 175
 _WHITE_FILL_MIN: int = 253
 
 _MIN_AREA_PX: int = 120
@@ -294,11 +295,14 @@ def _find_tone_candidates(
                     if interior[0].stop > interior[0].start and interior[1].stop > interior[1].start
                     else original_bgr
                 )
-                paper_mask = (interior_px >= 200) & (interior_px < _WHITE_FILL_MIN)
+                paper_mask = (interior_px >= _OFFWHITE_PAPER_MASK_MIN) & (interior_px < _WHITE_FILL_MIN)
                 if int(paper_mask.sum()) >= 500:
                     pts = int_bgr[paper_mask]
                     rb_diff = float(np.median(pts[:, 2].astype(np.float32) - pts[:, 0].astype(np.float32)))
-                    if rb_diff >= _OFFWHITE_YELLOW_RB_MIN:
+                    gb_diff = float(np.median(pts[:, 1].astype(np.float32) - pts[:, 0].astype(np.float32)))
+                    if rb_diff >= _OFFWHITE_YELLOW_RB_MIN or (
+                        paper < 246.0 and gb_diff >= _OFFWHITE_YELLOW_RB_MIN
+                    ):
                         is_offwhite_paper = True
                         paper = min(paper, scan_paper)
             else:
