@@ -317,11 +317,19 @@ def plan_spreads(measurements: list[Measurement], options: SpreadOptions, *,
         if x1 - x0 < 2:
             raise ValueError(f"source page {m.raw_index + 1} is too narrow to split")
         single = chart_side or excluded
-        if single and m.has_bed:
-            x0, y0, x1, y1 = (m.left if single == "R" else m.right).box
+        book_half = (m.left if single == "R" else m.right) if single else None
+        # If bright-thresholding missed a dark/gray cover (e.g. 3046010 p1 where only
+        # the white call-number label lit up, coverage < 0.45), fall back to the full
+        # half-frame instead of cropping the cover down to the label.
+        use_half_box = bool(single and m.has_bed and book_half is not None and book_half.coverage >= 0.45)
+        if use_half_box:
+            x0, y0, x1, y1 = book_half.box
             gutter = (x1 if single == "R" else x0) / w
+        elif single and m.has_bed:
+            x0, y0, x1, y1 = 0, 0, w, h
+            gutter = local
         inset = max(1, round(h * .005))
-        if m.has_bed:
+        if m.has_bed and (not single or use_half_box):
             x0, x1 = min(x0 + inset, x1 - 1), max(x1 - inset, x0 + 1)
             y0, y1 = min(y0 + inset, y1 - 1), max(y1 - inset, y0 + 1)
         safe_bottom = h
@@ -340,7 +348,7 @@ def plan_spreads(measurements: list[Measurement], options: SpreadOptions, *,
             chart = ((max(0, round(gutter * w) - overlap), 0, w, safe_bottom)
                      if single == "R" else
                      (0, 0, min(w, round(gutter * w) + overlap), safe_bottom))
-            if not m.has_bed:
+            if not use_half_box:
                 book = (x0, y0, cut, y1) if single == "R" else (cut, y0, x1, y1)
             boxes = {single: chart, ("L" if single == "R" else "R"): book}
         else:

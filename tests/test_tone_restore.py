@@ -581,3 +581,66 @@ def test_yellowed_sparse_title_page_is_not_blank():
     ink_frac = float((gg <= ink_threshold(gg)).mean())
     assert ink_frac >= BLANK_INK_FRAC
 
+
+def test_deeply_browned_aged_paper_does_not_emit_color_layer():
+    """Deeply browned paper (scan_paper ~205, R-B ~70) must be recognized as offwhite paper."""
+    from hokusai_press.model import Box, Margin, PageParams, RenderSettings, SourceRef
+    from hokusai_press.render import _prepare_bilevel_layers
+
+    w, h = 700, 1000
+    rng = np.random.default_rng(7)
+    base = np.full((h, w, 3), (145, 190, 215), dtype=np.int16)
+    noise = rng.integers(-8, 9, size=(h, w, 1), dtype=np.int16)
+    out_bgr = np.clip(base + noise, 0, 255).astype(np.uint8)
+    for y in range(120, 880, 40):
+        out_bgr[y:y + 12, 100:600] = (50, 55, 60)
+
+    params = PageParams(
+        source=SourceRef(path="brown.pdf", page_index=0),
+        margin=Margin(content=Box(0.0, 0.0, float(w), float(h)), page_w=w, page_h=h, tinted=False),
+    )
+    settings = RenderSettings(target_dpi=300)
+    _, _, tone_alpha, _, restore = _prepare_bilevel_layers(
+        out_bgr, params, settings, [], [], out_bgr.shape,
+    )
+    assert restore.adopted is False
+    assert tone_alpha is None
+
+
+def test_deeply_browned_uneven_paper_binarize_does_not_crush_borders():
+    """Unevenly browned paper must not turn darkened margins solid black during binarization."""
+    from hokusai_press.render import binarize_bw
+
+    w, h = 700, 1000
+    yy, xx = np.mgrid[0:h, 0:w]
+    dist = np.maximum(np.abs(xx - w / 2) / (w / 2), np.abs(yy - h / 2) / (h / 2))
+    gray = np.clip(210.0 - 65.0 * (dist ** 2), 135, 215).astype(np.uint8)
+    bgr = np.dstack([gray - 45, gray - 15, gray]).astype(np.uint8)
+    for y in range(150, 850, 45):
+        bgr[y:y + 10, 140:560] = (45, 50, 55)
+
+    bw = binarize_bw(bgr)
+    black_frac = float((bw == 0).mean())
+    assert black_frac < 0.12
+    assert float((bw[150:160, 140:560] == 0).mean()) > 0.8
+
+
+def test_spread_single_sided_cream_cover_detected_as_tinted():
+    """Single-sided opening/closing spread covers only ~5 levels darker than body are tinted."""
+    from hokusai_press.geometry.margin import compute_page_tint_stats, detect_tinted_pages
+    from hokusai_press.model import PageParams, SourceRef
+
+    cover = np.full((600, 400, 3), (210, 232, 238), dtype=np.uint8)
+    body = np.full((600, 400, 3), (220, 237, 242), dtype=np.uint8)
+    back = np.full((600, 400, 3), (210, 232, 238), dtype=np.uint8)
+
+    pages = [
+        PageParams(source=SourceRef(path="b.pdf", page_index=0, source_page_index=0, spread_side="L")),
+        PageParams(source=SourceRef(path="b.pdf", page_index=1, source_page_index=1, spread_side="R")),
+        PageParams(source=SourceRef(path="b.pdf", page_index=2, source_page_index=1, spread_side="L")),
+        PageParams(source=SourceRef(path="b.pdf", page_index=3, source_page_index=2, spread_side="R")),
+    ]
+    stats = [compute_page_tint_stats(im) for im in (cover, body, body, back)]
+    tinted = detect_tinted_pages(pages, stats)
+    assert tinted == [True, False, False, True]
+

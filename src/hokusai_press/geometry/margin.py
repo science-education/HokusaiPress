@@ -856,11 +856,26 @@ def detect_tinted_pages(
     tile_stats: list[tuple[float, float, np.ndarray]],
 ) -> list[bool]:
     """Classify each page as full-sheet tinted relative to the book's paper tone."""
+    from collections import Counter
+
     non_blank_lvls = [
         lvl for p, (lvl, _, tm) in zip(pages, tile_stats)
         if not p.blank and tm.size > 0
     ]
     book_lvl = float(np.median(non_blank_lvls)) if non_blank_lvls else 255.0
+
+    # Single-sided opening/closing frames in spread scans are front/back covers
+    # whose colored/cream paper may be only 6-9 levels darker than aged body paper.
+    spread_srcs = [
+        p.source.source_page_index
+        for p in pages
+        if getattr(p, "source", None) and p.source.spread_side and p.source.source_page_index is not None
+    ]
+    src_counts = Counter(spread_srcs)
+    cover_srcs = (
+        {min(spread_srcs), max(spread_srcs)} if spread_srcs else set()
+    )
+
     out: list[bool] = []
     for p, (lvl, flat_sd, tm) in zip(pages, tile_stats):
         if p.blank or tm.size == 0:
@@ -872,6 +887,11 @@ def detect_tinted_pages(
             and dark_frac >= TINTED_DARK_FRAC_MIN
             and flat_sd <= TINTED_FLAT_SD_MAX
         )
+        if not is_tinted and getattr(p, "source", None) and p.source.spread_side:
+            s_idx = p.source.source_page_index
+            if s_idx in cover_srcs and src_counts[s_idx] == 1:
+                if flat_sd <= TINTED_FLAT_SD_MAX:
+                    is_tinted = True
         out.append(is_tinted)
     return out
 

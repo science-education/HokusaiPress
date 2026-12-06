@@ -287,3 +287,32 @@ def test_fore_edge_trim_not_called_on_single_layout(tmp_path, monkeypatch):
     monkeypatch.setattr(spread_mod, "split_spreads", boom)
     res = pipeline.analyze_document(str(pdf_path), use_ocr=False, spread=SpreadOptions("single"))
     assert res.layout_decision.layout == "single"
+
+
+def test_single_sided_dark_cover_with_white_label_falls_back_to_half_frame():
+    """A dark/gray cover on a gray bed with a small white label must not be cropped to the label."""
+    w, h = 1600, 1200
+    frame = np.full((h, w, 3), 144, dtype=np.uint8)
+    # Gray-green cover on left half (only slightly brighter than bed)
+    frame[40:1160, 150:780] = (146, 156, 150)
+    # Small bright white call-number label on top-right of cover
+    frame[100:340, 620:760] = 242
+    # Color chart + white card on right half
+    frame[40:1100, 820:1550] = 225
+    chart_bgrs = [
+        (30, 30, 220), (30, 200, 220), (40, 180, 40),
+        (200, 180, 40), (200, 50, 50), (180, 40, 180),
+    ]
+    for idx, bgr in enumerate(chart_bgrs):
+        y0 = 120 + idx * 140
+        frame[y0:y0 + 110, 900:1040] = bgr
+
+    m0 = _measure(frame, index=0)
+    m1 = _measure(_scan(), index=1)
+    plan = plan_spreads([m0, m1], SpreadOptions("spread"))
+    cover_pages = plan[0].pages
+    assert len(cover_pages) == 1
+    side, (x0, y0, x1, y1) = cover_pages[0]
+    assert side == "L"
+    assert (x1 - x0) >= 0.45 * w
+    assert (y1 - y0) >= 0.85 * h

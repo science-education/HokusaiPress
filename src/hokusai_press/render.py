@@ -436,7 +436,22 @@ def binarize_bw(bgr: np.ndarray, book_valley: "int | None" = None) -> np.ndarray
     from .geometry.margin import ink_threshold
 
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
-    return np.where(gray <= ink_threshold(gray, book_valley), 0, 255).astype(np.uint8)
+    thr = ink_threshold(gray, book_valley)
+    bw = np.where(gray <= thr, 0, 255).astype(np.uint8)
+    # Deeply browned/unevenly illuminated paper (e.g. 3035925 p1-20) pulls global
+    # Otsu into the paper range, turning darkened margins/shadows solid black.
+    # Normalize local paper background only when global Otsu crushes >13% of an
+    # aged-paper page (white-paper pages have p80 >= 245 and take the fast path).
+    if thr >= 150 and float((bw == 0).mean()) > 0.13 and float(np.percentile(gray, 80)) < 245.0:
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))
+        bg = cv2.GaussianBlur(cv2.morphologyEx(gray, cv2.MORPH_CLOSE, k), (31, 31), 0)
+        norm = np.clip(
+            gray.astype(np.float32) * (255.0 / np.maximum(bg.astype(np.float32), 1.0)),
+            0.0, 255.0,
+        ).astype(np.uint8)
+        thr_norm, _ = cv2.threshold(norm, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        bw = np.where(norm <= thr_norm, 0, 255).astype(np.uint8)
+    return bw
 
 
 def _binarize_for_preview(bgr: np.ndarray) -> np.ndarray:
