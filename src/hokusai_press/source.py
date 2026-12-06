@@ -496,6 +496,47 @@ def find_paper(img: np.ndarray) -> "list | None":
     return [float(x0), float(y0), float(x1), float(y1)]
 
 
+def find_paper_on_black_bed(
+    img: np.ndarray, target_w: float, target_h: float,
+) -> list[float] | None:
+    """Find a portrait sheet between two black side bands in an oversized scan."""
+    h, w = img.shape[:2]
+    if not (0 < target_w < target_h and w > h and w * h >= 1.5 * target_w * target_h):
+        return None
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    # Test just inside the scanner's white padding before computing projections.
+    rows = gray[h // 20:h - h // 20:4]
+    band = max(1, w // 20)
+    if any(np.mean(side <= 20) < 0.95 for side in
+           (rows[:, band:2 * band], rows[:, -2 * band:-band])):
+        return None
+
+    x0, x1 = _white_pad(gray, 0)
+    y0, y1 = _white_pad(gray, 1)
+    inner = gray[y0:y1, x0:x1]
+    if not inner.size:
+        return None
+    bright = inner >= 128
+    columns = np.flatnonzero(bright.mean(axis=0) >= 0.60)
+    if not columns.size:
+        return None
+    left, right = int(columns[0]), int(columns[-1]) + 1
+    if min(left, inner.shape[1] - right) < BED_MIN_FRAC * inner.shape[1]:
+        return None
+    if any(np.mean(side <= 20) < 0.95 for side in (inner[:, :left], inner[:, right:])):
+        return None
+    rows_with_paper = np.flatnonzero(bright[:, left:right].mean(axis=1) >= 0.60)
+    if not rows_with_paper.size:
+        return None
+    top, bottom = int(rows_with_paper[0]), int(rows_with_paper[-1]) + 1
+    pw, ph = right - left, bottom - top
+    if not (pw < ph and 0.80 <= pw / target_w <= 1.20 and 0.80 <= ph / target_h <= 1.20):
+        return None
+    if bright[top:bottom, left:right].mean() < 0.70:
+        return None
+    return [float(x0 + left), float(y0 + top), float(x0 + right), float(y0 + bottom)]
+
+
 def _estimate_bed_gray_1d(inner: np.ndarray, axis: int) -> float | None:
     """Estimate the uniform scanner bed gray level from the outer strips along
     an axis (axis=0 -> left/right strips, axis=1 -> top/bottom strips)."""
