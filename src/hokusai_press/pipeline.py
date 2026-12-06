@@ -36,7 +36,7 @@ from .model import (
 )
 from .ocr.factory import DEFAULT_OCR_ENGINE
 from .source import OCR_DPI
-from .spread import SpreadOptions
+from .spread import LayoutDecision, SpreadOptions
 from .store import Store
 
 MIN_CONTENT_AREA_FRAC = 0.12   # content smaller than this share of the page =
@@ -127,6 +127,7 @@ class AnalyzeResult:
     originals: list[np.ndarray]
     warnings: list[str] = None  # type: ignore[assignment]
     profile: dict = field(default_factory=dict)  # stage -> seconds
+    layout_decision: Optional[LayoutDecision] = None
 
     def __post_init__(self):
         if self.warnings is None:
@@ -362,9 +363,10 @@ def analyze_document(
     stages: StageOptions = StageOptions(),
     spread: SpreadOptions = SpreadOptions(),
     spread_reference: tuple[SourceRef, ...] = (),
+    stored_layout: str | None = None,
 ) -> AnalyzeResult:
     from .source import load_page
-    from .spread import inspect_source, split_spreads
+    from .spread import inspect_source, probe_scan_layout, split_spreads
 
     import cv2
 
@@ -398,7 +400,20 @@ def analyze_document(
     # all pages in hand; originals are retained and returned anyway, so this adds
     # no peak memory beyond the work rasters.
     t = perf_counter()
-    plan = inspect_source(path, spread, exact_frame=stages.output.corrected_input)
+    if stored_layout is not None:
+        if spread.layout_mode in ("single", "spread") and spread.layout_mode != stored_layout:
+            raise ValueError(
+                f"scan layout '{spread.layout_mode}' differs from stored '{stored_layout}'; "
+                f"run the whole document"
+            )
+        decision = LayoutDecision(layout=stored_layout, method="stored")
+    else:
+        decision = probe_scan_layout(path, spread, exact_frame=stages.output.corrected_input)
+    print(f"scan layout: {decision.layout} ({decision.summary()})", flush=True)
+    plan = (
+        inspect_source(path, replace(spread, mode="spread"), exact_frame=stages.output.corrected_input)
+        if decision.layout == "spread" else []
+    )
     if plan and stages.output.keep_text_layer:
         raise ValueError("spread splitting requires a new text layer")
     if pages is not None and (spread_reference or stored_pages):
@@ -409,8 +424,20 @@ def analyze_document(
         for ref in refs:
             if plan:
                 idx = ref.page_index
-                matches = idx < len(planned) and planned[idx] == (
-                    ref.source_page_index, ref.spread_side, ref.paper)
+                if idx < len(planned):
+                    p_raw, p_side, p_box = planned[idx]
+                    matches = (
+                        ref.source_page_index == p_raw
+                        and ref.spread_side == p_side
+                        and ref.paper is not None
+                        and len(ref.paper) == 4
+                        and ref.paper[0] >= p_box[0]
+                        and ref.paper[1] >= p_box[1]
+                        and ref.paper[2] <= p_box[2]
+                        and ref.paper[3] <= p_box[3]
+                    )
+                else:
+                    matches = False
             else:
                 matches = ref.source_page_index is None
             if not matches:
@@ -814,7 +841,7 @@ def analyze_document(
         originals = [orient(raw, replace(p.source, paper=None))
                      for p, (_, raw, _, _) in zip(doc.pages, loaded)]
     return AnalyzeResult(document=doc, originals=originals, warnings=warnings,
-                         profile=dict(prof))
+                         profile=dict(prof), layout_decision=decision)
 
 
 def _apply_deskew(img: np.ndarray, angle: float) -> np.ndarray:
@@ -876,15 +903,18 @@ def run(
     ensure_parent_dir(out_pdf)
     doc_id = os.path.basename(path)
     existing_pages: dict[int, PageParams] | None = None
+    stored_layout: str | None = None
     if os.path.exists(db_path):
         store = Store(db_path)
         try:
             if err := check_doc_conflict(store, path, doc_id):
                 raise ValueError(err)
             if pages is not None:
-                existing_pages = {
-                    r.page_index: r.params for r in store.list_pages(doc_id)
-                }
+                rows = store.list_pages(doc_id)
+                existing_pages = {r.page_index: r.params for r in rows}
+                existing_meta = store.get_doc_meta(doc_id)
+                if rows or "scan_layout" in existing_meta:
+                    stored_layout = existing_meta.get("scan_layout", {}).get("layout", "single")
         finally:
             store.close()
 
@@ -900,7 +930,8 @@ def run(
                               keep_orientation=keep_orientation,
                               stored_pages=existing_pages,
                               align_nombre=align_nombre, stages=stages, spread=spread,
-                              spread_reference=spread_reference)
+                              spread_reference=spread_reference,
+                              stored_layout=stored_layout)
     t = perf_counter()
     store = Store(db_path)
     try:
@@ -919,6 +950,13 @@ def run(
             for params in result.document.pages:
                 store.upsert_page(doc_id, params.source.page_index, params)
         meta["highlighter_stroke_adjust"] = highlighter_stroke_adjust
+        if result.layout_decision is not None and (pages is None or "scan_layout" not in meta):
+            meta["scan_layout"] = {
+                "layout": result.layout_decision.layout,
+                "method": result.layout_decision.method,
+                "probe_pages": result.layout_decision.probe_pages,
+                "spread_votes": result.layout_decision.spread_votes,
+            }
         if meta != saved_meta:
             store.set_doc_meta(doc_id, meta)
     finally:
@@ -1047,7 +1085,8 @@ def rebuild(doc_id: str, source_path: str, out_pdf: str,
         originals = [img for group in map(load, frames) for img in group]
     # Preserve legacy rebuild behavior for ordinary scans. Split pages match
     # the per-page shadow treatment used by run on the cropped rasters.
-    if not any(p.source.spread_side for p in doc.pages):
+    stored_layout = doc_meta.get("scan_layout", {}).get("layout", "single")
+    if stored_layout == "single" and not any(p.source.spread_side for p in doc.pages):
         doc.render.shadow_bands = margin_mod.detect_shadow_bands(
             cv2.cvtColor(o, cv2.COLOR_BGR2GRAY) if o.ndim == 3 else o for o in originals
         )
