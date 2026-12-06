@@ -128,3 +128,162 @@ def test_split_tinted_page_reapplies_analysis_shadow_removal(monkeypatch):
     restored, *_ = render.render_page_image(image, p, settings)
     assert np.all(restored[:, 0] == 255)
     assert np.all(image[:, 0] == 0)
+
+
+def _save_pdf_from_bgrs(path, bgrs):
+    from PIL import Image
+
+    pils = [Image.fromarray(cv2.cvtColor(b, cv2.COLOR_BGR2RGB)) for b in bgrs]
+    pils[0].save(str(path), save_all=True, append_images=pils[1:], resolution=150.0)
+
+
+def test_probe_wide_cover_single_book_stays_single(tmp_path):
+    from hokusai_press.spread import probe_scan_layout
+
+    wide_cover = np.full((560, 800, 3), 245, dtype=np.uint8)
+    cv2.rectangle(wide_cover, (100, 100), (700, 460), (40, 40, 40), 3)
+    portrait = np.full((800, 560, 3), 245, dtype=np.uint8)
+    cv2.rectangle(portrait, (80, 80), (480, 720), (40, 40, 40), 2)
+    pdf_path = tmp_path / "single_wide_cover.pdf"
+    _save_pdf_from_bgrs(pdf_path, [wide_cover] + [portrait] * 9)
+
+    dec = probe_scan_layout(str(pdf_path), SpreadOptions("auto", probe_pages=16))
+    assert dec.layout == "single"
+    assert dec.method == "auto"
+    assert dec.spread_votes == 0
+    assert dec.probe_pages == 10
+
+
+def test_probe_ndl_like_synthetic_spread_becomes_spread(tmp_path):
+    from hokusai_press.spread import probe_scan_layout
+
+    cover = _scan(None, blank=True)
+    cover[:, 400:] = 155
+    for i, color in enumerate(((220, 0, 0), (220, 210, 0), (0, 200, 0),
+                               (0, 240, 240), (0, 0, 200), (120, 0, 190))):
+        cover[40 + 60 * i:100 + 60 * i, 480:575] = color
+    spread_page = _scan(405)
+    pdf_path = tmp_path / "ndl_like.pdf"
+    _save_pdf_from_bgrs(pdf_path, [cover] + [spread_page] * 5)
+
+    dec = probe_scan_layout(str(pdf_path), SpreadOptions("auto", probe_pages=16))
+    assert dec.layout == "spread"
+    assert dec.method == "auto"
+    assert dec.spread_votes >= 5
+    assert dec.probe_pages == 6
+
+
+def test_rebuild_follows_stored_layout_and_legacy_db_uses_single(tmp_path, monkeypatch):
+    from hokusai_press import pipeline
+    from hokusai_press.geometry import margin as margin_mod
+    from hokusai_press.model import Box, Margin
+    from hokusai_press.store import Store
+
+    portrait = np.full((400, 300, 3), 245, dtype=np.uint8)
+    cv2.rectangle(portrait, (50, 50), (250, 350), (30, 30, 30), -1)
+    pdf_path = tmp_path / "book.pdf"
+    _save_pdf_from_bgrs(pdf_path, [portrait])
+    doc_id = pdf_path.name
+    db_path = tmp_path / "test.db"
+
+    calls = []
+    orig_detect = margin_mod.detect_shadow_bands
+
+    def spy_detect(grays):
+        calls.append(True)
+        return orig_detect(grays)
+
+    monkeypatch.setattr(margin_mod, "detect_shadow_bands", spy_detect)
+
+    st = Store(str(db_path))
+    box = Box(40, 40, 260, 360)
+    st.replace_doc_pages(doc_id, [PageParams(SourceRef(str(pdf_path), 0), dpi=150.0, margin=Margin(box, crop=box))])
+    st.close()
+
+    # Legacy DB without scan_layout in doc_meta -> treated as single (detect_shadow_bands called)
+    pipeline.rebuild(doc_id, str(pdf_path), str(tmp_path / "out_legacy.pdf"), db_path=str(db_path))
+    assert len(calls) == 1
+
+    # Stored spread layout -> detect_shadow_bands NOT called
+    calls.clear()
+    st = Store(str(db_path))
+    st.set_doc_meta(doc_id, {"scan_layout": {"layout": "spread", "method": "forced", "probe_pages": 0, "spread_votes": 0}})
+    st.close()
+    pipeline.rebuild(doc_id, str(pdf_path), str(tmp_path / "out_spread.pdf"), db_path=str(db_path))
+    assert len(calls) == 0
+
+
+def test_partial_run_follows_stored_layout_and_rejects_conflict(tmp_path):
+    from hokusai_press import pipeline
+    from hokusai_press.model import Box, Margin
+    from hokusai_press.store import Store
+
+    portrait = np.full((400, 300, 3), 245, dtype=np.uint8)
+    cv2.putText(portrait, "1", (140, 200), cv2.FONT_HERSHEY_SIMPLEX, 2.0, (20, 20, 20), 3)
+    pdf_path = tmp_path / "single.pdf"
+    _save_pdf_from_bgrs(pdf_path, [portrait, portrait])
+    doc_id = pdf_path.name
+    db_path = tmp_path / "partial.db"
+
+    st = Store(str(db_path))
+    box = Box(40, 40, 260, 360)
+    st.replace_doc_pages(doc_id, [
+        PageParams(SourceRef(str(pdf_path), 0), dpi=150.0, margin=Margin(box, crop=box)),
+        PageParams(SourceRef(str(pdf_path), 1), dpi=150.0, margin=Margin(box, crop=box)),
+    ])
+    st.set_doc_meta(doc_id, {"scan_layout": {"layout": "single", "method": "auto", "probe_pages": 2, "spread_votes": 0}})
+    st.close()
+
+    with pytest.raises(ValueError, match="differs from stored"):
+        pipeline.run(
+            str(pdf_path), str(tmp_path / "out.pdf"), db_path=str(db_path),
+            use_ocr=False, pages={0}, spread=SpreadOptions("spread"),
+        )
+
+
+def test_cli_scan_layout_conflict_errors(tmp_path):
+    from hokusai_press import cli
+
+    pdf_path = tmp_path / "dummy.pdf"
+    _save_pdf_from_bgrs(pdf_path, [np.full((400, 300, 3), 245, dtype=np.uint8)])
+    rc = cli.main([
+        "run", str(pdf_path), "--out", str(tmp_path / "out.pdf"),
+        "--db", str(tmp_path / "cli.db"), "--no-ocr",
+        "--scan-layout", "single", "--split-spreads", "always",
+    ])
+    assert rc == 1
+
+
+def test_fore_edge_trim_removes_stripes_and_preserves_nearby_nombre():
+    from hokusai_press.spread import detect_fore_edge_trims
+
+    img = np.full((1200, 800, 3), 242, dtype=np.uint8)
+    # Synthetic fore-edge stripes on left (x=2, 8, 14) and bottom (y=1192)
+    for x in (2, 8, 14):
+        for y in range(60, 1140, 25):
+            img[y:y + 16, x:x + 2] = 60
+    img[1190:1196, 80:720] = 50
+    # Nombre near the left edge (x=35..58, y=1130..1152)
+    cv2.rectangle(img, (35, 1130), (45, 1152), (30, 30, 30), -1)
+    cv2.rectangle(img, (48, 1130), (58, 1152), (30, 30, 30), -1)
+
+    tl, tt, tr, tb = detect_fore_edge_trims(img, "L")
+    assert 15 <= tl <= 31
+    assert tr == 0  # gutter side never trimmed
+    assert tb >= 10
+
+
+def test_fore_edge_trim_not_called_on_single_layout(tmp_path, monkeypatch):
+    from hokusai_press import pipeline, spread as spread_mod
+
+    portrait = np.full((400, 300, 3), 245, dtype=np.uint8)
+    pdf_path = tmp_path / "single_notrim.pdf"
+    _save_pdf_from_bgrs(pdf_path, [portrait])
+
+    def boom(*args, **kwargs):
+        raise AssertionError("fore-edge trim must not be called on single layout")
+
+    monkeypatch.setattr(spread_mod, "detect_fore_edge_trims", boom)
+    monkeypatch.setattr(spread_mod, "split_spreads", boom)
+    res = pipeline.analyze_document(str(pdf_path), use_ocr=False, spread=SpreadOptions("single"))
+    assert res.layout_decision.layout == "single"

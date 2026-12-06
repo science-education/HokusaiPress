@@ -373,14 +373,18 @@ def main(argv=None) -> int:
     p_run.add_argument("--skip-existing", action="store_true",
                        help="skip sources whose output PDF already exists "
                             "(resume an interrupted batch)")
-    p_run.add_argument("--split-spreads", choices=["auto", "always", "never"], default="auto",
-                       help="split scanned book spreads into single pages")
+    p_run.add_argument("--scan-layout", choices=["auto", "single", "spread"], default=None,
+                       help="scan layout route: auto (probe opening frames), single, or spread (default: auto)")
+    p_run.add_argument("--layout-probe-pages", type=int, default=16, metavar="N",
+                       help="number of opening frames to probe in auto layout mode (default: 16)")
+    p_run.add_argument("--split-spreads", choices=["auto", "always", "never"], default=None,
+                       help="(deprecated: use --scan-layout) split scanned book spreads into single pages")
     p_run.add_argument("--split-order", choices=["auto", "rtl", "ltr"], default="auto",
-                       help="reading order of the two halves of each spread")
+                       help="reading order of the two halves of each spread (spread route only)")
     p_run.add_argument("--keep-color-chart", action="store_true",
-                       help="include color-chart halves when splitting spreads")
+                       help="include color-chart halves when splitting spreads (spread route only)")
     p_run.add_argument("--gutter-overlap-mm", type=float, default=0.0, metavar="FLOAT",
-                       help="extend each crop across the gutter by this many millimeters")
+                       help="extend each crop across the gutter by this many millimeters (spread route only)")
     p_run.add_argument("--pages", default=None,
                        help="process only these pages, numbered as in the PDF "
                             "(1 = the first page), e.g. '10,53,237-238' "
@@ -641,10 +645,28 @@ def main(argv=None) -> int:
 
         from .spread import SpreadOptions
 
+        def _resolve_scan_layout(scan_layout: str | None, split_spreads: str | None) -> str:
+            legacy_map = {"auto": "auto", "always": "spread", "never": "single"}
+            if scan_layout is not None and split_spreads is not None:
+                mapped = legacy_map[split_spreads]
+                if scan_layout != mapped:
+                    raise ValueError(
+                        f"--scan-layout {scan_layout!r} conflicts with --split-spreads {split_spreads!r}"
+                    )
+                return scan_layout
+            if scan_layout is not None:
+                return scan_layout
+            if split_spreads is not None:
+                return legacy_map[split_spreads]
+            return "auto"
+
         try:
             pages_sel = _parse_pages(args.pages)
-            spread = SpreadOptions(args.split_spreads, args.split_order, args.keep_color_chart,
-                                   args.gutter_overlap_mm)
+            layout_mode = _resolve_scan_layout(args.scan_layout, args.split_spreads)
+            spread = SpreadOptions(
+                layout_mode, args.split_order, args.keep_color_chart,
+                args.gutter_overlap_mm, probe_pages=args.layout_probe_pages,
+            )
         except ValueError as e:
             print(f"error: {e}")
             return 1

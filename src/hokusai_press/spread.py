@@ -15,24 +15,45 @@ from .source import _downscale_for_ocr, load_page, orient, pdf_page_sizes
 AUTO_MIN_ASPECT = 1.25
 AUTO_MIN_GUTTER_CONF = 8.0
 ANALYSIS_WIDTH = 800
+DEFAULT_LAYOUT_PROBE_PAGES = 16
 
 LoadedPage = tuple[SourceRef, np.ndarray, np.ndarray, float | None]
 
 
 @dataclass(frozen=True)
+class LayoutDecision:
+    layout: str
+    method: str
+    probe_pages: int = 0
+    spread_votes: int = 0
+
+    def summary(self) -> str:
+        if self.method == "auto":
+            return f"auto: {self.spread_votes}/{self.probe_pages} frames"
+        return "forced"
+
+
+@dataclass(frozen=True)
 class SpreadOptions:
-    mode: str = "never"
+    mode: str = "auto"
     order: str = "auto"
     keep_color_chart: bool = False
     gutter_overlap_mm: float = 0.0
+    probe_pages: int = DEFAULT_LAYOUT_PROBE_PAGES
 
     def __post_init__(self):
-        if self.mode not in ("auto", "always", "never"):
+        if self.mode not in ("auto", "single", "spread", "always", "never"):
             raise ValueError(f"invalid spread mode: {self.mode!r}")
         if self.order not in ("auto", "rtl", "ltr"):
             raise ValueError(f"invalid spread order: {self.order!r}")
         if not isfinite(self.gutter_overlap_mm) or self.gutter_overlap_mm < 0:
             raise ValueError("gutter overlap must be finite and nonnegative")
+        if self.probe_pages < 1:
+            raise ValueError("layout probe pages must be >= 1")
+
+    @property
+    def layout_mode(self) -> str:
+        return {"always": "spread", "never": "single"}.get(self.mode, self.mode)
 
 
 @dataclass(frozen=True)
@@ -95,7 +116,7 @@ def measure(ref: SourceRef, original: np.ndarray, dpi: float | None) -> Measurem
     mad = 1.4826 * np.median(np.abs(edge - bed))
     paper = float(np.percentile(gray[int(.15 * sh):max(1, int(.85 * sh)),
                                      int(.15 * sw):max(1, int(.85 * sw))], 80))
-    has_bed = paper - bed >= 22 and mad <= 15
+    has_bed = (paper - bed >= 22 or (bed <= 220 and paper - bed >= 12)) and mad <= 15
     sx0, sy0, sx1, sy1 = 0, 0, sw, sh
     bright = gray >= bed + .45 * (paper - bed)
     saturated = np.zeros_like(gray, dtype=bool)
@@ -198,6 +219,53 @@ def measure(ref: SourceRef, original: np.ndarray, dpi: float | None) -> Measurem
                        vote, bool(has_bed), half(0, sw // 2), half(sw // 2, sw))
 
 
+def is_spread_frame(m: Measurement) -> bool:
+    """Return True if a single source frame looks like a two-page book spread."""
+    if not (m.height > 0 and m.width / m.height >= AUTO_MIN_ASPECT and m.has_bed):
+        return False
+    if m.confidence >= AUTO_MIN_GUTTER_CONF:
+        return True
+    # Single-half spread scan on a scanner bed (e.g. back cover + empty bed)
+    return (
+        (m.left.coverage < 0.18 and m.right.coverage >= 0.45)
+        or (m.right.coverage < 0.18 and m.left.coverage >= 0.45)
+    )
+
+
+def probe_scan_layout(
+    path: str, options: SpreadOptions, *, exact_frame: bool = False,
+) -> LayoutDecision:
+    """Decide 'single' vs 'spread' by probing only the opening frames."""
+    mode = options.layout_mode
+    if mode in ("single", "spread"):
+        return LayoutDecision(layout=mode, method="forced")
+    sizes = pdf_page_sizes(path)
+    if sizes:
+        n_probe = min(options.probe_pages, len(sizes))
+        wide_indices = {
+            i for i in range(n_probe)
+            if sizes[i][1] > 0 and (sizes[i][0] / sizes[i][1]) >= AUTO_MIN_ASPECT
+        }
+        votes = 0
+        if wide_indices:
+            for ref, orig, _, dpi in load_page(
+                path, pages=wide_indices, exact_frame=exact_frame, prepare_ocr=False,
+            ):
+                if is_spread_frame(measure(ref, orig, dpi)):
+                    votes += 1
+    else:
+        frames = list(load_page(path, pages={0}, exact_frame=exact_frame, prepare_ocr=False))
+        n_probe = len(frames)
+        votes = sum(1 for ref, orig, _, dpi in frames if is_spread_frame(measure(ref, orig, dpi)))
+    is_spread = n_probe > 0 and (2 * votes >= n_probe)
+    return LayoutDecision(
+        layout="spread" if is_spread else "single",
+        method="auto",
+        probe_pages=n_probe,
+        spread_votes=votes,
+    )
+
+
 def is_spread_document(measurements: list[Measurement]) -> bool:
     """Require a repeated fold shadow as well as wide source frames."""
     wide = [m for m in measurements if m.width / m.height >= AUTO_MIN_ASPECT]
@@ -208,7 +276,8 @@ def is_spread_document(measurements: list[Measurement]) -> bool:
 
 def plan_spreads(measurements: list[Measurement], options: SpreadOptions, *,
                  ndl_stamp: bool = False) -> list[Spread]:
-    if options.mode == "never" or (options.mode == "auto" and not is_spread_document(measurements)):
+    mode = options.layout_mode
+    if mode == "single" or (mode == "auto" and not is_spread_document(measurements)):
         return []
     if not measurements:
         return []
@@ -285,10 +354,11 @@ def plan_spreads(measurements: list[Measurement], options: SpreadOptions, *,
 
 def inspect_source(path: str, options: SpreadOptions, *, exact_frame: bool = False) -> list[Spread]:
     """Build a whole-document plan without retaining the source rasters."""
-    if options.mode == "never":
+    mode = options.layout_mode
+    if mode == "single":
         return []
     sizes = pdf_page_sizes(path)
-    if options.mode == "auto" and sizes:
+    if mode == "auto" and sizes:
         if sum(w / h >= AUTO_MIN_ASPECT for w, h in sizes) < .60 * len(sizes):
             return []
     ndl_stamp = False
@@ -310,6 +380,110 @@ def inspect_source(path: str, options: SpreadOptions, *, exact_frame: bool = Fal
     return plan_spreads(measurements, options, ndl_stamp=ndl_stamp)
 
 
+def detect_fore_edge_trims(img: np.ndarray, spread_side: str) -> tuple[int, int, int, int]:
+    """Detect paper-edge stripe/shadow bands on fore-edge, top, and bottom of a split page.
+
+    Returns (trim_left, trim_top, trim_right, trim_bottom) in pixels. Never trims the
+    gutter side and stops before glyph-like connected components so text and folios stay intact.
+    """
+    if spread_side not in ("L", "R"):
+        return (0, 0, 0, 0)
+    from .geometry.margin import ink_threshold
+
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    h, w = gray.shape
+    if h < 100 or w < 100:
+        return (0, 0, 0, 0)
+
+    interior = gray[int(0.1 * h):int(0.9 * h), int(0.1 * w):int(0.9 * w)]
+    paper_med = float(np.percentile(interior, 75))
+    thr = min(ink_threshold(gray), max(120, int(paper_med - 28)))
+    dark = (gray <= thr).astype(np.uint8)
+
+    def _scan_side(axis: int, from_end: bool, max_trim: int) -> int:
+        if max_trim <= 0:
+            return 0
+        if axis == 0:
+            band = dark[:, w - max_trim:w] if from_end else dark[:, :max_trim]
+            if from_end:
+                band = band[:, ::-1]
+            cross_len = h
+        else:
+            band = dark[h - max_trim:h, :] if from_end else dark[:max_trim, :]
+            if from_end:
+                band = band[::-1, :]
+            cross_len = w
+
+        is_stripe = np.zeros(max_trim, dtype=bool)
+        for d in range(max_trim):
+            line = band[:, d] if axis == 0 else band[d, :]
+            nz = np.flatnonzero(line)
+            if nz.size == 0:
+                continue
+            df = nz.size / cross_len
+            sf = (int(nz[-1]) - int(nz[0]) + 1) / cross_len
+            if (df >= 0.005 and sf >= 0.25) or df >= 0.08:
+                is_stripe[d] = True
+
+        scan_w = min(max_trim * 2, w if axis == 0 else h)
+        if axis == 0:
+            ext_band = dark[:, w - scan_w:w] if from_end else dark[:, :scan_w]
+            if from_end:
+                ext_band = ext_band[:, ::-1]
+        else:
+            ext_band = dark[h - scan_w:h, :] if from_end else dark[:scan_w, :]
+            if from_end:
+                ext_band = ext_band[::-1, :]
+
+        n_cc, _, stats, _ = cv2.connectedComponentsWithStats(ext_band, connectivity=8)
+        barrier = max_trim
+        min_glyph = max(7, round(0.003 * max(h, w)))
+        for i in range(1, n_cc):
+            cx, cy, cw, ch, area = stats[i]
+            depth0 = cx if axis == 0 else cy
+            depth_span = cw if axis == 0 else ch
+            along_span = ch if axis == 0 else cw
+            if depth0 <= 2:
+                continue
+            d_end = min(max_trim, depth0 + depth_span)
+            if depth0 < max_trim and np.all(is_stripe[depth0:d_end]):
+                continue
+            if along_span >= min_glyph and depth_span >= min_glyph and area >= 50:
+                aspect = depth_span / max(1, along_span)
+                if 0.25 <= aspect <= 4.0:
+                    barrier = min(barrier, max(0, depth0 - 4))
+
+        limit = min(max_trim, barrier)
+        if limit <= 0:
+            return 0
+
+        trim = 0
+        gap = 0
+        max_gap = max(12, round(0.008 * (w if axis == 0 else h)))
+        seen_edge = False
+        for d in range(limit):
+            if is_stripe[d]:
+                seen_edge = True
+                gap = 0
+                trim = d + 1
+            else:
+                if seen_edge:
+                    gap += 1
+                    if gap > max_gap:
+                        break
+                elif d > max_gap:
+                    break
+        return trim
+
+    max_x = round(0.05 * w)
+    max_y = round(0.04 * h)
+    tl = _scan_side(0, False, max_x) if spread_side == "L" else 0
+    tr = _scan_side(0, True, max_x) if spread_side == "R" else 0
+    tt = _scan_side(1, False, max_y)
+    tb = _scan_side(1, True, max_y)
+    return (tl, tt, tr, tb)
+
+
 def split_spreads(loaded: Iterable[LoadedPage], plan: list[Spread]) -> Iterator[LoadedPage]:
     """Expand selected frames while indexing them in the complete book's order."""
     by_raw = {}
@@ -323,6 +497,13 @@ def split_spreads(loaded: Iterable[LoadedPage], plan: list[Spread]) -> Iterator[
             split_ref = replace(ref, page_index=index, source_page_index=ref.raw_page_index,
                                 spread_side=side, paper=list(crop))
             page = orient(original, split_ref)
+            tl, tt, tr, tb = detect_fore_edge_trims(page, side)
+            if tl or tt or tr or tb:
+                x0, y0, x1, y1 = crop
+                trimmed = (x0 + tl, y0 + tt, x1 - tr, y1 - tb)
+                if trimmed[2] - trimmed[0] >= 2 and trimmed[3] - trimmed[1] >= 2:
+                    split_ref = replace(split_ref, paper=list(trimmed))
+                    page = orient(original, split_ref)
             # Downsample after cropping so pixels outside the paper cannot
             # bleed into the raster passed to the OCR engine.
             ocr, split_ref.ocr_scale = _downscale_for_ocr(page, dpi)
