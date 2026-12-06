@@ -249,6 +249,15 @@ Intel NPU で実機確認済みの Paddle 経路は `--text-engine ppocr-v6 --ru
 しますが、レビュー UI の **tone**（`auto`/`gray`/`color`）で固定もできます
 （`Region.tone`、MRC のオーバーレイ符号化に反映）。
 
+## NDL 分割 PDF の結合（`ndl-join`）
+
+国立国会図書館デジタルコレクションの PDF は 100 コマ単位で分割ダウンロードされます。`hokusai-press ndl-join` は指定したファイル・フォルダ・glob から NDL PDF を PID ごとにまとめ、ブラウザの連番（無印・` (1)`・` (2)`…）順に埋め込み画像を再圧縮せず 1 冊の非暗号化 PDF へ結合します（境界コマ重複・途中 100 コマ未満・PID/書名不一致を検査し、異常時は停止します。`--force` で続行、`--dry-run` で確認のみ、`--name-by-title` で書名ベース命名）。結合した PDF を `hokusai-press run` に渡して処理します。
+
+```bash
+hokusai-press ndl-join ~/Downloads/digidepo_*.pdf --out joined/ --name-by-title
+hokusai-press run joined/digidepo_12155404.pdf --out out/ --scan-layout auto
+```
+
 ## ライセンス
 
 - 本リポジトリのコード: **GPL-3.0-or-later**。精密傾き補正・ノンブル基準マージンは

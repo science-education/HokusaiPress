@@ -561,6 +561,21 @@ def main(argv=None) -> int:
     p_cover.add_argument("--openvino-cache-dir", default=None)
     p_cover.add_argument("--runtime", default=None)
 
+    p_ndl = sub.add_parser(
+        "ndl-join",
+        help="losslessly join split NDL Digital Collection PDFs (100 frames each) by PID",
+    )
+    p_ndl.add_argument("source", nargs="+",
+                       help="PDF file(s), folder(s) (all *.pdf), or glob")
+    p_ndl.add_argument("--out", default=None,
+                       help="output PDF path (single PID) or folder (default: current directory)")
+    p_ndl.add_argument("--name-by-title", action="store_true",
+                       help="name output as 『Title』（Author）.pdf from PDF metadata")
+    p_ndl.add_argument("--force", action="store_true",
+                       help="proceed even if validation detects anomalies")
+    p_ndl.add_argument("--dry-run", action="store_true",
+                       help="inspect and display join plan without writing PDFs")
+
     args = parser.parse_args(argv)
     adjust = getattr(args, "highlighter_stroke_adjust", None)
     if adjust is not None and not isfinite(adjust):
@@ -1148,6 +1163,62 @@ def main(argv=None) -> int:
                 failed += 1
                 print(f"[FAIL] {os.path.basename(src)}: {e}", flush=True)
         return 1 if failed else 0
+
+    if args.command == "ndl-join":
+        from .ndl_join import JoinError, execute_join, plan_joins
+
+        try:
+            plans = plan_joins(
+                args.source,
+                out_arg=args.out,
+                name_by_title=args.name_by_title,
+            )
+        except JoinError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+
+        # Check output path collisions across plans
+        seen_out: dict[str, str] = {}
+        for plan in plans:
+            key = _norm_path(plan.output_path)
+            if key in seen_out:
+                print(
+                    f"error: output path collision: '{plan.output_path}' for "
+                    f"pid={plan.pid} and pid={seen_out[key]}",
+                    file=sys.stderr,
+                )
+                return 1
+            seen_out[key] = plan.pid
+
+        has_errors = False
+        for plan in plans:
+            parts_desc = ", ".join(
+                f"{os.path.basename(pt.path)} ({pt.page_count})"
+                for pt in plan.parts
+            )
+            prefix = "[dry-run] " if args.dry_run else ""
+            print(
+                f"{prefix}pid={plan.pid} | {plan.title or '(no title)'} | "
+                f"inputs=[{parts_desc}] | total={plan.total_pages} -> {plan.output_path}",
+                flush=True,
+            )
+            for w in plan.warnings:
+                print(f"  warning: {w}", flush=True)
+            for err in plan.errors:
+                tag = "warning (--force)" if args.force else "error"
+                print(f"  {tag}: {err}", flush=True)
+            if plan.errors:
+                has_errors = True
+
+        if has_errors and not args.force:
+            return 1
+
+        if args.dry_run:
+            return 0
+
+        for plan in plans:
+            execute_join(plan, force=args.force, dry_run=False)
+        return 0
 
     return 1
 
