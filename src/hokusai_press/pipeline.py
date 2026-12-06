@@ -459,7 +459,7 @@ def analyze_document(
     # load (rebuild, remargin, review UI) sees the same page.
     from . import orientation as orient_mod
     from .source import (
-        find_paper, find_paper_by_book_size, orient, pdf_page_sizes,
+        find_paper, find_paper_by_book_size, find_paper_on_black_bed, orient, pdf_page_sizes,
     )
 
     page_sizes = pdf_page_sizes(path) if pages is not None and not plan else []
@@ -488,6 +488,18 @@ def analyze_document(
             stored_map = cand_map
             total_pages = len(cand_map)
 
+    dominant_landscape: bool | None = None
+    if not plan:
+        is_landscape = [o.shape[1] > o.shape[0] for (_s, o, _w, _d) in loaded]
+        if len(page_sizes) >= 3:
+            dominant_landscape = sum(pw > ph for pw, ph in page_sizes) * 2 > len(page_sizes)
+        elif len(loaded) >= 3:
+            dominant_landscape = sum(is_landscape) * 2 > len(loaded)
+    book_pt = (
+        _book_median_pt(page_sizes, loaded, dominant_landscape)
+        if dominant_landscape is not None else None
+    )
+
     reoriented: set[int] = set()
     if not plan and pages is not None and stored_map is not None:
         fixed = []
@@ -497,6 +509,16 @@ def analyze_document(
                 if stages.crop_paper and sp.source.paper is not None:
                     s.paper = list(sp.source.paper)
                 s.rotate = 0 if keep_orientation else int(sp.source.rotate or 0)
+                # A partial rerun normally inherits geometry. Recheck automatic
+                # quarter-turns because old runs could turn the entire black bed.
+                if sp.source.rotate in (90, 270) and sp.review_status in (
+                    ReviewStatus.AUTO, ReviewStatus.NEEDS_REVIEW,
+                ):
+                    exp_wh = _expected_px(book_pt, d)
+                    paper = find_paper_on_black_bed(o, *exp_wh) if exp_wh else None
+                    if paper is not None:
+                        s.paper = paper
+                        s.rotate = 0
                 if s.rotate:
                     reoriented.add(s.page_index)
                 if s.paper or s.rotate:
@@ -504,17 +526,8 @@ def analyze_document(
                     w = orient(w, s, s.ocr_scale)
             fixed.append((s, o, w, d))
         loaded = fixed
-    elif not plan:
-        is_landscape = [o.shape[1] > o.shape[0] for (_s, o, _w, _d) in loaded]
-        dominant_landscape: bool | None = None
-        if pages is not None and len(page_sizes) >= 3:
-            all_landscape = [pw > ph for pw, ph in page_sizes]
-            dominant_landscape = sum(all_landscape) * 2 > len(all_landscape)
-        elif len(loaded) >= 3:
-            dominant_landscape = sum(is_landscape) * 2 > len(loaded)
-
-        if dominant_landscape is not None and (stages.crop_paper or not keep_orientation):
-            book_pt = _book_median_pt(page_sizes, loaded, dominant_landscape)
+    elif dominant_landscape is not None:
+        if stages.crop_paper or not keep_orientation:
             fixed = []
             engine = None
             for (s, o, w, d), landscape in zip(loaded, is_landscape):
@@ -522,15 +535,11 @@ def analyze_document(
                 exp_wh = _expected_px(book_pt, d)
                 box = None
                 used_size_fallback = False
-                if landscape != dominant_landscape:
-                    box = find_paper(o) if stages.crop_paper else None
-                    if box is not None:
-                        pw, ph = box[2] - box[0], box[3] - box[1]
-                        cw, ch = (ph, pw) if ((pw > ph) != dominant_landscape) else (pw, ph)
-                    else:
-                        cw, ch = (raw_h, raw_w)
-                else:
-                    cw, ch = float(raw_w), float(raw_h)
+                if stages.crop_paper and landscape != dominant_landscape:
+                    if exp_wh is not None:
+                        box = find_paper_on_black_bed(o, *exp_wh)
+                    if box is None:
+                        box = find_paper(o)
 
                 if stages.crop_paper and exp_wh is not None:
                     exp_w, exp_h = exp_wh

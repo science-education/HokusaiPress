@@ -220,6 +220,51 @@ def test_a8_partial_pages_crops_bed_and_rotates_via_pdf_sizes_and_db(tmp_path, m
         st.close()
 
 
+def test_black_bed_crops_upright_sheet_and_preserves_sideways_page(tmp_path):
+    from hokusai_press import pipeline
+    from hokusai_press.store import Store
+
+    upright = _bars_img()
+    bed = np.zeros((380, 660, 3), dtype=np.uint8)
+    bed[:, 210:450] = upright
+    sideways = cv2.rotate(upright, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    path = _make_pdf_from_arrays(
+        tmp_path / "black_bed.pdf", [upright] * 3 + [bed, sideways],
+    )
+    db_path = str(tmp_path / "black_bed.db")
+
+    pipeline.run(path, str(tmp_path / "full.pdf"), db_path=db_path, use_ocr=False)
+    store = Store(db_path)
+    try:
+        bed_page = store.get_page("black_bed.pdf", 3).params
+        sideways_page = store.get_page("black_bed.pdf", 4).params
+        assert bed_page.source.paper == [210.0, 0.0, 450.0, 380.0]
+        assert bed_page.source.rotate == 0
+        assert sideways_page.source.paper is None
+        assert sideways_page.source.rotate == 90
+
+        # Simulate a database made by the old detector.
+        bed_page.source.paper = [0.0, 24.0, 660.0, 350.0]
+        bed_page.source.rotate = 270
+        store.upsert_page("black_bed.pdf", 3, bed_page)
+    finally:
+        store.close()
+
+    pipeline.run(
+        path, str(tmp_path / "partial.pdf"), db_path=db_path, use_ocr=False, pages={3, 4},
+    )
+    store = Store(db_path)
+    try:
+        bed_page = store.get_page("black_bed.pdf", 3).params
+        sideways_page = store.get_page("black_bed.pdf", 4).params
+        assert bed_page.source.paper == [210.0, 0.0, 450.0, 380.0]
+        assert bed_page.source.rotate == 0
+        assert sideways_page.source.paper is None
+        assert sideways_page.source.rotate == 90
+    finally:
+        store.close()
+
+
 def test_find_paper_by_book_size_and_region_rotation():
     """Oversized landscape scan with a dark portrait sheet in the center ->
     find_paper_by_book_size finds the portrait window, and
