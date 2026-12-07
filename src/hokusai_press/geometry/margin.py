@@ -969,6 +969,9 @@ def _x_anchor(x0: float, x1: float, side: str) -> float:
 
 OUTER_FOLIO_MIN_GAP_MM = 8.0
 OUTER_FOLIO_MIRROR_MM = 5.0
+# apply the outer-folio frame only when centring the body alone would leave
+# the folio column closer than this to the fore edge
+OUTER_FOLIO_GATE_MM = 6.0
 
 
 def _outer_folio_frame(pages, bodies, anchored) -> dict:
@@ -1105,6 +1108,14 @@ def normalize_margins_pass1(pages, output_margin_mm: float = 5.0) -> dict:
         W, H = tw + 2 * side, th + top + bottom
     else:
         W, H = uni_w + 2 * default_margin, uni_h + 2 * default_margin
+    if outer_frame and dom is not None:
+        # Only an exception: keep the centred body unless that placement
+        # would push the outer folio column against the paper edge. A book
+        # whose folios already keep a fore-edge margin when the body is
+        # centred (高等学校 教科と探究: ~12 mm vs ~10 mm in the scan) is left as is.
+        centred_clear = min((W + tw) / 2 - frame[2] for frame in outer_frame.values())
+        if centred_clear >= OUTER_FOLIO_GATE_MM / 25.4:
+            outer_frame = {}
     if outer_frame:
         # Centre the virtual type area including the folio column, with one
         # shared outer clearance for the two facing pages.

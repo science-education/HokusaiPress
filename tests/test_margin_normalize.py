@@ -34,6 +34,10 @@ def _outer_folio_pages(layout="outer"):
             cx = x0 - 40 if left else x0 + 1140
         elif layout == "center":
             cx = 900
+        elif layout == "roomy":
+            # outside the body (15 mm), but a centred body still leaves the
+            # folio ~19 mm from the fore edge: no exception needed
+            cx = x0 - 150 if left else x0 + 1250
         folio = Box(cx - 10, 2330, cx + 10, 2350) if i < 18 else None
         p = _numbered_page(i, content, 1800, 2500, folio, dpi=254)
         p.margin.nombre_source = ("geom" if layout == "geom" else "folio") if folio else None
@@ -66,7 +70,7 @@ def test_outer_folio_frame_centres_facing_pages_even_without_detected_folios():
         assert crop.x0 <= p.margin.content.x0 < p.margin.content.x1 <= crop.x1
 
 
-@pytest.mark.parametrize("layout", ["near", "one_side", "center", "geom", "vertical", "few"])
+@pytest.mark.parametrize("layout", ["near", "one_side", "center", "roomy", "geom", "vertical", "few"])
 def test_outer_folio_frame_leaves_other_layouts_on_body_registration(layout):
     pages = _outer_folio_pages(layout)
     if layout == "few":
