@@ -54,6 +54,8 @@ class DecidedBy(str, Enum):
 # Flag reasons that send a page to the review queue. Keep these stable; they
 # are logged and later feed the decision-learning model.
 class Flag(str, Enum):
+    USER_REPORT = "user_report"
+    OUTPUT_POSITION = "output_position_outlier"
     DESKEW_LOW_CONF = "deskew_low_confidence"
     MARGIN_NOT_FOUND = "margin_not_found"
     MARGIN_INCONSISTENT = "margin_inconsistent_with_neighbors"
@@ -219,6 +221,8 @@ class PageParams:
     page_number_source: Optional[str] = None
     output_stages: Optional[OutputStages] = None
     highlighter_stroke_adjust: Optional[float] = None
+    review_shift: Optional[tuple[float, float]] = None  # deskewed source pixels
+    review_binarize: Optional[str] = None
 
     def needs_review(self) -> bool:
         return self.review_status == ReviewStatus.NEEDS_REVIEW
@@ -285,7 +289,8 @@ class Document:
 def _model_fields(fields):
     """Keep the serialized payload of an unsplit page backward-compatible."""
     return {key: value for key, value in fields
-            if value is not None or key not in ("source_page_index", "spread_side")}
+            if value is not None or key not in (
+                "source_page_index", "spread_side", "review_shift", "review_binarize")}
 
 
 def _enc(obj):
@@ -353,6 +358,8 @@ def _decode_page(d) -> PageParams:
         blank=d.get("blank", False),
         output_stages=OutputStages(**d["output_stages"]) if d.get("output_stages") else None,
         highlighter_stroke_adjust=d.get("highlighter_stroke_adjust"),
+        review_shift=tuple(d["review_shift"]) if d.get("review_shift") else None,
+        review_binarize=d.get("review_binarize"),
     )
 
 

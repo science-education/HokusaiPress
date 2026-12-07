@@ -844,6 +844,9 @@ def analyze_document(
         params.review_status = (
             ReviewStatus.NEEDS_REVIEW if params.flags else ReviewStatus.AUTO
         )
+    from .review_detection import flag_positions
+
+    flag_positions(norm_pages, doc.blank_insert_before)
     if plan:
         # The analysis buffers may already have had shadows whitened. Pass the
         # raw crop to the renderer, just as rebuild does with the saved ref.

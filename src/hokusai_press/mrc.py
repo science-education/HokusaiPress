@@ -189,7 +189,8 @@ class MrcPageBuilder:
                     photo_boxes_px: list, mode: str,
                     vector_fills: list | None = None,
                     tint_zones: list | None = None,
-                    tone_alpha: np.ndarray | None = None, *, despeckle: bool = True) -> dict:
+                    tone_alpha: np.ndarray | None = None, *, despeckle: bool = True,
+                    binarization: str | None = None) -> dict:
         """Pure per-page encode (G4/JPEG/posterize): reads only this call's
         arguments plus read-only config set in __init__ (self.compress/scale/
         tint_scale/jpeg_quality/ink_valley, never mutated after construction).
@@ -214,7 +215,7 @@ class MrcPageBuilder:
             base_pdf = encode_page_pdf(out_bgr, mode, self.compress)
             overlays = []
         else:
-            binary = binarize_bw(out_bgr, self.ink_valley)  # {0,255}, 2-pass valley
+            binary = binarize_bw(out_bgr, self.ink_valley, binarization)
             overlays = []
             for box in photo_boxes_px:
                 x0, y0, x1, y1 = box[:4]

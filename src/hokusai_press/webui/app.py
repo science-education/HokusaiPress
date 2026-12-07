@@ -52,7 +52,7 @@ class HighlighterEdit(BaseModel):
     highlighter_stroke_adjust: Optional[FiniteFloat]
 
 
-def create_app(db_path: str):
+def create_app(db_path: str, *, library=None, ocr_dir=None, out_dir=None):
     from fastapi import FastAPI, HTTPException
     from fastapi.responses import HTMLResponse, Response
 
@@ -66,6 +66,9 @@ def create_app(db_path: str):
         return page - 1
 
     store = Store(db_path)
+    from .archive import register_archive
+
+    register_archive(app, store, library, ocr_dir, out_dir)
 
     # Small cache of extracted originals: a single page view fires analysis.png
     # and output.png back to back, both needing the same original. Re-extracting
@@ -120,20 +123,6 @@ def create_app(db_path: str):
                 return f"/page/{r.doc_id}/{r.page_index + 1}"
         r0 = rows[0]
         return f"/page/{r0.doc_id}/{r0.page_index + 1}"
-
-    @app.get("/", response_class=HTMLResponse)
-    def index():
-        rows = store.review_queue()
-        items = "".join(
-            f'<li><a href="/page/{r.doc_id}/{r.page_index + 1}">{r.doc_id} '
-            f"p{r.page_index + 1}</a> &mdash; {', '.join(r.flags)}</li>"
-            for r in rows
-        )
-        return (
-            "<h2>review queue</h2>"
-            f"<p>{len(rows)} pages awaiting review</p>"
-            f"<ul>{items or '<li>empty</li>'}</ul>"
-        )
 
     @app.get("/page/{doc_id}/{page}", response_class=HTMLResponse)
     def page_view(doc_id: str, page: int):
@@ -634,9 +623,10 @@ setMode(localStorage.getItem('hp_mode') || 'gray');   // restore last mode
     return app
 
 
-def serve(db_path: str, host: str = "127.0.0.1", port: int = 8765) -> None:
+def serve(db_path: str, host: str = "127.0.0.1", port: int = 8765, *,
+          library=None, ocr_dir=None, out_dir=None) -> None:
     import uvicorn
 
-    app = create_app(db_path)
+    app = create_app(db_path, library=library, ocr_dir=ocr_dir, out_dir=out_dir)
     print(f"HokusaiPress review UI -> http://{host}:{port}")
     uvicorn.run(app, host=host, port=port)
