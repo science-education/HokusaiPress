@@ -251,6 +251,74 @@ class Store:
             ).fetchall()
         return [r["doc_id"] for r in rows]
 
+    def review_entries(self, doc_id: str = "", status: str = "") -> list[dict]:
+        with self._lock:
+            rows = self.conn.execute(
+                """SELECT doc_id, page_index, review_status, flags FROM pages
+                   WHERE (review_status='needs_review' OR flags<>'[]')
+                   AND (?='' OR doc_id=?) AND (?='' OR review_status=?)
+                   ORDER BY doc_id, page_index""", (doc_id, doc_id, status, status),
+            ).fetchall()
+        return [dict(row, flags=json.loads(row["flags"])) for row in rows]
+
+    def page_counts(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self.conn.execute("SELECT doc_id, count(*) FROM pages GROUP BY doc_id"))
+
+    def page_count(self, doc_id: str) -> int:
+        with self._lock:
+            return self.conn.execute("SELECT count(*) FROM pages WHERE doc_id=?", (doc_id,)).fetchone()[0]
+
+    def add_position_flags(self, doc_id: str, indices) -> int:
+        from .model import Flag
+
+        flag = Flag.OUTPUT_POSITION.value
+        with self._lock, self.conn:
+            cursor = self.conn.executemany(
+                """UPDATE pages
+                   SET flags=json_insert(flags,'$[#]',?), review_status='needs_review',
+                       params_json=json_set(params_json,'$.flags[#]',?,'$.review_status','needs_review'),
+                       updated_at=?
+                   WHERE doc_id=? AND page_index=? AND review_status IN ('auto','needs_review')
+                   AND NOT EXISTS (SELECT 1 FROM json_each(pages.flags) WHERE value=?)""",
+                ((flag, flag, time.time(), doc_id, i, flag) for i in indices),
+            )
+            return cursor.rowcount
+
+    def feedback(self, doc_id=None, page_index=None) -> list[dict]:
+        with self._lock:
+            rows = self.conn.execute(
+                """SELECT * FROM decisions WHERE field IN ('report', 'candidate', 'review_approve')
+                   AND (? IS NULL OR doc_id=?) AND (? IS NULL OR page_index=?)
+                   ORDER BY id""", (doc_id, doc_id, page_index, page_index),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def record_feedback(self, changes) -> None:
+        """Commit each page update and its feedback as one transaction."""
+        with self._lock, self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            for row, params, kind, value, features in changes:
+                current = self.get_page(row.doc_id, row.page_index)
+                if current is None or current.params != row.params:
+                    raise ValueError("頁の内容が更新されました。再読み込みしてください。")
+                now = time.time()
+                self.conn.execute(
+                    """UPDATE pages SET params_json=?, review_status=?, flags=?, updated_at=?
+                       WHERE doc_id=? AND page_index=?""",
+                    (json.dumps(_page_to_dict(params), ensure_ascii=False),
+                     params.review_status.value, json.dumps([f.value for f in params.flags]),
+                     now, row.doc_id, row.page_index),
+                )
+                self.conn.execute(
+                    """INSERT INTO decisions(doc_id,page_index,decided_by,field,old_value,
+                       new_value,features,created_at) VALUES(?,?,?,?,?,?,?,?)""",
+                    (row.doc_id, row.page_index, "user", kind,
+                     json.dumps({"review_status": row.review_status}),
+                     json.dumps(value, ensure_ascii=False),
+                     json.dumps(features, ensure_ascii=False, default=str), now),
+                )
+
     def get_doc_meta(self, doc_id: str) -> dict:
         """Return document-level metadata dict (empty dict if absent)."""
         with self._lock:

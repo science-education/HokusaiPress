@@ -440,6 +440,18 @@ def main(argv=None) -> int:
     p_web.add_argument("--db", default="hokusai.db")
     p_web.add_argument("--host", default="127.0.0.1")
     p_web.add_argument("--port", type=int, default=8765)
+    p_web.add_argument("--library", help="書籍スキャン（元データ）のフォルダー")
+    p_web.add_argument("--ocr-dir", help="OCR済 PDFのフォルダー")
+    p_web.add_argument("--out-dir", help="修正後PDFの出力フォルダー (既定: C:/tmp/hp_fixui/out)")
+
+    p_feedback = sub.add_parser("feedback", help="export review feedback")
+    feedback_sub = p_feedback.add_subparsers(dest="feedback_command", required=True)
+    p_export = feedback_sub.add_parser("export")
+    p_export.add_argument("--db", default="hokusai.db")
+    p_export.add_argument("--csv", nargs="?", const="-", required=True, metavar="PATH")
+    p_detect = feedback_sub.add_parser("detect", help="inspect stored page placement")
+    p_detect.add_argument("--db", default="hokusai.db")
+    p_detect.add_argument("--doc", help="scan one book instead of the whole database")
 
     p_re = sub.add_parser("rebuild",
                           help="DB に保存した処理結果と描画オプションから PDF を再生成")
@@ -937,7 +949,33 @@ def main(argv=None) -> int:
     if args.command == "review":
         from .webui.app import serve
 
-        serve(args.db, host=args.host, port=args.port)
+        serve(args.db, host=args.host, port=args.port, library=args.library,
+              ocr_dir=args.ocr_dir, out_dir=args.out_dir)
+        return 0
+
+    if args.command == "feedback":
+        from .review import export_feedback
+        from .store import Store
+
+        store = Store(args.db)
+        try:
+            if args.feedback_command == "detect":
+                from .review_detection import position_outliers
+
+                for doc_id in [args.doc] if args.doc else store.doc_ids():
+                    rows = store.list_pages(doc_id)
+                    insertions = store.get_doc_meta(doc_id).get("blank_insert_before", [])
+                    found = position_outliers([row.params for row in rows], insertions)
+                    count = store.add_position_flags(doc_id, found)
+                    if count:
+                        print(f"{doc_id}: {count}")
+            elif args.csv == "-":
+                export_feedback(store, sys.stdout)
+            else:
+                with open(args.csv, "w", encoding="utf-8-sig", newline="") as stream:
+                    export_feedback(store, stream)
+        finally:
+            store.close()
         return 0
 
     if args.command == "rebuild":

@@ -48,7 +48,10 @@ def _crop_scale_transform(
     h, w = original_shape[:2]
     stages = params.output_stages or OutputStages()
     if stages.corrected_input and params.source.path.lower().endswith(".pdf"):
-        return np.eye(3), (w, h), 1.0
+        transform = np.eye(3)
+        if params.review_shift:
+            transform[:2, 2] = params.review_shift
+        return transform, (w, h), 1.0
     dpi = params.dpi or settings.target_dpi
     # crop box in deskewed frame. Prefer the normalized crop (uniform size,
     # nombre-anchored) when margin normalization has run; otherwise fall back
@@ -95,6 +98,8 @@ def _crop_scale_transform(
     A = np.array([[scale, 0, -scale * cx0 + extra_x],
                   [0, scale, -scale * cy0 + extra_y],
                   [0, 0, 1]], dtype=np.float64)
+    if params.review_shift:
+        A[:2, 2] += np.asarray(params.review_shift) * scale
     out_size = (out_w, out_h)
     return A, out_size, scale
 
@@ -254,7 +259,8 @@ def render_page_image(
             undo_deskew = cv2.getRotationMatrix2D((w / 2, h / 2), -params.deskew.angle_deg, 1.0)
             protected = _map_box(margin.nombre_box, undo_deskew)
         clean = remove_edge_shadows(clean, protected=protected) if protected else remove_edge_shadows(clean)
-    if stages.corrected_input and out_size == clean.shape[1::-1] and not params.deskew.angle_deg:
+    if (stages.corrected_input and out_size == clean.shape[1::-1]
+            and not params.deskew.angle_deg and not params.review_shift):
         out = clean.copy()
     else:
         out = cv2.warpAffine(clean, M, out_size, flags=cv2.INTER_AREA,
@@ -425,7 +431,8 @@ def _raster_tint_zones(
     return build_tint_zones(gray, panels, text_boxes)
 
 
-def binarize_bw(bgr: np.ndarray, book_valley: "int | None" = None) -> np.ndarray:
+def binarize_bw(bgr: np.ndarray, book_valley: "int | None" = None,
+                method: str | None = None) -> np.ndarray:
     """{0,255} single-channel bw layer. Threshold is Otsu (the real ink/paper
     valley, kept as is so light strokes survive); on a degenerate near-blank page
     -- high Otsu with no genuinely dark pixels -- ink_threshold drops to the
@@ -437,12 +444,17 @@ def binarize_bw(bgr: np.ndarray, book_valley: "int | None" = None) -> np.ndarray
 
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
     thr = ink_threshold(gray, book_valley)
+    if method in ("lighter", "darker"):
+        thr = int(np.clip(thr + (-22 if method == "lighter" else 22), 1, 254))
     bw = np.where(gray <= thr, 0, 255).astype(np.uint8)
     # Deeply browned/unevenly illuminated paper (e.g. 3035925 p1-20) pulls global
     # Otsu into the paper range, turning darkened margins/shadows solid black.
     # Normalize local paper background only when global Otsu crushes >13% of an
     # aged-paper page (white-paper pages have p80 >= 245 and take the fast path).
-    if thr >= 150 and float((bw == 0).mean()) > 0.13 and float(np.percentile(gray, 80)) < 245.0:
+    if method == "local" or (
+        method is None and thr >= 150 and float((bw == 0).mean()) > 0.13
+        and float(np.percentile(gray, 80)) < 245.0
+    ):
         k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))
         bg = cv2.GaussianBlur(cv2.morphologyEx(gray, cv2.MORPH_CLOSE, k), (31, 31), 0)
         norm = np.clip(
@@ -471,7 +483,7 @@ def _compose_bilevel_canvas(
     from .mrc import _despeckle_bilevel, _is_grayish, apply_vector_fills_to_bilevel
 
     h, w = out_bgr.shape[:2]
-    binary = binarize_bw(out_bgr, getattr(settings, "ink_valley", None))
+    binary = binarize_bw(out_bgr, settings.ink_valley, params.review_binarize)
     valid_photos = []
     for (x0, y0, x1, y1, tone) in photo_boxes:
         x0i, y0i = max(0, int(x0)), max(0, int(y0))
@@ -643,6 +655,7 @@ def _render_and_encode_page(args) -> dict:
         out_bgr, lines if stages.text_layer else [], photo_boxes, mode,
         vecfills, tint_zones, tone_alpha=tone_alpha,
         despeckle=settings.despeckle and stages.despeckle,
+        binarization=params.review_binarize,
     )
 
 
