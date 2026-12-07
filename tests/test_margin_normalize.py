@@ -1,5 +1,7 @@
-from hokusai_press.geometry.margin import normalize_margins
-from hokusai_press.model import Box, Deskew, Margin, PageParams, SourceRef
+import pytest
+
+from hokusai_press.geometry.margin import normalize_margins, normalize_margins_pass1
+from hokusai_press.model import Box, Deskew, Margin, PageParams, Region, RegionKind, SourceRef
 
 
 def _page(idx, content, dpi=600, nombre=None):
@@ -18,6 +20,64 @@ def _numbered_page(idx, content, page_w, page_h, nombre, dpi=600):
     p = _page(idx, content, dpi=dpi, nombre=nombre)
     p.margin.page_w, p.margin.page_h = page_w, page_h
     return p
+
+
+def _outer_folio_pages(layout="outer"):
+    pages = []
+    for i in range(20):
+        left = i % 2 == 1
+        x0 = 580 if left else 120
+        notes = Box(275, 150, 560, 750) if left else Box(1240, 150, 1525, 750)
+        content = Box(min(x0, notes.x0), 150, max(x0 + 1100, notes.x1), 2200)
+        cx = 280 if left else 1520
+        if layout == "near" or (layout == "one_side" and left):
+            cx = x0 - 40 if left else x0 + 1140
+        elif layout == "center":
+            cx = 900
+        folio = Box(cx - 10, 2330, cx + 10, 2350) if i < 18 else None
+        p = _numbered_page(i, content, 1800, 2500, folio, dpi=254)
+        p.margin.nombre_source = ("geom" if layout == "geom" else "folio") if folio else None
+        p.regions = [
+            Region(RegionKind.TEXT, Box(x0, y, x0 + 1100, y + 30))
+            for y in (250, 450, 650, 1700, 2170)
+        ]
+        if layout == "vertical":
+            p.regions = [
+                Region(RegionKind.TEXT, Box(x, 250, x + 30, 2200))
+                for x in range(x0, x0 + 1100, 200)
+            ]
+        pages.append(p)
+    return pages
+
+
+def test_outer_folio_frame_centres_facing_pages_even_without_detected_folios():
+    pages = _outer_folio_pages()
+    pass1 = normalize_margins_pass1(pages)
+    assert pass1["outer_frame_ids"] == {id(p) for p in pages}
+    for i, p in enumerate(pages):
+        assert p.margin.crop.x0 == pytest.approx(-75 if i % 2 == 0 else 75)
+        assert p.margin.crop.width == pytest.approx(1800)
+
+    normalize_margins(pages)
+    for i, p in enumerate(pages):
+        crop = p.margin.crop
+        clearance = 270 - crop.x0 if i % 2 else crop.x1 - 1530
+        assert clearance == pytest.approx(195)
+        assert crop.x0 <= p.margin.content.x0 < p.margin.content.x1 <= crop.x1
+
+
+@pytest.mark.parametrize("layout", ["near", "one_side", "center", "geom", "vertical", "few"])
+def test_outer_folio_frame_leaves_other_layouts_on_body_registration(layout):
+    pages = _outer_folio_pages(layout)
+    if layout == "few":
+        for p in pages[10:]:
+            p.margin.nombre_box = None
+    baseline = _outer_folio_pages(layout)
+    for p in baseline:
+        p.margin.nombre_box = None
+    assert not normalize_margins_pass1(pages)["outer_frame_ids"]
+    normalize_margins_pass1(baseline)
+    assert [p.margin.crop for p in pages] == [p.margin.crop for p in baseline]
 
 
 def test_uniform_size_for_the_bulk_outlier_gets_own_size_no_clip():
