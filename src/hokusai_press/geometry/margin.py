@@ -967,6 +967,64 @@ def _x_anchor(x0: float, x1: float, side: str) -> float:
     return (x0 + x1) / 2.0
 
 
+OUTER_FOLIO_MIN_GAP_MM = 8.0
+OUTER_FOLIO_MIRROR_MM = 5.0
+
+
+def _outer_folio_frame(pages, bodies, anchored) -> dict:
+    """Return per-parity (left, inner inset, frame width, outer inset), in inches."""
+    samples = {0: [], 1: []}
+    for p in pages:
+        m = p.margin
+        n = m.nombre_box
+        if (anchored.get(id(p)) != "h" or p.blank or m.tinted or n is None
+                or m.nombre_source not in ("ocr", "folio", "manual")):
+            continue
+        b = bodies[id(p)][1]
+        dpi = p.dpi
+        cx, cy = (n.x0 + n.x1) / 2, (n.y0 + n.y1) / 2
+        fx, fy = cx / m.page_w, cy / m.page_h
+        if not (0 < fx < 0.25 or 0.75 < fx < 1):
+            continue
+        if not (0 < fy < 0.16 or 0.84 < fy < 1):
+            continue
+        if b.y0 <= cy <= b.y1:
+            continue
+        if not (0.2 < _px_to_mm(n.width, dpi) <= 30.0
+                and 0.5 < _px_to_mm(n.height, dpi) <= 15.0):
+            continue
+        left = fx < 0.25
+        gap = b.x0 - cx if left else cx - b.x1
+        inner = m.page_w - b.x1 if left else b.x0
+        span = b.x1 - n.x0 if left else n.x1 - b.x0
+        outer = n.x0 if left else m.page_w - n.x1
+        samples[p.source.page_index % 2].append(
+            (left, fy < 0.16, gap / dpi, inner / dpi, span / dpi, outer / dpi)
+        )
+
+    tol = OUTER_FOLIO_MIRROR_MM / 25.4
+    minimum = OUTER_FOLIO_MIN_GAP_MM / 25.4
+    frames = {}
+    for par, rows in samples.items():
+        if len(rows) < NOMBRE_MIN_GROUP_PAGES:
+            return {}
+        left, top = Counter(row[:2] for row in rows).most_common(1)[0][0]
+        same_corner = [row[2:] for row in rows if row[:2] == (left, top)]
+        gap, inner, span, outer = np.median(same_corner, axis=0)
+        inliers = sum(abs(g - gap) <= tol and abs(o - outer) <= tol
+                      for g, _, _, o in same_corner)
+        if gap < minimum or inliers < max(NOMBRE_MIN_GROUP_PAGES, NOMBRE_INLIER_MIN_FRAC * len(rows)):
+            return {}
+        frames[par] = (left, top, gap, inner, span, outer)
+
+    l0, t0, g0, _, s0, o0 = frames[0]
+    l1, t1, g1, _, s1, o1 = frames[1]
+    if l0 == l1 or t0 != t1 or max(abs(g0 - g1), abs(s0 - s1), abs(o0 - o1)) > tol:
+        return {}
+    return {par: (left, inner, span, outer)
+            for par, (left, _, _, inner, span, outer) in frames.items()}
+
+
 def normalize_margins_pass1(pages, output_margin_mm: float = 5.0) -> dict:
     """Pass 1: Uniform page size with the type area (版面) at one position.
 
@@ -1035,6 +1093,8 @@ def normalize_margins_pass1(pages, output_margin_mm: float = 5.0) -> dict:
 
     tdims = {d: dims(d) for d in ("v", "h")}
     dom = max((d for d in tdims if tdims[d]), key=lambda d: len(tdims[d][2]), default=None)
+    outer_frame = _outer_folio_frame(sized, bodies, anchored) if use_dpi and dom == "h" else {}
+    outer_frame_ids: set = set()
     if dom is not None:
         tw, th, _, full = tdims[dom]
         side = float(np.median([(bodies[id(p)][1].x0 + p.margin.page_w - bodies[id(p)][1].x1)
@@ -1045,6 +1105,12 @@ def normalize_margins_pass1(pages, output_margin_mm: float = 5.0) -> dict:
         W, H = tw + 2 * side, th + top + bottom
     else:
         W, H = uni_w + 2 * default_margin, uni_h + 2 * default_margin
+    if outer_frame:
+        # Centre the virtual type area including the folio column, with one
+        # shared outer clearance for the two facing pages.
+        frame_w = sum(frame[2] for frame in outer_frame.values()) / 2
+        W = max(W, frame_w + 2 * default_margin)
+        outer_clearance = (W - frame_w) / 2
 
     def anchor_out(d):  # output position of direction d's start corner
         tw_d, th_d = (tdims[d][0], tdims[d][1]) if tdims.get(d) else (W, H)
@@ -1111,6 +1177,22 @@ def normalize_margins_pass1(pages, output_margin_mm: float = 5.0) -> dict:
             x0 = c.x0 + c.width / 2 - fx * crop_w
             y0 = c.y0 + c.height / 2 - fy * crop_h
             floor = margin_px
+        if (outer_frame and not p.blank and not p.margin.tinted and p.margin.page_w
+                and (numbered or (d == "h" and frame_ok(p, d)))):
+            left, inner, span, outer = outer_frame[p.source.page_index % 2]
+            # Register on the binding side. A short or unregistered text block
+            # may not show that edge, so fall back to the scan's paper edge.
+            body = bodies.get(id(p))
+            inset = None
+            if body and body[0] == "h":
+                b = body[1]
+                inset = p.margin.page_w - b.x1 if left else b.x0
+            if inset is not None and abs(inset / u - inner) <= ANCHOR_TOL_IN:
+                folio_edge = p.margin.page_w - inset - span * u if left else inset + span * u
+            else:
+                folio_edge = outer * u if left else p.margin.page_w - outer * u
+            x0 = folio_edge - outer_clearance * u if left else folio_edge + outer_clearance * u - crop_w
+            outer_frame_ids.add(id(p))
         p.margin.fill = False
         if getattr(p.margin, "tinted", False) and p.margin.page_w and p.margin.page_h:
             # Full-sheet tinted page: treat the entire sheet as content and
@@ -1172,6 +1254,7 @@ def normalize_margins_pass1(pages, output_margin_mm: float = 5.0) -> dict:
     return {
         "have": have,
         "anchored_ids": set(anchored.keys()),
+        "outer_frame_ids": outer_frame_ids,
         "matter_ids": matter,
         "bodies": bodies,
         "main_dir": main_dir,
@@ -1976,7 +2059,10 @@ def _refine_margins_with_nombre(pages, pass1: dict) -> NombreAlignReport:
                     else:
                         cy0 = max(cy0, nb.y0)
                     c = Box(cx0, cy0, cx1, cy1)
-                clamped_x0 = max(min(new_x0, c.x0), c.x1 - crop_w)
+                # Keep the marginal notes and running head on outer-frame
+                # pages even when they extend farther out than the folio.
+                protect_x = c_full if id(p) in pass1.get("outer_frame_ids", ()) else c
+                clamped_x0 = max(min(new_x0, protect_x.x0), protect_x.x1 - crop_w)
                 clamped_y0 = max(min(new_y0, c.y0), c.y1 - crop_h)
                 base_crop = Box(clamped_x0, clamped_y0, clamped_x0 + crop_w, clamped_y0 + crop_h)
                 if c is not c_full and _clips_interior_ocr_text(p, base_crop, dpi):
