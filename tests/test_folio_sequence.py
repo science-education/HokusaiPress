@@ -139,3 +139,24 @@ def test_edge_component_filter_keeps_token_touching_paper_edge(top):
     y_offset = 0 if top else 500
     y0 = y_offset if top else y_offset + height - 12
     assert _detect_band_tokens(band, y_offset) == [(15., y0, 19., y0 + 12)]
+
+
+def test_detect_band_tokens_strips_adjacent_t_bar_and_horizontal_rule():
+    band = np.full((60, 220), 255, dtype=np.uint8)
+    # Two digit strokes (e.g. "18") next to a T-bar "|-" and running head.
+    band[20:32, 20:24] = 0
+    band[20:32, 28:35] = 0
+    band[14:38, 39:41] = 0
+    band[25:26, 41:65] = 0
+    band[20:32, 68:140] = 0
+    boxes = _detect_band_tokens(band, 0)
+    assert (20., 20., 35., 32.) in boxes
+
+
+def test_preserved_folio_allows_same_band_outside_slot_but_rejects_opposite_band():
+    book_slot = _folio_region([(0.8, 0.1)])
+    saved = Box(100, 15, 117, 22)
+    same_band = _SequenceCandidate(Box(100, 15, 117, 22), np.zeros(3), (0.5, 0.1))
+    assert _preserved_folio_candidate(saved, [same_band], book_slot, 25, 75) is not None
+    opposite_band = _SequenceCandidate(Box(100, 85, 117, 92), np.zeros(3), (0.5, 0.9))
+    assert _preserved_folio_candidate(Box(100, 85, 117, 92), [opposite_band], book_slot, 25, 75) is None

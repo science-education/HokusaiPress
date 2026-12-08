@@ -556,6 +556,50 @@ def _remove_band_edge_components(dark: np.ndarray, top: bool, px_per_mm: float) 
             region[labels[y:y + ch, x:x + cw] == i] = 0
 
 
+def _strip_rule_components(
+    mask: np.ndarray, px_per_mm: float, min_h: float,
+) -> np.ndarray | None:
+    """Remove thin rules and T-bar ornaments bridging folios to headers."""
+    n_cc, labels, cc_stats, _ = cv2.connectedComponentsWithStats(
+        mask.astype(np.uint8), connectivity=8,
+    )
+    if n_cc <= 2:
+        return None
+    digit_heights = [
+        int(cc_stats[k, cv2.CC_STAT_HEIGHT])
+        for k in range(1, n_cc)
+        if cc_stats[k, cv2.CC_STAT_HEIGHT] >= min_h
+        and cc_stats[k, cv2.CC_STAT_WIDTH] <= 2.5 * px_per_mm
+    ]
+    med_h = float(np.median(digit_heights)) if digit_heights else 0.0
+    remove = []
+    for k in range(1, n_cc):
+        cx, cy, ccw, cch, carea = (int(v) for v in cc_stats[k])
+        if ccw == 0 or cch == 0:
+            continue
+        is_h_rule = cch <= max(2.0, 0.8 * px_per_mm) and ccw >= 3.0 * px_per_mm
+        comp = labels[cy:cy + cch, cx:cx + ccw] == k
+        is_t_bar = (
+            ccw >= 2.0 * px_per_mm
+            and carea / (ccw * cch) <= 0.30
+            and float(np.median(comp.sum(axis=0))) <= max(2.0, 0.6 * px_per_mm)
+        )
+        is_v_bar = (
+            med_h > 0.0
+            and ccw <= 1.2 * px_per_mm
+            and cch >= max(2.8 * px_per_mm, 1.4 * med_h)
+            and float(np.median(comp.sum(axis=1))) <= max(2.0, 0.7 * px_per_mm)
+        )
+        if is_h_rule or is_t_bar or is_v_bar:
+            remove.append(k)
+    if not remove:
+        return None
+    cleaned = mask.astype(np.uint8).copy()
+    for k in remove:
+        cleaned[labels == k] = 0
+    return cleaned
+
+
 def _detect_band_tokens(
     gray_band: np.ndarray,
     y_offset: int,
@@ -687,10 +731,19 @@ def _detect_band_tokens(
                     sub_thr = min(float(o_val), v_med - 45.0)
                     sub_dark = ((roi <= sub_thr) & roi_mask).astype(np.uint8)
                     _collect_from_mask(sub_dark, x, y_offset + y)
+                    continue
+            cleaned = _strip_rule_components(roi_mask, px_per_mm, min_h)
+            if cleaned is not None:
+                _collect_from_mask(cleaned, x, y_offset + y)
             continue
         if ch < min_h or cw < min_w:
             continue
         sub = dark[y:y + ch, x:x + cw]
+        if cw > 3.0 * px_per_mm:
+            cleaned = _strip_rule_components(sub, px_per_mm, min_h)
+            if cleaned is not None:
+                _collect_from_mask(cleaned, x, y_offset + y)
+                continue
         ys, xs = np.nonzero(sub)
         if xs.size < 4:
             continue
@@ -1408,9 +1461,12 @@ def _preserved_folio_candidate(
     if saved.y1 > top_end and saved.y0 < bottom_start:
         return None
     # The current detector must independently locate the same ink outside
-    # the body, in the slot established by the current run.
-    nearby = [c for c in candidates if np.isfinite(region.distance(c.region_point))]
-    candidate = max(nearby, key=lambda c: _iou(c.box, saved), default=None)
+    # the body, in the same band (top/bottom) as the current run.
+    in_band = [
+        c for c in candidates
+        if (c.region_point[1] < 0.5) == (region.center[1] < 0.5)
+    ]
+    candidate = max(in_band, key=lambda c: _iou(c.box, saved), default=None)
     if candidate is None or _iou(candidate.box, saved) < .5:
         return None
     # The component can omit a narrow first or last digit. Keep the full token
@@ -1709,6 +1765,25 @@ def localize_folios_guided(
             selected[i] = (carried, True)
             preserved += 1
 
+    # Also accept a high-confidence CTC match in the same band (top/bottom)
+    # outside the primary slot (e.g. a lone chapter-opening centered folio).
+    for i, (number, (_, _, candidates, low), (_, ok)) in enumerate(
+        zip(numbers, extracted, selected)
+    ):
+        region = regions[number % 2]
+        if ok or region is None or not candidates or number <= 0:
+            continue
+        floor = 0.90 if number >= 10 else 0.98
+        in_band = [
+            (probability(c, number, low), c)
+            for c in candidates
+            if (c.region_point[1] < 0.5) == (region.center[1] < 0.5)
+        ]
+        if in_band:
+            prob, candidate = max(in_band, key=lambda hit: hit[0])
+            if prob >= floor:
+                selected[i] = (candidate, True)
+
     def reread(row):
         i, p = items[row]
         number = int(numbers[row])
@@ -1762,10 +1837,14 @@ def localize_folios_guided(
             if b.y1 > h * body_top and b.y0 < h * body_bottom:
                 # A long running header/footer sometimes extends the OCR body
                 # box. Admit its folio only if there is a clear gap from body text.
+                reach = max(1, round(2.5 * px_per_mm)) + int(np.ceil(b.height))
+                sy0 = max(0, min(y0, int(np.floor(b.y0)) - reach)) if not top else y0
+                sy1 = min(h, max(y1, int(np.ceil(b.y1)) + reach)) if top else y1
                 affine = matrix.copy()
                 affine[0, 2] += x0
-                strip = cv2.warpAffine(gray, affine, (w, y1 - y0), borderValue=255)
-                local = Box(b.x0, b.y0 - y0, b.x1, b.y1 - y0)
+                affine[1, 2] += y0 - sy0
+                strip = cv2.warpAffine(gray, affine, (w, sy1 - sy0), borderValue=255)
+                local = Box(b.x0, b.y0 - sy0, b.x1, b.y1 - sy0)
                 if not _folio_separated_from_body(strip, local, top=top, px_per_mm=px_per_mm):
                     continue
             scale = extracted[row][0]["box_M"][0, 0]
