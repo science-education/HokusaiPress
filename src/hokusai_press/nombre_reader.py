@@ -278,13 +278,15 @@ class _Recognizer:
 
     def predict(self, image: np.ndarray, method: str | None, *,
                 page_label: str = "") -> tuple[str, float]:
+        probs = self.probabilities(image, method, page_label=page_label)
+        idx = np.argmax(probs, axis=1)
+        return _ctc_decode(idx), _ctc_confidence(idx, probs)
+
+    def probabilities(self, image: np.ndarray, method: str | None, *,
+                      page_label: str = "") -> np.ndarray:
         x = _image_to_tensor(image, method, page_label=page_label)
         logits = self.session.run(None, {"image": x})[0][0]
-        probs = _softmax(logits, axis=1)
-        idx = np.argmax(probs, axis=1)
-        text = _ctc_decode(idx)
-        conf = _ctc_confidence(idx, probs)
-        return text, conf
+        return _softmax(logits, axis=1)
 
 
 @lru_cache(maxsize=4)
@@ -299,7 +301,11 @@ def _session(model_path: Path):
         use.append("CPUExecutionProvider")
     if not use:
         use = providers[:1]
-    return ort.InferenceSession(str(model_path), providers=use)
+    options = ort.SessionOptions()
+    # The model reads one small crop at a time. The guided reader parallelizes
+    # across pages, so a separate CPU pool per inference only adds contention.
+    options.intra_op_num_threads = 1
+    return ort.InferenceSession(str(model_path), sess_options=options, providers=use)
 
 
 def _image_to_tensor(image: np.ndarray, method: str | None, *,
@@ -358,6 +364,57 @@ def _ctc_decode(indices: np.ndarray | list[int]) -> str:
             out.append(IDX_TO_CHAR.get(idx, ""))
         prev = idx
     return "".join(out)
+
+
+def _ctc_targets(texts: tuple[str, ...]) -> tuple[np.ndarray, ...]:
+    """Build a shared prefix tree so related strings reuse CTC states."""
+    indices = {char: idx for idx, char in IDX_TO_CHAR.items()}
+    children = {}
+    parents = []
+    labels = [BLANK_IDX]
+    ends = []
+    for text in texts:
+        parent = 0
+        for char in text:
+            label = indices[char]
+            edge = (parent, label)
+            if edge not in children:
+                children[edge] = len(labels)
+                parents.append(parent)
+                labels.append(label)
+            parent = children[edge]
+        ends.append(parent)
+    parents = np.array(parents, dtype=np.intp)
+    labels = np.array(labels, dtype=np.intp)
+    repeated = labels[1:] == labels[parents]
+    return parents, labels[1:], repeated, np.array(ends, dtype=np.intp)
+
+
+def _ctc_forward(probs: np.ndarray, targets: tuple[np.ndarray, ...]) -> np.ndarray:
+    """Sum all CTC alignments for each target, in double precision."""
+    parents, labels, repeated, ends = targets
+    blank = np.zeros(len(labels) + 1, dtype=np.float64)
+    blank[0] = 1.0
+    nonblank = np.zeros(len(labels), dtype=np.float64)
+    total = blank.copy()
+    # The model emits 32 frames. Float64 can represent probabilities far below
+    # the sequence floor across that many frames. Keeping the recurrence in
+    # probability space lets one pass score all shifts with array operations.
+    for frame in probs:
+        # Extending a prefix by the same label needs a separating blank.
+        incoming = np.where(repeated, blank[parents], total[parents])
+        nonblank = (nonblank + incoming) * frame[labels]
+        blank = total * frame[BLANK_IDX]
+        total = blank.copy()
+        total[1:] += nonblank
+    return total[ends]
+
+
+def _ctc_string_probability(probs: np.ndarray, text: str) -> float:
+    """P(text | crop) for any string in the model's alphabet, including empty."""
+    if any(c not in CHARSET for c in text):
+        return 0.0
+    return float(_ctc_forward(probs, _ctc_targets((text,)))[0])
 
 
 def _ctc_confidence(indices: np.ndarray, probs: np.ndarray) -> float:
@@ -460,7 +517,7 @@ def _sauvola(gray: np.ndarray) -> np.ndarray:
 # =============================================================================
 GUIDED_WORK_DPI = 150
 GUIDED_PX_PER_MM = GUIDED_WORK_DPI / 25.4
-GUIDED_MIN_GROUP_PAGES = 5
+GUIDED_MIN_MATCH_PAGES = 5
 GUIDED_SEQ_CONF_FLOOR = 0.45
 
 
@@ -478,6 +535,25 @@ def _blur_folio_token(gray: np.ndarray, page_label: str = "") -> np.ndarray:
         padded = np.pad(gray.astype(np.uint16), 1, mode="reflect")
         horizontal = padded[:, :-2] + 2 * padded[:, 1:-1] + padded[:, 2:]
         return ((horizontal[:-2] + 2 * horizontal[1:-1] + horizontal[2:] + 8) >> 4).astype(np.uint8)
+
+
+def _remove_band_edge_components(dark: np.ndarray, top: bool, px_per_mm: float) -> None:
+    """Clear paper-edge lines and shadows without clearing a strip of ink."""
+    h, w = dark.shape
+    # Allow for a small white wedge after deskew. A component must also extend
+    # along the paper edge: half the usable span and longer than a folio glyph.
+    edge = max(1, round(1.5 * px_per_mm))
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(dark, connectivity=8)
+    for i in range(1, n):
+        x, y, cw, ch, _ = stats[i]
+        touches_horizontal = y <= edge if top else y + ch >= h - edge
+        touches_vertical = x <= edge or x + cw >= w - edge
+        horizontal = touches_horizontal and cw >= w * 0.5 and cw >= 5 * ch
+        vertical = (touches_vertical and ch >= max(h * 0.5, 12 * px_per_mm)
+                    and ch >= 5 * cw)
+        if horizontal or vertical:
+            region = dark[y:y + ch, x:x + cw]
+            region[labels[y:y + ch, x:x + cw] == i] = 0
 
 
 def _detect_band_tokens(
@@ -508,13 +584,7 @@ def _detect_band_tokens(
     else:
         dark = bin_otsu
 
-    edge_px = max(2, int(round(1.5 * px_per_mm)))
-    dark[:, :edge_px] = 0
-    dark[:, max(0, bw - edge_px):] = 0
-    if y_offset == 0:
-        dark[:edge_px, :] = 0
-    else:
-        dark[max(0, bh - edge_px):, :] = 0
+    _remove_band_edge_components(dark, y_offset == 0, px_per_mm)
 
     kx = max(3, int(round(1.4 * px_per_mm)))
     ky = max(1, int(round(0.4 * px_per_mm)))
@@ -615,15 +685,7 @@ def _detect_band_tokens(
                         cv2.THRESH_BINARY + cv2.THRESH_OTSU,
                     )
                     sub_thr = min(float(o_val), v_med - 45.0)
-                    sub_dark = (roi <= sub_thr).astype(np.uint8)
-                    if x < edge_px:
-                        sub_dark[:, :edge_px - x] = 0
-                    if x + cw > bw - edge_px:
-                        sub_dark[:, max(0, bw - edge_px - x):] = 0
-                    if y_offset == 0 and y < edge_px:
-                        sub_dark[:edge_px - y, :] = 0
-                    if y_offset > 0 and y + ch > bh - edge_px:
-                        sub_dark[max(0, bh - edge_px - y):, :] = 0
+                    sub_dark = ((roi <= sub_thr) & roi_mask).astype(np.uint8)
                     _collect_from_mask(sub_dark, x, y_offset + y)
             continue
         if ch < min_h or cw < min_w:
@@ -652,6 +714,23 @@ def _detect_band_tokens(
     return tokens
 
 
+def _token_crop(
+    strip: np.ndarray,
+    y_off: int,
+    box: tuple[float, float, float, float],
+) -> np.ndarray:
+    """Pad by token height so wide numbers do not pull in extra clutter."""
+    x0, y0, x1, y1 = box
+    th = max(1.0, y1 - y0)
+    pad_x = max(3, int(round(th * 0.45)))
+    pad_y = max(2, int(round(th * 0.35)))
+    cx0 = max(0, int(np.floor(x0)) - pad_x)
+    cy0 = max(0, int(np.floor(y0 - y_off)) - pad_y)
+    cx1 = min(strip.shape[1], int(np.ceil(x1)) + pad_x)
+    cy1 = min(strip.shape[0], int(np.ceil(y1 - y_off)) + pad_y)
+    return strip[cy0:cy1, cx0:cx1]
+
+
 def _read_token_crop(
     rec: _Recognizer,
     strip: np.ndarray,
@@ -663,20 +742,7 @@ def _read_token_crop(
     try_sauvola: bool = True,
     page_label: str = "",
 ) -> tuple[int | None, str, float, bool]:
-    """Read a candidate token crop with folio_digit.onnx.
-
-    Uses height-proportional padding so wide 3-digit numbers do not pull in
-    vertical margin/halftone clutter. Returns (value, text, conf, matched_expected).
-    """
-    x0, y0, x1, y1 = box
-    th = max(1.0, y1 - y0)
-    pad_x = max(3, int(round(th * 0.45)))
-    pad_y = max(2, int(round(th * 0.35)))
-    cx0 = max(0, int(np.floor(x0)) - pad_x)
-    cy0 = max(0, int(np.floor(y0 - y_off)) - pad_y)
-    cx1 = min(strip.shape[1], int(np.ceil(x1)) + pad_x)
-    cy1 = min(strip.shape[0], int(np.ceil(y1 - y_off)) + pad_y)
-    crop = strip[cy0:cy1, cx0:cx1]
+    crop = _token_crop(strip, y_off, box)
     if crop.size == 0:
         return None, "", -1.0, False
 
@@ -737,7 +803,7 @@ def _extract_page_bgr_fast(pdf, page_index: int, source_path: str, p) -> np.ndar
     return orient(img, p.source)
 
 
-def _clear_unlocated_nombre(p) -> None:
+def _clear_unlocated_nombre(p, *, keep_roman: bool = True) -> None:
     """Drop a stale nombre on a page where the guided pass found no folio.
 
     Only called for unverified sources (None / "geom"): their page_number /
@@ -748,7 +814,7 @@ def _clear_unlocated_nombre(p) -> None:
     p.margin.nombre_box = None
     p.margin.nombre_source = None
     is_roman = bool(
-        p.nombre_text and parse_roman(p.nombre_text) == p.page_number
+        keep_roman and p.nombre_text and parse_roman(p.nombre_text) == p.page_number
         and parse_numeral(p.nombre_text) is None
     )
     if not is_roman:
@@ -1026,9 +1092,8 @@ def _read_roman_front_matter(
     pages: list,
     page_tokens: list[dict],
     band_grays_cache: dict[int, tuple[np.ndarray, np.ndarray]],
-    band: str,
+    band_by_parity: dict[int, str],
     centers: dict[int, tuple[float, float]],
-    bot_y0: int,
     rec: _Recognizer,
 ) -> int:
     """Detect and sequence-verify front-matter Roman folios near the body folio slot."""
@@ -1066,9 +1131,15 @@ def _read_roman_front_matter(
             continue
 
         par = idx % 2
+        if par not in centers:
+            continue
+        band = band_by_parity[par]
         mcx, mcy = centers[par]
         strip = band_grays_cache[idx][0 if band == "top" else 1]
-        y_off = 0 if band == "top" else pt.get("bot_y0", bot_y0)
+        y_off = 0 if band == "top" else pt["bot_y0"]
+
+        if strip.size == 0:
+            continue
 
         boxes: list[tuple[float, float, float, float]] = []
         for box in pt[band]:
@@ -1175,8 +1246,9 @@ def _read_roman_front_matter(
 
         if chosen_box is None:
             continue
+        band = band_by_parity[idx % 2]
         strip = band_grays_cache[idx][0 if band == "top" else 1]
-        y_off = 0 if band == "top" else pt.get("bot_y0", bot_y0)
+        y_off = 0 if band == "top" else pt["bot_y0"]
         chosen_box = _expand_to_word(strip, y_off, chosen_box)
 
         A = pt["box_M"]
@@ -1197,6 +1269,161 @@ def _read_roman_front_matter(
     return added
 
 
+# Search the reference reader's ±300-page range, using one-based physical pages.
+GUIDED_MAX_SHIFT = 300
+# The missing-observation model lets an unprinted or unreadable page pass
+# through the sequence without rewarding a wholly unsupported shift.
+GUIDED_MISSING_LOGP = -13.8
+GUIDED_MATCH_PROBABILITY = 0.002
+
+
+def _best_folio_shifts(scores: np.ndarray, shifts: np.ndarray) -> tuple[np.ndarray, int]:
+    """Return the best piecewise-constant path and best constant shift.
+
+    Rows are in physical order. Each state's evidence is the sum of its even
+    and odd observations over a segment. One shared path lets a missing leaf
+    change the mapping for both parities at the same physical boundary.
+    """
+    constant = int(shifts[np.argmax(scores.sum(axis=0))])
+    best = scores[0].copy()
+    back = np.empty(scores.shape, dtype=np.intp)
+    states = np.arange(len(shifts))
+    # Large renumberings need evidence across a substantial part of the book.
+    # A fixed, small cost can be overwhelmed by the same missing leading
+    # glyph repeated across an entire range of printed numbers.
+    restart_cost = 100.0 + 3.0 * len(scores)
+    for i, row in enumerate(scores[1:], 1):
+        # With the missing log probability above, even two perfect pages
+        # cannot pay for a round trip. Give ±1/±2 changes (missing sheets)
+        # a lower cost than renumbering, which requires sustained evidence.
+        strongest = int(np.argmax(best))
+        updated = best.copy()
+        previous = states.copy()
+        for delta, cost in ((-2, 22.0), (-1, 20.0), (1, 20.0), (2, 22.0)):
+            src = slice(max(0, -delta), min(len(shifts), len(shifts) - delta))
+            dest = slice(max(0, delta), min(len(shifts), len(shifts) + delta))
+            better = best[src] - cost > updated[dest]
+            updated[dest][better] = best[src][better] - cost
+            previous[dest][better] = states[src][better]
+        better = best[strongest] - restart_cost > updated
+        updated[better] = best[strongest] - restart_cost
+        previous[better] = strongest
+        back[i] = previous
+        best = updated + row
+
+    path = np.empty(len(scores), dtype=np.intp)
+    state = int(np.argmax(best))
+    for row in range(len(scores) - 1, -1, -1):
+        path[row] = shifts[state]
+        if row > 0:
+            state = back[row, state]
+    return path, constant
+
+
+@dataclass(frozen=True)
+class _SequenceCandidate:
+    box: Box
+    probabilities: np.ndarray
+    region_point: tuple[float, float]
+
+
+@dataclass(frozen=True)
+class _FolioRegion:
+    center: np.ndarray
+
+    def distance(self, point: tuple[float, float]) -> float:
+        # Reference reader's scan tolerances as fractions of paper width/height.
+        x, y = np.abs(np.asarray(point) - self.center) / (0.03, 0.025)
+        return float(x * x + y * y) if x <= 1.0 and y <= 1.0 else float("inf")
+
+
+def _folio_region(points: list[tuple[float, float]]) -> _FolioRegion | None:
+    """Choose the location with the most overlapping per-page windows."""
+    if not points:
+        return None
+    xy = np.asarray(points)
+    tolerances = np.array([0.03, 0.025])
+    # Evaluate containment of actual matches, once per page. The median of the
+    # winning neighborhood locates the center without giving outliers a vote.
+    counts = np.fromiter(
+        (np.count_nonzero(np.all(np.abs(xy - point) <= tolerances, axis=1))
+         for point in xy),
+        dtype=np.intp, count=len(xy),
+    )
+    seed = xy[np.argmax(counts)]
+    local = xy[np.all(np.abs(xy - seed) <= tolerances, axis=1)]
+    return _FolioRegion(np.median(local, axis=0))
+
+
+@lru_cache(maxsize=64)
+def _number_targets(
+    low: int, high: int, glyph_count: int,
+) -> tuple[tuple[np.ndarray, ...], np.ndarray]:
+    """Score usual printing and the same number with leading zeroes."""
+    numbers = tuple(str(n) for n in range(low, high + 1))
+    texts = []
+    owners = []
+    # Three-digit zero padding is common. Also allow padding to the book's
+    # target width when its numbering reaches four or more digits.
+    width = max(3, len(str(high)))
+    for i, number in enumerate(numbers):
+        widths = (glyph_count,) if glyph_count else range(len(number), width + 1)
+        for digits in widths:
+            if digits < len(number):
+                continue
+            texts.append(number.zfill(digits))
+            owners.append(i)
+    return _ctc_targets(tuple(texts)), np.array(owners, dtype=np.intp)
+
+
+def _visible_glyph_count(strip: np.ndarray, y_off: int, box: tuple) -> int:
+    """Count a short run of cleanly separated, digit-sized ink components."""
+    x0, y0, x1, y1 = map(int, box)
+    crop = strip[y0 - y_off:y1 - y_off, x0:x1]
+    _, ink = cv2.threshold(crop, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    edges = np.flatnonzero(np.diff(np.r_[False, ink.any(axis=0), False]))
+    if not 4 <= len(edges) <= 8:
+        return 0
+    h = ink.shape[0]
+    for left, right in edges.reshape(-1, 2):
+        rows = np.flatnonzero(ink[:, left:right].any(axis=1))
+        # Old-style ascenders and descenders can occupy different halves of
+        # the line. Reject short specks and runs too broad to be a single digit.
+        if rows[-1] - rows[0] + 1 < 0.55 * h or right - left > 0.95 * h:
+            return 0
+    return len(edges) // 2
+
+
+def _body_limits(have: list, bodies: dict) -> dict[int, tuple[float, float]]:
+    """Body Y limits as paper fractions, with a parity median for absent bodies."""
+    limits = {}
+    group = [[], []]
+    for p in have:
+        if p.blank or id(p) not in bodies or not p.margin.page_h:
+            continue
+        _, body, _ = bodies[id(p)]
+        y = (body.y0 / p.margin.page_h, body.y1 / p.margin.page_h)
+        limits[id(p)] = y
+        group[p.source.page_index % 2].append(y)
+    medians = [
+        tuple(np.median(rows or group[1 - parity], axis=0))
+        for parity, rows in enumerate(group)
+    ] if any(group) else [(0.0, 1.0)] * 2
+    return {
+        id(p): limits.get(id(p), medians[p.source.page_index % 2])
+        for p in have
+    }
+
+
+def _roman_outside_body(p, limits: dict[int, tuple[float, float]]) -> bool:
+    box = p.margin.nombre_box
+    if box is None:
+        return True
+    top, bottom = limits.get(id(p), (0.0, 1.0))
+    height = p.margin.page_h or 0
+    return box.y1 <= height * top or box.y0 >= height * bottom > 0
+
+
 def localize_folios_guided(
     pages: list,
     *,
@@ -1205,18 +1432,11 @@ def localize_folios_guided(
     model_path: str | os.PathLike[str] | None = None,
     max_workers: int = 1,
 ) -> dict:
-    """Pass-2a: Re-identify printed folios in Pass-1 top/bottom margin strips.
+    """Read folios outside the type area and fit numbered runs across the book.
 
-    Expects Pass-1 margin normalization (`margin.crop`, `margin.target_w/h`) to
-    have already run on `pages`. Warps only the top and bottom margin bands of
-    each page at 150 dpi, clusters mirrored/centered folio candidates across
-    pages, verifies them with `folio_digit.onnx` against the book's slope-1
-    page sequence, and maps verified boxes back into deskewed-original pixel
-    coordinates (`margin.nombre_box`, `margin.nombre_source="folio"`,
-    `page_number`, `nombre_text`).
-
-    Never overwrites pages with `margin.nombre_source == "manual"`. When no
-    reliable book-level folio pair exists, leaves `pages` untouched.
+    Boxes are searched on the original paper, in the same deskewed frame as
+    the type area. The accepted result includes the shift at each verified
+    Arabic folio and the two bounding observations of each shift change.
     """
     import threading
     import time
@@ -1224,401 +1444,229 @@ def localize_folios_guided(
     from concurrent.futures import ThreadPoolExecutor
 
     from .geometry.margin import type_area_bodies
-    from .model import RenderSettings
-    from .render import _map_box, compose_box_transform, compose_transform
 
     t0 = time.perf_counter()
-    have = [
-        p for p in pages
-        if p.margin and p.margin.content and p.margin.crop
-        and p.margin.target_w and p.margin.target_h
-    ]
-    if len(have) < 2 * GUIDED_MIN_GROUP_PAGES:
-        return {"applied": False, "reason": "too_few_pages", "elapsed_s": 0.0}
-    if originals is None and not source_path:
-        return {"applied": False, "reason": "no_image_source", "elapsed_s": 0.0}
 
+    def result(**fields):
+        return {**fields, "elapsed_s": round(time.perf_counter() - t0, 3)}
+
+    items = sorted(enumerate(pages), key=lambda item: item[1].source.page_index)
+    ordered = [p for _, p in items]
+    have = [p for p in ordered if p.margin and p.margin.content]
+    if len(have) < GUIDED_MIN_MATCH_PAGES:
+        return result(applied=False, reason="too_few_pages")
+    if originals is None and not source_path:
+        return result(applied=False, reason="no_image_source")
     mpath = Path(model_path) if model_path else _default_model_path()
     if not mpath.exists():
-        return {"applied": False, "reason": "model_not_found", "elapsed_s": 0.0}
+        return result(applied=False, reason="model_not_found")
 
-    settings = RenderSettings(target_dpi=GUIDED_WORK_DPI)
-    bodies = type_area_bodies(have)
-    body_ys0: list[float] = []
-    body_ys1: list[float] = []
-    out_w0 = out_h0 = 0
-    for p in have:
-        pw = int(round(p.margin.page_w)) if p.margin.page_w else 1500
-        ph = int(round(p.margin.page_h)) if p.margin.page_h else 2200
-        box_M, (ow, oh), _ = compose_box_transform((ph, pw), p, settings)
-        out_w0, out_h0 = ow, oh
-        if id(p) in bodies:
-            bb = _map_box(bodies[id(p)][1], box_M)
-            body_ys0.append(bb.y0)
-            body_ys1.append(bb.y1)
-    if out_w0 < 20 or out_h0 < 40:
-        return {"applied": False, "reason": "tiny_output", "elapsed_s": 0.0}
-
-    pad_body = 1.5 * GUIDED_PX_PER_MM
-    top_y1 = (
-        int(round(min(out_h0 * 0.16, max(out_h0 * 0.08, float(np.median(body_ys0)) - pad_body))))
-        if body_ys0 else int(out_h0 * 0.14)
-    )
-    bot_y0 = (
-        int(round(max(out_h0 * 0.84, min(out_h0 * 0.92, float(np.median(body_ys1)) + pad_body))))
-        if body_ys1 else int(out_h0 * 0.86)
-    )
-    top_y1 = max(top_y1, int(round(20.0 * GUIDED_PX_PER_MM)))
-    bot_y0 = min(bot_y0, out_h0 - int(round(20.0 * GUIDED_PX_PER_MM)))
-    top_y1 = max(4, min(top_y1, out_h0 // 4))
-    bot_y0 = min(out_h0 - 4, max(bot_y0, out_h0 - out_h0 // 4))
-
-    # Pass A: warp top/bottom strips & detect candidate tokens per page
+    limits = _body_limits(have, type_area_bodies(have))
+    shifts = np.arange(-GUIDED_MAX_SHIFT, GUIDED_MAX_SHIFT + 1)
     is_pdf = bool(source_path and source_path.lower().endswith(".pdf"))
     tls = threading.local()
-    opened_pdfs: list = []
+    opened_pdfs = []
     pdf_lock = threading.Lock()
+    rec = _Recognizer(mpath)
 
-    def _get_thread_pdf():
+    def thread_pdf():
         if not is_pdf:
             return None
-        pdf = getattr(tls, "pdf", None)
-        if pdf is None:
+        if not hasattr(tls, "pdf"):
+            import pikepdf
+
             try:
-                import pikepdf
-
-                pdf = pikepdf.open(source_path)
-                tls.pdf = pdf
+                tls.pdf = pikepdf.open(source_path)
+            except (OSError, pikepdf.PdfError):
+                tls.pdf = None
+            if tls.pdf is not None:
                 with pdf_lock:
-                    opened_pdfs.append(pdf)
-            except Exception:
-                return None
-        return pdf
+                    opened_pdfs.append(tls.pdf)
+        return tls.pdf
 
-    def _extract_one(item):
-        _, p = item
+    def extract(item):
+        i, p = item
+        missing = {"box_M": None, "top": [], "bottom": []}
+        if (p.blank or id(p) not in limits or p.margin.nombre_source == "manual"
+                or p.page_number_source == "manual"):
+            return missing, None, [], 1
         try:
-            return _extract_bands(item)
+            original = (originals[i] if originals is not None else _extract_page_bgr_fast(
+                thread_pdf(), p.source.raw_page_index, source_path, p
+            ))
+            gray = cv2.cvtColor(original, cv2.COLOR_BGR2GRAY) if original.ndim == 3 else original
+            h, w = gray.shape
+            scale = GUIDED_WORK_DPI / (p.dpi or GUIDED_WORK_DPI)
+            ow, oh = max(1, round(w * scale)), max(1, round(h * scale))
+            box_M = np.array([[scale, 0, 0], [0, scale, 0]])
+            matrix = cv2.getRotationMatrix2D((w / 2, h / 2), p.deskew.angle_deg, scale)
+            # Keep the deskew center in the same frame as the stored body box.
+            matrix[:, 2] += (scale - 1) * np.array([w / 2, h / 2])
+            body_top, body_bottom = limits[id(p)]
+            top_end = max(0, min(oh, int(np.floor(body_top * h * scale))))
+            bot_start = max(0, min(oh, int(np.ceil(body_bottom * h * scale))))
+            page_info = {**missing, "box_M": box_M, "bot_y0": bot_start}
+            page_label = f"{p.source.path} p{p.source.page_index + 1}"
+            physical = p.source.page_index + 1
+            low, high = max(1, physical - GUIDED_MAX_SHIFT), physical + GUIDED_MAX_SHIFT
+            candidates = []
+            strips = []
+            for band, y0, y1 in (("top", 0, top_end), ("bottom", bot_start, oh)):
+                if y1 - y0 < 4:
+                    strips.append(np.empty((0, ow), dtype=np.uint8))
+                    continue
+                M = matrix.copy()
+                M[1, 2] -= y0
+                strip = cv2.warpAffine(gray, M, (ow, y1 - y0), flags=cv2.INTER_LINEAR,
+                                       borderValue=255)
+                strips.append(strip)
+                boxes = _detect_band_tokens(strip, y0, page_label=page_label)
+                page_info[band] = boxes
+                for box in boxes:
+                    crop = _token_crop(strip, y0, box)
+                    count = _visible_glyph_count(strip, y0, box)
+                    targets, owners = _number_targets(low, high, count if count >= len(str(low)) else 0)
+                    probs = np.zeros(high - low + 1)
+                    for method in (None, "otsu"):
+                        frame_probs = rec.probabilities(crop, method, page_label=page_label)
+                        if count >= 2:
+                            # Old-style 1 and a serif i look alike. In a
+                            # separated digit run, marginalize that label
+                            # ambiguity; the general CTC scorer stays literal.
+                            one = CHARSET.index("1") + 1
+                            roman_i = CHARSET.index("i") + 1
+                            frame_probs[:, one] += frame_probs[:, roman_i]
+                            frame_probs[:, roman_i] = 0
+                        variant_probs = _ctc_forward(frame_probs, targets)
+                        probs = np.maximum(probs, np.bincount(
+                            owners, weights=variant_probs, minlength=len(probs)))
+                    b = Box(*box)
+                    point = ((b.x0 + b.x1) / (2 * ow), (b.y0 + b.y1) / (2 * oh))
+                    candidates.append(_SequenceCandidate(b, probs, point))
+            return page_info, tuple(strips), candidates, low
         except cv2.error as exc:
             logging.getLogger(__name__).warning(
                 "%s p%d: guided folio detection failed: %s",
                 p.source.path, p.source.page_index + 1, exc,
             )
-            return {"top": [], "bottom": [], "box_M": None, "ow": out_w0, "oh": out_h0}, None
+            return missing, None, [], 1
 
-    def _extract_bands(item):
-        i, p = item
-        if p.blank or not p.margin or not p.margin.content or not p.margin.crop:
-            return {"top": [], "bottom": [], "box_M": None, "ow": out_w0, "oh": out_h0}, None
-        if originals is not None:
-            orig = originals[i]
-        else:
-            orig = _extract_page_bgr_fast(_get_thread_pdf(), p.source.raw_page_index, source_path, p)
-        gray_orig = cv2.cvtColor(orig, cv2.COLOR_BGR2GRAY) if orig.ndim == 3 else orig
-        gray_clean = remove_edge_shadows(gray_orig)
-        M, (ow, oh), _ = compose_transform(orig.shape, p, settings)
-        box_M, _, _ = compose_box_transform(orig.shape, p, settings)
-
-        t_h = max(4, min(top_y1, oh - 4))
-        b_y0 = max(0, min(bot_y0, oh - 4))
-        M_top = M.copy()
-        top_strip = cv2.warpAffine(gray_clean, M_top, (ow, t_h), flags=cv2.INTER_AREA, borderValue=255)
-        M_bot = M.copy()
-        M_bot[1, 2] -= float(b_y0)
-        bot_strip = cv2.warpAffine(gray_clean, M_bot, (ow, oh - b_y0), flags=cv2.INTER_AREA, borderValue=255)
-
-        page_label = f"{p.source.path} p{p.source.page_index + 1}"
-        t_toks = _detect_band_tokens(top_strip, 0, page_label=page_label)
-        b_toks = _detect_band_tokens(bot_strip, b_y0, page_label=page_label)
-        return (
-            {"top": t_toks, "bottom": b_toks, "box_M": box_M, "ow": ow, "oh": oh, "bot_y0": b_y0},
-            (top_strip, bot_strip),
-        )
-
-    page_tokens: list[dict] = []
-    band_grays_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     try:
-        items = list(enumerate(pages))
-        if max_workers > 1 and len(items) > 1:
-            with ThreadPoolExecutor(max_workers=max_workers) as ex:
-                extracted = list(ex.map(_extract_one, items))
+        if max_workers > 1:
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                extracted = list(executor.map(extract, items))
         else:
-            extracted = [_extract_one(it) for it in items]
+            extracted = [extract(item) for item in items]
     finally:
         for pdf in opened_pdfs:
-            try:
-                pdf.close()
-            except Exception:
-                pass
+            pdf.close()
 
-    for p, (pt, strips) in zip(pages, extracted):
-        page_tokens.append(pt)
-        if strips is not None:
-            band_grays_cache[p.source.page_index] = strips
+    scores = np.full((len(ordered), len(shifts)), GUIDED_MISSING_LOGP)
+    for i, (p, (_, _, candidates, low)) in enumerate(zip(ordered, extracted)):
+        if candidates:
+            best = np.maximum.reduce([c.probabilities for c in candidates])
+            with np.errstate(divide="ignore"):
+                scores[i, :len(best)] = np.maximum(GUIDED_MISSING_LOGP, np.log(best[::-1]))
+    path, constant = _best_folio_shifts(scores, shifts)
 
-    # Pass B: cluster candidate positions per (band, parity) in 2D (cx, cy) mm
-    def _find_clusters(band: str, parity: int) -> list[dict]:
-        pts = []
-        for p, pt in zip(pages, page_tokens):
-            idx = p.source.page_index
-            if idx % 2 != parity:
-                continue
-            for ti, box in enumerate(pt[band]):
-                cx_mm = (box[0] + box[2]) / 2.0 / GUIDED_PX_PER_MM
-                cy_mm = (box[1] + box[3]) / 2.0 / GUIDED_PX_PER_MM
-                pts.append((idx, ti, cx_mm, cy_mm, box))
-        if not pts:
-            return []
-        bins = Counter((int(round(cx / 3.0)), int(round(cy / 2.0))) for _, _, cx, cy, _ in pts)
-        modes = []
-        used_centers: list[tuple[float, float]] = []
-        min_cluster_n = max(GUIDED_MIN_GROUP_PAGES, int(len(pages) * 0.08))
-        for (bx, by), _ in bins.most_common(25):
-            cx0, cy0 = bx * 3.0, by * 2.0
-            if any(abs(cx0 - ux) < 10.0 and abs(cy0 - uy) < 6.0 for ux, uy in used_centers):
-                continue
-            near = [q for q in pts if abs(q[2] - cx0) <= 12.0 and abs(q[3] - cy0) <= 7.0]
-            if not near:
-                continue
-            mcx = float(np.median([q[2] for q in near]))
-            mcy = float(np.median([q[3] for q in near]))
-            by_pg: dict[int, tuple] = {}
-            for q in pts:
-                dx, dy = abs(q[2] - mcx), abs(q[3] - mcy)
-                if dx <= 12.0 and dy <= 7.0:
-                    d = dx + dy
-                    if q[0] not in by_pg or d < by_pg[q[0]][0]:
-                        by_pg[q[0]] = (d, q)
-            if len(by_pg) < min_cluster_n:
-                continue
-            chosen = [v[1] for v in by_pg.values()]
-            mcx = float(np.median([q[2] for q in chosen]))
-            mcy = float(np.median([q[3] for q in chosen]))
-            mad_x = float(np.median([abs(q[2] - mcx) for q in chosen]))
-            mad_y = float(np.median([abs(q[3] - mcy) for q in chosen]))
-            med_w = float(np.median([(q[4][2] - q[4][0]) / GUIDED_PX_PER_MM for q in chosen]))
-            used_centers.append((mcx, mcy))
-            modes.append({
-                "band": band,
-                "parity": parity,
-                "mcx": mcx,
-                "mcy": mcy,
-                "mad_x": mad_x,
-                "mad_y": mad_y,
-                "med_w": med_w,
-                "n": len(chosen),
-                "items": chosen,
-            })
-        return modes
+    def probability(candidate, number, low):
+        offset = number - low
+        return float(candidate.probabilities[offset]) if 0 <= offset < len(candidate.probabilities) else 0.0
 
-    rec = _Recognizer(mpath)
-    max_v = max(len(pages), max((p.source.page_index + 1 for p in pages), default=0)) + 50
-    by_pidx_pt = {p.source.page_index: pt for p, pt in zip(pages, page_tokens)}
-    log_path = source_path or have[0].source.path
+    # Logical parity follows the printed side across an odd shift change. It
+    # equals physical parity (possibly swapped) throughout any constant run.
+    numbers = np.array([p.source.page_index + 1 for p in ordered]) - path
+    matches = [[], []]
+    for number, (_, _, candidates, low) in zip(numbers, extracted):
+        if candidates:
+            best = max(candidates, key=lambda c: probability(c, number, low))
+            if probability(best, number, low) >= GUIDED_MATCH_PROBABILITY:
+                matches[number % 2].append(best.region_point)
+    regions = [_folio_region(points) for points in matches]
 
-    def _score_cluster_sequence(cluster: dict) -> tuple[int, int | None, int]:
-        items = sorted(cluster["items"], key=lambda q: q[0])
-        if len(items) > 60:
-            step = len(items) / 60.0
-            items = [items[int(k * step)] for k in range(60)]
-        band = cluster["band"]
-        votes: Counter = Counter()
-        for idx, _, _, _, box in items:
-            strip = band_grays_cache[idx][0 if band == "top" else 1]
-            y_off = 0 if band == "top" else by_pidx_pt[idx].get("bot_y0", bot_y0)
-            v, _, _, _ = _read_token_crop(
-                rec, strip, y_off, box, max_v, try_sauvola=True,
-                page_label=f"{log_path} p{idx + 1}",
-            )
-            if v is not None:
-                votes[v - idx] += 1
-        if not votes:
-            return 0, None, len(items)
-        off, cnt = votes.most_common(1)[0]
-        return cnt, off, len(items)
-
-    out_w_mm = out_w0 / GUIDED_PX_PER_MM
-    best_pair = None
-    best_pair_score = -1e9
-
-    for band in ("bottom", "top"):
-        m0s = _find_clusters(band, 0)
-        m1s = _find_clusters(band, 1)
-        for m in m0s + m1s:
-            cnt, off, ntest = _score_cluster_sequence(m)
-            m["seq_cnt"] = cnt
-            m["seq_off"] = off
-            m["seq_frac"] = cnt / max(1, ntest)
-
-        for c0 in m0s:
-            for c1 in m1s:
-                dy = abs(c0["mcy"] - c1["mcy"])
-                if dy > 10.0:
-                    continue
-                fx0, fx1 = c0["mcx"] / out_w_mm, c1["mcx"] / out_w_mm
-                is_mirror = abs((fx0 + fx1) - 1.0) <= 0.14 and abs(fx0 - fx1) >= 0.20
-                is_center = abs(fx0 - 0.5) <= 0.12 and abs(fx1 - 0.5) <= 0.12
-                if not (is_mirror or is_center):
-                    continue
-                same_off = (c0["seq_off"] is not None and c0["seq_off"] == c1["seq_off"])
-                has_seq = (same_off and (c0["seq_cnt"] + c1["seq_cnt"]) >= 6) or (
-                    max(c0["seq_cnt"], c1["seq_cnt"]) >= 5
-                )
-                if not has_seq:
-                    # Without sequence verification (e.g. white-on-black tabs),
-                    # require tight geometric consistency so books without real
-                    # folios are never falsely matched.
-                    min_geom_n = max(6, int(len(have) * 0.15))
-                    if c0["n"] < min_geom_n or c1["n"] < min_geom_n:
-                        continue
-                    if c0["mad_x"] > 3.5 or c1["mad_x"] > 3.5 or c0["mad_y"] > 2.5 or c1["mad_y"] > 2.5:
-                        continue
-                    if is_center and (c0["mad_x"] > 2.0 or c1["mad_x"] > 2.0 or c0["med_w"] > 10.0 or c1["med_w"] > 10.0):
-                        continue
-                    if is_mirror and (min(fx0, 1.0 - fx0) > 0.25 or min(fx1, 1.0 - fx1) > 0.25):
-                        continue
-
-                seq_score = c0["seq_cnt"] + c1["seq_cnt"] + (25 if same_off else 0)
-                outer_bonus = (
-                    (1.0 - min(fx0, 1.0 - fx0) - min(fx1, 1.0 - fx1)) * 10.0
-                    if is_mirror else 0.0
-                )
-                total_score = (
-                    seq_score * 5.0
-                    + (c0["n"] + c1["n"]) * 0.5
-                    + outer_bonus
-                    - (c0["mad_x"] + c1["mad_x"]) * 4.0
-                )
-                if total_score > best_pair_score:
-                    best_pair_score = total_score
-                    best_pair = (band, c0, c1)
-
-    if best_pair is None:
-        return {
-            "applied": False,
-            "reason": "no_consensus_pair",
-            "elapsed_s": round(time.perf_counter() - t0, 3),
-        }
-
-    # Pass C: Extract final folio box for every page and write back to PageParams
-    band, c0, c1 = best_pair
-    dom_off: int | None = None
-    if c0["seq_off"] is not None and c0["seq_off"] == c1["seq_off"]:
-        dom_off = c0["seq_off"]
-    elif c0["seq_cnt"] >= c1["seq_cnt"] and c0["seq_cnt"] >= 5:
-        dom_off = c0["seq_off"]
-    elif c1["seq_cnt"] >= 5:
-        dom_off = c1["seq_off"]
-
-    centers = {0: (c0["mcx"], c0["mcy"]), 1: (c1["mcx"], c1["mcy"])}
-    seq_verified_n = 0
-    pos_only_n = 0
-    records = []
-
-    for p, pt in zip(pages, page_tokens):
-        if not p.margin or p.margin.nombre_source == "manual":
-            continue
-        idx = p.source.page_index
-        if pt["box_M"] is None:
-            if p.margin.nombre_source in (None, "geom"):
-                _clear_unlocated_nombre(p)
-            continue
-
-        par = idx % 2
-        mcx, mcy = centers[par]
-        cands = []
-        for box in pt[band]:
-            cx_mm = (box[0] + box[2]) / 2.0 / GUIDED_PX_PER_MM
-            cy_mm = (box[1] + box[3]) / 2.0 / GUIDED_PX_PER_MM
-            dx, dy = abs(cx_mm - mcx), abs(cy_mm - mcy)
-            if dx <= 20.0 and dy <= 15.0:
-                cands.append((dx, dy, box))
-
-        if not cands:
-            if p.margin.nombre_source in (None, "geom"):
-                _clear_unlocated_nombre(p)
-            continue
-
-        strip = band_grays_cache[idx][0 if band == "top" else 1]
-        y_off = 0 if band == "top" else pt.get("bot_y0", bot_y0)
-        expected_v = (idx + dom_off) if dom_off is not None else None
-        page_label = f"{p.source.path} p{idx + 1}"
-
-        scored = []
-        for dx, dy, box in cands:
-            v_best, t_best, conf_best, is_seq = _read_token_crop(
-                rec, strip, y_off, box, max_v,
-                expected_v=expected_v, try_sauvola=False, page_label=page_label,
-            )
-            if expected_v is not None and not is_seq:
-                v2, t2, c2, is_seq2 = _read_token_crop(
-                    rec, strip, y_off, box, max_v,
-                    expected_v=expected_v, try_sauvola=True, page_label=page_label,
-                )
-                if is_seq2:
-                    v_best, t_best, conf_best, is_seq = v2, t2, c2, True
-            scored.append((is_seq, dx, dy, box, v_best, t_best, conf_best))
-
-        best_box = None
-        best_val = None
-        best_txt = None
-        verified = False
-
-        seq_matches = [s for s in scored if s[0]]
-        if seq_matches:
-            seq_matches.sort(key=lambda s: s[1] + s[2])
-            _, _, _, best_box, best_val, best_txt, _ = seq_matches[0]
-            verified = True
-            seq_verified_n += 1
+    selected = []
+    for number, (_, _, candidates, low) in zip(numbers, extracted):
+        region = regions[number % 2]
+        within = (
+            [(region.distance(c.region_point), probability(c, number, low), c)
+             for c in candidates] if region is not None else []
+        )
+        within = [(d, prob, c) for d, prob, c in within if np.isfinite(d)]
+        exact = [(d, prob, c) for d, prob, c in within if prob >= GUIDED_MATCH_PROBABILITY]
+        if exact:
+            _, _, candidate = max(exact, key=lambda item: np.log(item[1]) - item[0])
+            selected.append((candidate, True))
+        elif within:
+            _, _, candidate = min(within, key=lambda item: item[0])
+            selected.append((candidate, False))
         else:
-            tight = [s for s in scored if s[1] <= 12.0 and s[2] <= 8.0]
-            if tight:
-                tight.sort(key=lambda s: s[1] + s[2] * 1.5)
-                _, _, _, best_box, best_val, best_txt, _ = tight[0]
-                pos_only_n += 1
+            selected.append((None, False))
 
-        if best_box is not None:
-            records.append((p, strip, y_off, best_box, verified, pt[band]))
-            A = pt["box_M"]
-            sx, tx = float(A[0, 0]), float(A[0, 2])
-            sy, ty = float(A[1, 1]), float(A[1, 2])
-            ox0 = (best_box[0] - tx) / sx
-            oy0 = (best_box[1] - ty) / sy
-            ox1 = (best_box[2] - tx) / sx
-            oy1 = (best_box[3] - ty) / sy
-            p.margin.nombre_box = Box(ox0, oy0, ox1, oy1)
-            p.margin.nombre_source = "folio"
-            if verified:
-                p.page_number_source = "folio"
-                p.page_number = best_val
-                p.nombre_text = best_txt
-            else:
-                # Avoid trusting a stale mismatched page_number on unverified pages
-                # (preserve valid Roman front-matter numerals if present).
-                is_roman = bool(
-                    p.nombre_text and parse_roman(p.nombre_text) == p.page_number
-                    and parse_numeral(p.nombre_text) is None
-                )
-                if not is_roman:
-                    p.page_number = p.page_number_source = None
-                    p.nombre_text = None
-        elif p.margin.nombre_source in (None, "geom"):
-            _clear_unlocated_nombre(p)
+    verified = sum(ok for _, ok in selected)
+    # Inherit the reference gate: five examples reject chance alignments in
+    # short books, and one-third coverage rejects isolated hits in long ones.
+    if verified < GUIDED_MIN_MATCH_PAGES or verified * 3 < len(ordered):
+        return result(applied=False, reason="insufficient_sequence_support", seq_verified=verified)
 
-    extra = (_read_spaced_pages(records, dom_off, rec) if dom_off is not None
-             else _read_inverted_tabs(records, rec, max_v))
-    seq_verified_n += extra
-    pos_only_n -= extra
+    confirmed = []
+    pos_only = 0
+    for p, number, shift, (pt, _, _, _), (candidate, ok) in zip(
+        ordered, numbers, path, extracted, selected
+    ):
+        if not p.margin or p.margin.nombre_source == "manual" or p.page_number_source == "manual":
+            continue
+        p.folio_sequence_shift = None
+        if (not ok and p.page_number is not None and p.nombre_text
+                and parse_roman(p.nombre_text) == p.page_number
+                and _roman_outside_body(p, limits)):
+            continue
+        _clear_unlocated_nombre(p, keep_roman=False)
+        if candidate is None:
+            continue
+        scale = pt["box_M"][0, 0]
+        b = candidate.box
+        p.margin.nombre_box = Box(b.x0 / scale, b.y0 / scale, b.x1 / scale, b.y1 / scale)
+        p.margin.nombre_source = "folio"
+        if ok:
+            p.page_number = int(number)
+            p.nombre_text = str(number)
+            p.page_number_source = "folio"
+            p.folio_sequence_shift = int(shift)
+            confirmed.append((p.source.page_index, int(shift)))
+        else:
+            pos_only += 1
+
+    changes = [
+        {"after_page_index": left, "before_page_index": right,
+         "from_shift": old, "to_shift": new, "delta": new - old}
+        for (left, old), (right, new) in zip(confirmed, confirmed[1:]) if old != new
+    ]
+    dominant = Counter(shift for _, shift in confirmed).most_common(1)[0][0]
+    page_tokens = [pt for pt, _, _, _ in extracted]
+    strips_by_idx = {p.source.page_index: strips for p, (_, strips, _, _) in zip(ordered, extracted)
+                     if strips is not None}
+    # Roman front matter has its own small run and may use the mirrored slot.
+    # The existing reader works in mm and receives the Arabic slots projected
+    # back onto the front matter's physical parity using the dominant mapping.
+    centers = {}
+    band_by_parity = {}
+    for p, (pt, strips, _, _), (candidate, ok) in zip(ordered, extracted, selected):
+        if not ok or p.folio_sequence_shift != dominant:
+            continue
+        parity = p.source.page_index % 2
+        if parity in centers:
+            continue
+        cx, cy = regions[p.page_number % 2].center
+        ow = strips[0].shape[1]
+        oh = pt["bot_y0"] + strips[1].shape[0]
+        centers[parity] = (cx * ow / GUIDED_PX_PER_MM, cy * oh / GUIDED_PX_PER_MM)
+        band_by_parity[parity] = "top" if candidate.box.y1 <= strips[0].shape[0] else "bottom"
     roman_added = _read_roman_front_matter(
-        pages, page_tokens, band_grays_cache, band, centers, bot_y0, rec,
+        ordered, page_tokens, strips_by_idx, band_by_parity, centers, rec,
     )
-    return {
-        "applied": True,
-        "band": band,
-        "dom_off": dom_off,
-        "total_detected": seq_verified_n + pos_only_n,
-        "seq_verified": seq_verified_n,
-        "pos_only": pos_only_n,
-        "roman_verified": roman_added,
-        "elapsed_s": round(time.perf_counter() - t0, 3),
-    }
+    return result(
+        applied=True, dom_off=1 - dominant, constant_shift=constant,
+        band=Counter(band_by_parity.values()).most_common(1)[0][0],
+        total_detected=verified + pos_only, seq_verified=verified, pos_only=pos_only,
+        roman_verified=roman_added, shift_changes=changes,
+    )

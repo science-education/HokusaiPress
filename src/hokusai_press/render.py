@@ -71,6 +71,15 @@ def _crop_scale_transform(
     else:
         cx0, cy0, crop_w, crop_h = 0, 0, w, h
 
+    # A verified folio can sit outside the Pass 1 crop even if tiny marks
+    # were filtered out of content and Pass 2b skipped this page. Extend the
+    # sampled area before scaling so neither the folio nor visible body clips.
+    if params.folio_sequence_shift is not None and params.margin and params.margin.nombre_box:
+        nb = params.margin.nombre_box
+        right, bottom = max(cx0 + crop_w, nb.x1), max(cy0 + crop_h, nb.y1)
+        cx0, cy0 = min(cx0, nb.x0), min(cy0, nb.y0)
+        crop_w, crop_h = right - cx0, bottom - cy0
+
     base_scale = settings.target_dpi / dpi if dpi else 1.0
     # Page-format uniformity is non-negotiable: every page in the book must
     # render at the SAME output size (target_w/target_h, set by
@@ -244,6 +253,7 @@ def render_page_image(
     stages = params.output_stages or OutputStages()
     keep_page = settings.margin_mode == "none" or not stages.normalize_margins
     tinted = bool(params.margin and getattr(params.margin, "tinted", False))
+    raw = original_bgr
     if params.source.spread_side and stages.remove_shadows and settings.margin_mode != "none":
         # Analysis uses this pass even on tinted paper. Apply it to the saved
         # crop here so run and rebuild start with the same pixels.
@@ -259,6 +269,16 @@ def render_page_image(
             undo_deskew = cv2.getRotationMatrix2D((w / 2, h / 2), -params.deskew.angle_deg, 1.0)
             protected = _map_box(margin.nombre_box, undo_deskew)
         clean = remove_edge_shadows(clean, protected=protected) if protected else remove_edge_shadows(clean)
+    # Region-based and fragmented-line cleanup can run before the edge
+    # component protection. Restore the verified token itself from the scan.
+    if (clean is not raw and params.folio_sequence_shift is not None
+            and params.margin and params.margin.nombre_box):
+        h, w = raw.shape[:2]
+        undo_deskew = cv2.getRotationMatrix2D((w / 2, h / 2), -params.deskew.angle_deg, 1.0)
+        b = _map_box(params.margin.nombre_box, undo_deskew)
+        roi = np.s_[max(0, int(np.floor(b.y0))):max(0, int(np.ceil(b.y1))),
+                    max(0, int(np.floor(b.x0))):max(0, int(np.ceil(b.x1)))]
+        clean[roi] = raw[roi]
     if (stages.corrected_input and out_size == clean.shape[1::-1]
             and not params.deskew.angle_deg and not params.review_shift):
         out = clean.copy()
