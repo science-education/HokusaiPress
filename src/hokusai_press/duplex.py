@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable, Collection, Optional
 
 import cv2
 import numpy as np
@@ -171,6 +171,8 @@ def determine_duplex_pairing(
 def apply_duplex_translation_exceptions(
     pages: list[PageParams],
     pairing: Optional[DuplexPairing] = None,
+    *,
+    skip_ids: Collection[int] = (),
 ) -> dict:
     """Part B: 3-stage translation exception for body pages with unreliable folio.
 
@@ -178,6 +180,8 @@ def apply_duplex_translation_exceptions(
       1. Copy partner's residual (negate X, keep Y) around same-parity median.
       2. If that clips interior OCR text, fall back to same-parity median.
       3. If that also clips, revert to base crop (uncorrected) and record warning.
+
+    Pages already placed from a folio-derived body position are skipped.
     """
     from .geometry.margin import _clips_interior_ocr_text, folio_not_found
 
@@ -210,6 +214,8 @@ def apply_duplex_translation_exceptions(
     for i in range(lo, hi + 1):
         p = pages[i]
         m = p.margin
+        if id(p) in skip_ids:
+            continue
         if p.blank or not (m and m.crop and m.page_w and m.page_h):
             continue
         if m.fill or getattr(m, "tinted", False) or Flag.CONTENT_SCALED_DOWN in p.flags:

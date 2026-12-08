@@ -9,10 +9,9 @@ Both produce parameters in ORIGINAL-image pixels:
    lies outside, so this box must be inclusive.
 
 2. normalize_margins(): one page size for the book, with the type area
-   (版面) registered at one position. The anchor is the corner where the text
-   starts (top-right in tategaki, top-left in yokogaki), taken from the long
-   OCR text lines and accepted only where it agrees with the book's
-   consensus; other pages keep their proportional position on the paper.
+   (版面) registered by writing direction and page parity. Long OCR lines
+   estimate the type area. Trusted folios refine its position, while
+   front and back matter can retain their proportional position on paper.
 
 Shadow handling (remove_edge_shadows, region and cross-page bands) runs
 before both. Earlier versions built the content box from OCR regions only
@@ -807,6 +806,23 @@ def _start_corner(d: str, b: Box) -> tuple:
     return (b.x1, b.y0) if d == "v" else (b.x0, b.y0)
 
 
+def _type_frame(boxes: list[Box]) -> Box:
+    """Estimate each edge independently so short lines do not set the frame."""
+    edges = np.array([(b.x0, b.y0, b.x1, b.y1) for b in boxes])
+    q1, q3 = np.percentile(edges, (25, 75), axis=0)
+    spread = 1.5 * (q3 - q1)  # Tukey's inner fences
+    return Box(*(float(np.median(values[(lo <= values) & (values <= hi)]))
+                 for values, lo, hi in zip(edges.T, q1 - spread, q3 + spread)))
+
+
+def _merge_parity_y(ys: dict[int, float], paper_h: float) -> dict[int, float]:
+    # The reference uses twice its 2.5% paper-height matching margin:
+    # offsets within that tolerance describe one shared baseline.
+    if len(ys) == 2 and abs(ys[0] - ys[1]) < 0.05 * paper_h:
+        return dict.fromkeys(ys, (ys[0] + ys[1]) / 2)
+    return ys
+
+
 FULL_BLEED_FILL = 0.96     # content over this much of the sheet = the sheet is the page
 FULL_BLEED_MAX_CUT = 0.10  # ... trimmed to the page only within this much per axis
 
@@ -898,22 +914,15 @@ def detect_tinted_pages(
 # --- Pass 2 / Pass 3 nombre alignment constants (physical units: mm) ---
 NOMBRE_MIN_GROUP_PAGES = 6           # min consistent pages per parity
 NOMBRE_MIN_SEQ_SUPPORT_FRAC = 0.15   # sequential support >= max(8, 15% of pages)
-NOMBRE_MAX_GROUP_MAD_X_MM = 3.5      # max Pass-1 MAD_x for geometric-only fallback
-NOMBRE_MAX_GROUP_MAD_Y_MM = 2.5      # max Pass-1 MAD_y for geometric-only fallback
+NOMBRE_MAX_GROUP_MAD_X_MM = 3.5      # max original-position MAD_x for geometry
+NOMBRE_MAX_GROUP_MAD_Y_MM = 2.5      # max original-position MAD_y for geometry
 NOMBRE_MIRROR_TOL_FRAC = 0.12        # |fx_0 + fx_1 - 1.0| <= 0.12 for outer-corner mirror
-NOMBRE_Y_PARITY_DIFF_MM = 5.0        # |y_0 - y_1| <= 5 mm across parities
 NOMBRE_INLIER_MIN_FRAC = 0.75        # min fraction within +-10mm x +-8mm of consensus
 NOMBRE_CENTER_P90_MAX_MM = 8.0       # max P90 x deviation for centered folios
 
-NOMBRE_ACCEPT_SEQ_X_MM = 18.0        # seq-verified folio acceptance window
 NOMBRE_ACCEPT_SEQ_Y_MM = 14.0
-NOMBRE_ACCEPT_POS_X_MM = 10.0        # position-only folio tighter acceptance window
+NOMBRE_ACCEPT_X_MM = 10.0            # same original-position window as the book inlier check
 NOMBRE_ACCEPT_POS_Y_MM = 7.0
-NOMBRE_REL_BODY_GATE_MM = 12.0       # max deviation from consensus (nb - body) on anchored unverified pages
-NOMBRE_MAX_SHIFT_ANC_X_MM = 12.0     # max Pass-1 -> Pass-2 correction on an anchored page
-NOMBRE_MAX_SHIFT_ANC_Y_MM = 10.0
-NOMBRE_MAX_SHIFT_UNANC_X_MM = 20.0   # unanchored pages (dropped by ANCHOR_TOL) allow larger rescue
-NOMBRE_MAX_SHIFT_UNANC_Y_MM = 15.0
 NOMBRE_SIZE_MAX_RATIO = 2.5          # reject boxes >2.5x median folio height (running-head fusion)
 
 
@@ -928,14 +937,15 @@ class NombreAlignReport:
     side_by_parity: dict[int, str] = field(default_factory=dict)
     target_x_mm: dict[int, float] = field(default_factory=dict)
     target_y_mm: Optional[float] = None
+    target_y_by_parity_mm: dict[int, float] = field(default_factory=dict)
     n_adjusted: int = 0
     n_adjusted_seq: int = 0
     n_adjusted_pos: int = 0
     n_rejected_outlier: int = 0
-    n_rejected_rel_body: int = 0
     n_rejected_size: int = 0
     n_clamped_x: int = 0
     n_clamped_y: int = 0
+    mapped_body_ids: set[int] = field(default_factory=set)
 
 
 def _page_dpi(p, use_dpi: bool, fallback_dpi: float = 600.0) -> float:
@@ -1029,7 +1039,7 @@ def _outer_folio_frame(pages, bodies, anchored) -> dict:
 
 
 def normalize_margins_pass1(pages, output_margin_mm: float = 5.0) -> dict:
-    """Pass 1: Uniform page size with the type area (版面) at one position.
+    """Pass 1: Uniform page size with a type-area reference per parity.
 
     Sets margin.crop, margin.target_w/h, margin.fill, and Flag.CONTENT_SCALED_DOWN.
     Returns Pass-1 metadata for Pass 2/3 folio refinement (empty dict if no pages).
@@ -1057,8 +1067,39 @@ def normalize_margins_pass1(pages, output_margin_mm: float = 5.0) -> dict:
     # -- which pages are registered: start corner near the group consensus --
     groups: dict = {}
     for p in sized:
-        d, b, _ = bodies[id(p)]
+        d = bodies[id(p)][0]
         groups.setdefault((d, p.source.page_index % 2), []).append(p)
+    frames = {}
+    column_width = {}
+    for key, ps in groups.items():
+        samples = [bodies[id(p)][1] for p in ps]
+        frames[key] = _type_frame([
+            Box(b.x0 / unit(p), b.y0 / unit(p), b.x1 / unit(p), b.y1 / unit(p))
+            for p, b in zip(ps, samples)
+        ])
+        if key[0] == "v":
+            widths = [r.box.width / unit(p) for p in ps for r in p.regions or ()
+                      if r.kind == RegionKind.TEXT and _line_dir(r.box) == "v"]
+            column_width[key] = float(np.median(widths)) if widths else 0.0
+
+    def body_point(p, d, frame):
+        b = bodies[id(p)][1]
+        if d == "v":
+            u = unit(p)
+            dl, dr = b.x0 / u - frame.x0, b.x1 / u - frame.x1
+            # A missing first column moves the right edge inward by a
+            # column pitch. Half a typical glyph width distinguishes that
+            # displacement from variations in the ends of OCR boxes.
+            width = column_width[d, p.source.page_index % 2]
+            if abs(dr) - abs(dl) > width / 2:
+                return (frame.x1 + dl) * u, b.y0
+        return _start_corner(d, b)
+
+    def anchor_tolerance(p):
+        if use_dpi:
+            return ANCHOR_TOL_IN
+        return ANCHOR_TOL_FRAC * max(p.margin.page_w or 0, p.margin.page_h or 0)
+
     anchored: dict = {}
     per_dir = {d: sum(len(ps) for k, ps in groups.items() if k[0] == d) for d in ("v", "h")}
     main_dir = max(per_dir, key=per_dir.get)
@@ -1069,13 +1110,13 @@ def normalize_margins_pass1(pages, output_margin_mm: float = 5.0) -> dict:
             # into a corner (img20261121_0015 p1). Only a short book's own
             # direction is trusted without a consensus.
             continue
-        pos = [(_start_corner(key[0], bodies[id(p)][1]), p) for p in ps]
+        pos = [(body_point(p, key[0], frames[key]), p) for p in ps]
         if len(ps) >= ANCHOR_MIN_GROUP:
             mx = float(np.median([c[0] / unit(p) for c, p in pos]))
             my = float(np.median([c[1] / unit(p) for c, p in pos]))
         for (cx, cy), p in pos:
             if len(ps) >= ANCHOR_MIN_GROUP:
-                tol = ANCHOR_TOL_IN if use_dpi else ANCHOR_TOL_FRAC * max(p.margin.page_w, p.margin.page_h)
+                tol = anchor_tolerance(p)
                 if abs(cx / unit(p) - mx) > tol or abs(cy / unit(p) - my) > tol:
                     continue
             anchored[id(p)] = key[0]
@@ -1095,17 +1136,42 @@ def normalize_margins_pass1(pages, output_margin_mm: float = 5.0) -> dict:
         return float(np.median(fw)), float(np.median(fh)), ps, full
 
     tdims = {d: dims(d) for d in ("v", "h")}
+    vertical_widths = []
+    for key, ps in groups.items():
+        if key[0] != "v":
+            continue
+        # Measure the frame width after removing the observed scan translation.
+        # Otherwise its two edge medians can inherit different scan shifts.
+        aligned_boxes = []
+        for p in ps:
+            b = bodies[id(p)][1]
+            cx, cy = body_point(p, "v", frames[key])
+            u = unit(p)
+            aligned_boxes.append(Box((b.x0 - cx) / u, (b.y0 - cy) / u,
+                                     (b.x1 - cx) / u, (b.y1 - cy) / u))
+        vertical_widths.append(_type_frame(aligned_boxes).width)
     dom = max((d for d in tdims if tdims[d]), key=lambda d: len(tdims[d][2]), default=None)
     outer_frame = _outer_folio_frame(sized, bodies, anchored) if use_dpi and dom == "h" else {}
     outer_frame_ids: set = set()
     if dom is not None:
-        tw, th, _, full = tdims[dom]
+        tw, _, _, full = tdims[dom]
         side = float(np.median([(bodies[id(p)][1].x0 + p.margin.page_w - bodies[id(p)][1].x1)
                                 / 2 / unit(p) for p in full]))
-        top = float(np.median([bodies[id(p)][1].y0 / unit(p) for p in full]))
-        bottom = float(np.median([(p.margin.page_h - bodies[id(p)][1].y1) / unit(p) for p in full]))
-        side, top, bottom = (max(v, default_margin) for v in (side, top, bottom))
-        W, H = tw + 2 * side, th + top + bottom
+        W = tw + 2 * max(side, default_margin)
+        # Keep each sheet's measurements paired. The sum equals page_h in
+        # these paper-relative, deskewed coordinates.
+        paper_h = float(np.median([p.margin.page_h / unit(p) for p in full]))
+        heights = []
+        for p in full:
+            b = bodies[id(p)][1]
+            u = unit(p)
+            top, bottom = b.y0 / u, (p.margin.page_h - b.y1) / u
+            if not use_dpi:
+                # Without physical paper dimensions, keep the requested
+                # margin under the renderer's fallback DPI.
+                top, bottom = max(top, default_margin), max(bottom, default_margin)
+            heights.append(top + b.height / u + bottom)
+        H = max(paper_h, float(np.median(heights)))
     else:
         W, H = uni_w + 2 * default_margin, uni_h + 2 * default_margin
     if outer_frame and dom is not None:
@@ -1123,15 +1189,31 @@ def normalize_margins_pass1(pages, output_margin_mm: float = 5.0) -> dict:
         W = max(W, frame_w + 2 * default_margin)
         outer_clearance = (W - frame_w) / 2
 
-    def anchor_out(d):  # output position of direction d's start corner
-        tw_d, th_d = (tdims[d][0], tdims[d][1]) if tdims.get(d) else (W, H)
-        left = (W - tw_d) / 2.0
-        ax = left + tw_d if d == "v" else left
-        if dom is not None and top + bottom > 0:
-            ay = (H - th_d) * top / (top + bottom)
-        else:
-            ay = (H - th_d) / 2.0
-        return ax, ay
+    anchors = {}
+    for d in ("v", "h"):
+        if tdims[d] is None:
+            continue
+        tw_d = float(np.median(vertical_widths)) if d == "v" else tdims[d][0]
+        ys = {}
+        for par in (0, 1):
+            key = (d, par)
+            if key not in frames:
+                continue
+            frame = frames[key]
+            ps = [p for p in groups[key] if id(p) in anchored]
+            if not ps:
+                continue
+            x = (W + tw_d) / 2 if d == "v" else (W - tw_d) / 2
+            top = max(frame.y0, 0.0 if use_dpi else default_margin)
+            bottom = max(float(np.median([p.margin.page_h / unit(p) for p in ps]))
+                         - frame.y1, 0.0 if use_dpi else default_margin)
+            height = frame.height
+            ys[par] = (H - height) * top / (top + bottom) if top + bottom else (H - height) / 2
+            anchors[key] = (x, ys[par])
+        for par, y in _merge_parity_y(ys, H).items():
+            anchors[d, par] = (anchors[d, par][0], y)
+
+    points = {}
 
     matter: set = set()
     _nums = [p.source.page_index for p in have if p.page_number is not None]
@@ -1169,11 +1251,25 @@ def normalize_margins_pass1(pages, output_margin_mm: float = 5.0) -> dict:
         # and back matter outside it (cover, title, colophon, advertisements)
         # fall to (3)
         numbered = num_lo is None or num_lo <= p.source.page_index <= num_hi
-        if d is not None and (frame_ok(p, d) or numbered):
+        par = p.source.page_index % 2
+        body = bodies.get(id(p))
+        if body and (body[0], par) in anchors and (numbered or frame_ok(p, body[0])):
+            direction = body[0]
             # (1) the virtual type area (版面, as if every line were full)
             # sits centred left-right at the book's top/bottom ratio
-            ax, ay = anchor_out(d)
-            cx, cy = _start_corner(d, bodies[id(p)][1])
+            ax, ay = anchors[direction, par]
+            frame = frames[direction, par]
+            cx, cy = body_point(p, direction, frame)
+            gx, gy = _start_corner(direction, frame)
+            tol = anchor_tolerance(p)
+            # Transfer each edge with the same rule on every page. An edge
+            # outside the registration tolerance uses the original group
+            # position even when the other edge is well observed.
+            if abs(cx / u - gx) > tol:
+                cx = gx * u
+            if abs(cy / u - gy) > tol:
+                cy = gy * u
+            points[id(p)] = (direction, cx, cy)
             x0, y0 = cx - ax * u, cy - ay * u
             floor = 0.0
         else:
@@ -1255,6 +1351,17 @@ def normalize_margins_pass1(pages, output_margin_mm: float = 5.0) -> dict:
             fy_ = min(floor, max(0.0, (crop_h - c.height) / 2.0))
             x0 = max(min(x0, c.x0 - fx_), c.x1 + fx_ - crop_w)
             y0 = max(min(y0, c.y0 - fy_), c.y1 + fy_ - crop_h)
+            n = p.margin.nombre_box
+            if n is not None and p.margin.nombre_source in ("folio", "ocr", "manual"):
+                # A supplied folio can be outside the ink box even when
+                # Pass 2 cannot use it for alignment. Keep it in the crop
+                # on each axis where it fits together with the content.
+                left, right = min(c.x0, n.x0), max(c.x1, n.x1)
+                top, bottom = min(c.y0, n.y0), max(c.y1, n.y1)
+                if right - left <= crop_w:
+                    x0 = max(min(x0, left), right - crop_w)
+                if bottom - top <= crop_h:
+                    y0 = max(min(y0, top), bottom - crop_h)
         p.margin.crop = Box(x0, y0, x0 + crop_w, y0 + crop_h)
         p.margin.target_w, p.margin.target_h = tw_px, th_px
         # recomputed every time (remargin re-runs this on stored params)
@@ -1268,6 +1375,7 @@ def normalize_margins_pass1(pages, output_margin_mm: float = 5.0) -> dict:
         "outer_frame_ids": outer_frame_ids,
         "matter_ids": matter,
         "bodies": bodies,
+        "body_points": points,
         "main_dir": main_dir,
         "use_dpi": use_dpi,
         "fallback_dpi": fallback_dpi,
@@ -1712,7 +1820,7 @@ def _clips_interior_ocr_text(p, crop: Box, dpi: float) -> bool:
     return False
 
 
-def _protected_box(p, dpi: float) -> Box:
+def _protected_box(p, dpi: float, type_box: Box | None = None) -> Box:
     """Box the Pass-3 translation must never clip: interior OCR regions, glyphs and the folio.
 
     Plain ink (tint panels, page-edge rules, chapter tabs) may be trimmed --
@@ -1736,6 +1844,11 @@ def _protected_box(p, dpi: float) -> Box:
         boxes.append(m.nombre_box)
     if not boxes:
         boxes.append(m.content)
+    if type_box is not None:
+        # The type area can contain a line printed in the nominal bleed band.
+        boxes.append(type_box)
+    if m.edge_folio_box is not None:
+        boxes.append(m.edge_folio_box)
     if m.glyph_box is not None:
         boxes.append(m.glyph_box)
     return Box(
@@ -1751,7 +1864,8 @@ def _refine_margins_with_nombre(pages, pass1: dict) -> NombreAlignReport:
     Only trusts folios whose provenance is not shape-only ("geom"). Legacy pages
     with nombre_source=None are only eligible when they participate in a valid
     sequential page-number run. Full-bleed fill pages, blank pages, scaled-down
-    pages, and pages without a trusted folio stay at their Pass-1 crop.
+    pages stay at their Pass-1 crop. Ordinary pages without a trusted folio
+    use the same parity's body placement measured on the aligned pages.
     """
     report = NombreAlignReport()
     have = [
@@ -1766,8 +1880,7 @@ def _refine_margins_with_nombre(pages, pass1: dict) -> NombreAlignReport:
     use_dpi = pass1["use_dpi"]
     fallback_dpi = pass1["fallback_dpi"]
     bodies = pass1["bodies"]
-    main_dir = pass1["main_dir"]
-    anchored_ids = pass1["anchored_ids"]
+    body_points = pass1.get("body_points", {})
 
     # Determine dominant sequential offset among trusted folios (never "geom")
     offs: Counter = Counter()
@@ -1798,7 +1911,7 @@ def _refine_margins_with_nombre(pages, pass1: dict) -> NombreAlignReport:
     obs_by_par: dict[int, list[dict]] = {0: [], 1: []}
     for p in have:
         m = p.margin
-        if m.nombre_box is None or p.blank or m.fill or Flag.CONTENT_SCALED_DOWN in p.flags:
+        if m.nombre_box is None or p.blank or m.fill or m.tinted or Flag.CONTENT_SCALED_DOWN in p.flags:
             continue
         src = getattr(m, "nombre_source", None)
         if src == "geom":
@@ -1811,35 +1924,25 @@ def _refine_margins_with_nombre(pages, pass1: dict) -> NombreAlignReport:
         tw_mm = _px_to_mm(m.target_w, dpi)
         th_mm = _px_to_mm(m.target_h, dpi)
         x0, y0, x1, y1 = _crop_to_out_mm(m.nombre_box, crop, dpi)
-        cx = (x0 + x1) / 2.0
-        cy = (y0 + y1) / 2.0
-        fx = cx / tw_mm if tw_mm > 0 else 0.5
-        fy = cy / th_mm if th_mm > 0 else 0.5
+        rx0, ry0, rx1, ry1 = (_px_to_mm(v, dpi) for v in (
+            m.nombre_box.x0, m.nombre_box.y0, m.nombre_box.x1, m.nombre_box.y1))
+        raw_y = (ry0 + ry1) / 2
+        fx = (rx0 + rx1) / 2 / (_px_to_mm(m.page_w, dpi) if m.page_w else tw_mm)
+        fy = raw_y / (_px_to_mm(m.page_h, dpi) if m.page_h else th_mm)
         w_mm = x1 - x0
         h_mm = y1 - y0
         if w_mm <= 0.2 or h_mm <= 0.5 or w_mm > 30.0 or h_mm > 15.0:
             continue
 
-        rel_bx = rel_by = None
-        if id(p) in bodies and bodies[id(p)][0] == main_dir:
-            bd, bb, _ = bodies[id(p)]
-            bsx, bsy = _start_corner(bd, bb)
-            nb_cx_px = (m.nombre_box.x0 + m.nombre_box.x1) / 2.0
-            nb_cy_px = (m.nombre_box.y0 + m.nombre_box.y1) / 2.0
-            rel_bx = _px_to_mm(nb_cx_px - bsx, dpi)
-            rel_by = _px_to_mm(nb_cy_px - bsy, dpi)
-
         par = p.source.page_index % 2
         obs_by_par[par].append({
             "page": p,
-            "idx": p.source.page_index,
             "source": src,
             "is_seq": p.source.page_index in seq_ok_idx,
-            "is_anc": id(p) in anchored_ids,
-            "x0": x0, "y0": y0, "x1": x1, "y1": y1,
-            "cx": cx, "cy": cy, "fx": fx, "fy": fy,
+            "x0": x0, "x1": x1,
+            "cy": (y0 + y1) / 2, "fx": fx, "fy": fy,
+            "raw_x0": rx0, "raw_x1": rx1, "raw_y": raw_y,
             "w": w_mm, "h": h_mm,
-            "rel_bx": rel_bx, "rel_by": rel_by,
         })
 
     min_seq_needed = max(8, int(len(have) * NOMBRE_MIN_SEQ_SUPPORT_FRAC))
@@ -1850,30 +1953,26 @@ def _refine_margins_with_nombre(pages, pass1: dict) -> NombreAlignReport:
         and len(seq_by_par[1]) >= NOMBRE_MIN_GROUP_PAGES
     )
 
-    body_y0s, body_y1s = [], []
+    body_bounds = {0: [], 1: []}
     for p in have:
-        if id(p) in anchored_ids and id(p) in bodies and bodies[id(p)][0] == main_dir:
+        if id(p) in body_points and bodies[id(p)][0] == pass1["main_dir"]:
             dpi = _page_dpi(p, use_dpi, fallback_dpi)
-            _, by0, _, by1 = _crop_to_out_mm(bodies[id(p)][1], p.margin.crop, dpi)
-            body_y0s.append(by0)
-            body_y1s.append(by1)
-    cons_body_y0 = float(np.median(body_y0s)) if body_y0s else None
-    cons_body_y1 = float(np.median(body_y1s)) if body_y1s else None
+            b = bodies[id(p)][1]
+            body_bounds[p.source.page_index % 2].append((_px_to_mm(b.y0, dpi), _px_to_mm(b.y1, dpi)))
 
     def _consensus_check(pool_by_par: dict[int, list[dict]], strict_geom: bool) -> Optional[dict]:
         if len(pool_by_par[0]) < NOMBRE_MIN_GROUP_PAGES or len(pool_by_par[1]) < NOMBRE_MIN_GROUP_PAGES:
             return None
-        mcy = {par: float(np.median([o["cy"] for o in pool_by_par[par]])) for par in (0, 1)}
+        mcy = {par: float(np.median([o["raw_y"] for o in pool_by_par[par]])) for par in (0, 1)}
         mfx = {par: float(np.median([o["fx"] for o in pool_by_par[par]])) for par in (0, 1)}
         mfy = {par: float(np.median([o["fy"] for o in pool_by_par[par]])) for par in (0, 1)}
         if not ((mfy[0] < 0.16 and mfy[1] < 0.16) or (mfy[0] > 0.84 and mfy[1] > 0.84)):
             return None
-        if abs(mcy[0] - mcy[1]) > NOMBRE_Y_PARITY_DIFF_MM:
-            return None
-        if cons_body_y0 is not None and cons_body_y1 is not None:
-            shared_mcy = 0.5 * (mcy[0] + mcy[1])
-            if (cons_body_y0 - 0.5) <= shared_mcy <= (cons_body_y1 + 0.5):
-                return None
+        for par, bounds in body_bounds.items():
+            if bounds:
+                y0, y1 = np.median(bounds, axis=0)
+                if y0 - 0.5 <= mcy[par] <= y1 + 0.5:
+                    return None
 
         is_mirror = abs((mfx[0] + mfx[1]) - 1.0) <= NOMBRE_MIRROR_TOL_FRAC and abs(mfx[0] - mfx[1]) >= 0.25
         is_center = abs(mfx[0] - 0.5) <= 0.10 and abs(mfx[1] - 0.5) <= 0.10
@@ -1894,34 +1993,27 @@ def _refine_margins_with_nombre(pages, pass1: dict) -> NombreAlignReport:
         inlier_frac = {}
         med_w = {}
         med_h = {}
-        rel_med = {}
-        anc_ys = []
+        raw_x = {}
+        target_y = {}
         for par in (0, 1):
             sub = pool_by_par[par]
-            anc_sub = [o for o in sub if o["is_anc"]]
-            ref = anc_sub if len(anc_sub) >= NOMBRE_MIN_GROUP_PAGES else sub
-            xs = [_x_anchor(o["x0"], o["x1"], sides[par]) for o in ref]
-            ys = [o["cy"] for o in ref]
-            all_xs = [_x_anchor(o["x0"], o["x1"], sides[par]) for o in sub]
-            all_ys = [o["cy"] for o in sub]
-            tx = float(np.median(xs))
-            ty = float(np.median(ys))
-            target_x[par] = tx
-            dxs = [abs(v - tx) for v in all_xs]
-            dys = [abs(v - ty) for v in all_ys]
+            side = sides[par]
+            xs = [_x_anchor(o["raw_x0"], o["raw_x1"], side) for o in sub]
+            raw_x[par] = float(np.median(xs))
+            target_x[par] = float(np.median([_x_anchor(o["x0"], o["x1"], side) for o in sub]))
+            target_y[par] = float(np.median([o["cy"] for o in sub]))
+            dxs = [abs(v - raw_x[par]) for v in xs]
+            dys = [abs(o["raw_y"] - mcy[par]) for o in sub]
             mad_x[par] = float(np.median(dxs))
             mad_y[par] = float(np.median(dys))
             p80_x[par] = float(np.percentile(dxs, 80))
             p90_x_val = float(np.percentile(dxs, 90))
-            inlier_frac[par] = sum(1 for dx, dy in zip(dxs, dys) if dx <= 10.0 and dy <= 8.0) / len(sub)
+            inlier_frac[par] = sum(1 for dx, dy in zip(dxs, dys)
+                                   if dx <= NOMBRE_ACCEPT_X_MM and dy <= 8.0) / len(sub)
             if is_center and p90_x_val > NOMBRE_CENTER_P90_MAX_MM:
                 return None
-            med_w[par] = float(np.median([o["w"] for o in ref]))
-            med_h[par] = float(np.median([o["h"] for o in ref]))
-            anc_ys.extend(ys)
-            rxs = [o["rel_bx"] for o in ref if o["rel_bx"] is not None]
-            rys = [o["rel_by"] for o in ref if o["rel_by"] is not None]
-            rel_med[par] = (float(np.median(rxs)), float(np.median(rys))) if len(rxs) >= 5 else None
+            med_w[par] = float(np.median([o["w"] for o in sub]))
+            med_h[par] = float(np.median([o["h"] for o in sub]))
 
         max_mad_x = NOMBRE_MAX_GROUP_MAD_X_MM if strict_geom else 6.0
         max_mad_y = NOMBRE_MAX_GROUP_MAD_Y_MM if strict_geom else 5.0
@@ -1950,15 +2042,20 @@ def _refine_margins_with_nombre(pages, pass1: dict) -> NombreAlignReport:
             for par in (0, 1):
                 target_x[par] = d if sides[par] == "left" else tw - d
 
-        target_y = float(np.median(anc_ys))
+        paper_h = float(np.median([
+            _px_to_mm(o["page"].margin.page_h or o["page"].margin.target_h,
+                      _page_dpi(o["page"], use_dpi, fallback_dpi))
+            for sub in pool_by_par.values() for o in sub
+        ]))
         return {
             "mode_x": "outer" if is_mirror else "center",
             "sides": sides,
             "target_x": target_x,
-            "target_y": target_y,
+            "target_y": _merge_parity_y(target_y, paper_h),
             "med_w": med_w,
             "med_h": med_h,
-            "rel_med": rel_med,
+            "raw_x": raw_x,
+            "raw_y": mcy,
         }
 
     consensus = None
@@ -1988,17 +2085,19 @@ def _refine_margins_with_nombre(pages, pass1: dict) -> NombreAlignReport:
     report.nb_mode_x = consensus["mode_x"]
     report.side_by_parity = dict(consensus["sides"])
     report.target_x_mm = {k: round(v, 3) for k, v in consensus["target_x"].items()}
-    report.target_y_mm = round(consensus["target_y"], 3)
+    report.target_y_by_parity_mm = {k: round(v, 3) for k, v in consensus["target_y"].items()}
+    if consensus["target_y"][0] == consensus["target_y"][1]:
+        report.target_y_mm = report.target_y_by_parity_mm[0]
 
     geom_only_mode = (report.activation_mode == "geometry")
 
+    transfers = defaultdict(list)
     for par in (0, 1):
         side = consensus["sides"][par]
         tx_mm = consensus["target_x"][par]
-        ty_mm = consensus["target_y"]
+        ty_mm = consensus["target_y"][par]
         mw = consensus["med_w"][par]
         mh = consensus["med_h"][par]
-        rmed = consensus["rel_med"][par]
 
         for o in obs_by_par[par]:
             if geom_only_mode and o["source"] not in ("folio", "manual"):
@@ -2019,25 +2118,12 @@ def _refine_margins_with_nombre(pages, pass1: dict) -> NombreAlignReport:
             dx_mm = cur_x_mm - tx_mm
             dy_mm = cur_y_mm - ty_mm
 
-            # Gate 2: Acceptance window (tighter for non-sequence-verified folios)
-            acc_x = NOMBRE_ACCEPT_SEQ_X_MM if o["is_seq"] else NOMBRE_ACCEPT_POS_X_MM
+            # Gate 2: Acceptance in the scan, with tighter vertical
+            # agreement for candidates without a matching page number.
             acc_y = NOMBRE_ACCEPT_SEQ_Y_MM if o["is_seq"] else NOMBRE_ACCEPT_POS_Y_MM
-            if abs(dx_mm) > acc_x or abs(dy_mm) > acc_y:
-                report.n_rejected_outlier += 1
-                continue
-
-            # Gate 3: Body-relative consistency on anchored unverified pages
-            if not o["is_seq"] and o["is_anc"] and rmed is not None and o["rel_bx"] is not None:
-                drx = abs(o["rel_bx"] - rmed[0])
-                dry = abs(o["rel_by"] - rmed[1])
-                if drx > NOMBRE_REL_BODY_GATE_MM or dry > NOMBRE_REL_BODY_GATE_MM:
-                    report.n_rejected_rel_body += 1
-                    continue
-
-            # Pass 3: Max shift cap from Pass 1
-            max_sx = NOMBRE_MAX_SHIFT_ANC_X_MM if o["is_anc"] else NOMBRE_MAX_SHIFT_UNANC_X_MM
-            max_sy = NOMBRE_MAX_SHIFT_ANC_Y_MM if o["is_anc"] else NOMBRE_MAX_SHIFT_UNANC_Y_MM
-            if abs(dx_mm) > max_sx or abs(dy_mm) > max_sy:
+            raw_x = _x_anchor(o["raw_x0"], o["raw_x1"], side)
+            if (abs(raw_x - consensus["raw_x"][par]) > NOMBRE_ACCEPT_X_MM
+                    or abs(o["raw_y"] - consensus["raw_y"][par]) > acc_y):
                 report.n_rejected_outlier += 1
                 continue
 
@@ -2090,12 +2176,45 @@ def _refine_margins_with_nombre(pages, pass1: dict) -> NombreAlignReport:
             m.crop = Box(new_x0, new_y0, new_x0 + crop_w, new_y0 + crop_h)
             if m.edge_folio_box is not None:
                 protect_edge_folio(p, m.edge_folio_box)
+            if id(p) in body_points:
+                d, x, y = body_points[id(p)]
+                transfers[d, par].append((_px_to_mm(x - m.crop.x0, dpi),
+                                           _px_to_mm(y - m.crop.y0, dpi)))
             report.n_adjusted += 1
             if o["is_seq"]:
                 report.n_adjusted_seq += 1
             else:
                 report.n_adjusted_pos += 1
 
+    targets = {key: np.median(samples, axis=0) for key, samples in transfers.items()
+               if len(samples) >= NOMBRE_MIN_GROUP_PAGES}
+    indices = [p.source.page_index for p in have if p.page_number is not None]
+    first, last = (min(indices), max(indices)) if indices else (-float("inf"), float("inf"))
+    for p in have:
+        m = p.margin
+        if (m.nombre_box is not None or id(p) not in body_points
+                or not first <= p.source.page_index <= last):
+            continue
+        if p.blank or m.fill or m.tinted or Flag.CONTENT_SCALED_DOWN in p.flags:
+            continue
+        d, x, y = body_points[id(p)]
+        target = targets.get((d, p.source.page_index % 2))
+        if target is None:
+            continue
+        dpi = _page_dpi(p, use_dpi, fallback_dpi)
+        cw, ch = m.crop.width, m.crop.height
+        x0, y0 = x - _mm_to_px(target[0], dpi), y - _mm_to_px(target[1], dpi)
+        protected = _protected_box(p, dpi, bodies[id(p)][1])
+        if protected.width <= cw:
+            x0 = max(min(x0, protected.x0), protected.x1 - cw)
+        else:
+            x0 = m.crop.x0
+        if protected.height <= ch:
+            y0 = max(min(y0, protected.y0), protected.y1 - ch)
+        else:
+            y0 = m.crop.y0
+        m.crop = Box(x0, y0, x0 + cw, y0 + ch)
+        report.mapped_body_ids.add(id(p))
     return report
 
 
@@ -2105,17 +2224,17 @@ def normalize_margins(pages, output_margin_mm: float = 5.0) -> None:
 
     Pass 1 registers pages on the type area's start corner (top-right in
     tategaki, top-left in yokogaki) and establishes uniform target_w/h.
-    Pass 2b/3 aligns trusted folios (outer edge per parity in X, shared height
-    in Y, or center in X for centered folios) via pure translation only, gated
-    by book-level consensus, per-page outlier/size/shift caps, and a strict
+    Pass 2b/3 aligns trusted folios (outer edge or center in X, and a
+    parity-specific baseline in Y) via pure translation only, gated
+    by book-level consensus, per-page outlier/size checks, and a strict
     no-clip clamp. Books without enough trusted folios stay at Pass 1.
     Idempotent: repeated calls produce identical crops."""
     pass1 = normalize_margins_pass1(pages, output_margin_mm=output_margin_mm)
     if pass1:
-        _refine_margins_with_nombre(pages, pass1)
+        report = _refine_margins_with_nombre(pages, pass1)
         place_matter_pages(pages, pass1)
         from ..duplex import apply_duplex_translation_exceptions
-        apply_duplex_translation_exceptions(pages)
+        apply_duplex_translation_exceptions(pages, skip_ids=report.mapped_body_ids)
 
 
 MATTER_MIN_REF_PAGES = 6   # folio pages per parity needed to know the mean correction

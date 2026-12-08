@@ -299,11 +299,10 @@ def test_robust_margin_keeps_top_bottom_asymmetric():
     ]
     normalize_margins(pages, output_margin_mm=5.0)
 
-    # body + top + bottom; a paper margin below the 5mm output margin is
-    # raised to it (100px -> 118px at 600dpi)
-    expected_h = 1050.0 + 250.0 + max(100.0, 5.0 / 25.4 * 600)
+    expected_h = 1050.0 + 250.0 + 100.0
     for p in pages:
         assert abs(p.margin.crop.height - expected_h) < 1.0
+        assert p.margin.content.y0 - p.margin.crop.y0 == pytest.approx(250)
 
 
 def test_divider_page_without_nombre_keeps_proportional_position():
@@ -503,3 +502,96 @@ def test_matter_page_never_clips_characters():
     pages.append(col)
     place_matter_pages(pages, {"matter_ids": {id(col)}, "use_dpi": True, "fallback_dpi": 600.0})
     assert col.margin.crop.x1 >= 960
+
+
+@pytest.mark.parametrize("gap, expected", [(50, (325, 325)), (300, (300, 600))])
+def test_pass1_merges_only_nearby_parity_baselines(gap, expected):
+    pages = [_tategaki_page(i, 0, gap * (i % 2)) for i in range(12)]
+    normalize_margins_pass1(pages, output_margin_mm=0)
+    for i, p in enumerate(pages):
+        assert 300 + gap * (i % 2) - p.margin.crop.y0 == pytest.approx(expected[i % 2])
+
+
+def test_pass1_height_uses_per_sheet_sums():
+    # Different parities contain different heights and top margins. The three
+    # marginal medians add up to 2230, but each sheet is 2200 px tall.
+    pages = []
+    for i, (y0, y1) in enumerate([(200, 1600), (230, 1600), (230, 1630)] * 4):
+        p = _tategaki_page(i, 0, 0)
+        p.regions = [_text(Box(r.box.x0, y0, r.box.x1, y1)) for r in p.regions]
+        p.margin.content = Box(476, y0, 1200, y1)
+        pages.append(p)
+    normalize_margins_pass1(pages, output_margin_mm=0)
+    assert all(p.margin.target_h == pytest.approx(2200) for p in pages)
+
+
+def _parity_folio_pages():
+    pages = _outer_folio_pages(layout="near")
+    for p in pages:
+        p.page_number = p.source.page_index + 3
+        p.page_number_source = "folio" if p.margin.nombre_box else "inferred"
+    return pages
+
+
+def test_folio_consensus_uses_original_positions_after_pass1_translation():
+    from hokusai_press.geometry.margin import _refine_margins_with_nombre
+
+    pages = _parity_folio_pages()
+    pass1 = normalize_margins_pass1(pages)
+    for i, p in enumerate(pages):
+        c = p.margin.crop
+        dx = 150 if i % 4 < 2 else -150
+        p.margin.crop = Box(c.x0 + dx, c.y0, c.x1 + dx, c.y1)
+    report = _refine_margins_with_nombre(pages, pass1)
+    assert report.activation_mode == "sequence"
+    assert report.n_adjusted_seq == 18
+
+
+def test_missing_folio_uses_the_same_parity_body_mapping():
+    from hokusai_press.geometry.margin import _refine_margins_with_nombre
+
+    pages = _parity_folio_pages()
+    pass1 = normalize_margins_pass1(pages)
+    for p in pages[-2:]:
+        c = p.margin.crop
+        p.margin.crop = Box(c.x0 + 80, c.y0 - 70, c.x1 + 80, c.y1 - 70)
+        pass1["anchored_ids"].discard(id(p))
+    assert _refine_margins_with_nombre(pages, pass1).activated
+    for i, p in enumerate(pages[-2:]):
+        assert p.margin.crop.x0 == pytest.approx(pages[i].margin.crop.x0)
+        assert p.margin.crop.y0 == pytest.approx(pages[i].margin.crop.y0)
+
+
+def test_short_first_vertical_column_does_not_translate_the_page():
+    pages = [_tategaki_page(i, 0, 0) for i in range(12)]
+    p = pages[-1]
+    p.regions[0] = _text(Box(1160, 300, 1200, 400))
+    normalize_margins_pass1(pages)
+    assert p.margin.crop == pages[-3].margin.crop
+
+
+def test_body_mapping_keeps_a_text_line_reaching_into_the_bleed_band():
+    from hokusai_press.geometry.margin import _refine_margins_with_nombre
+
+    pages = _parity_folio_pages()
+    p = pages[-1]
+    b = p.regions[0].box
+    p.regions[0] = _text(Box(10, b.y0, b.x1, b.y1))
+    c = p.margin.content
+    p.margin.content = Box(10, c.y0, c.x1, c.y1)
+    pass1 = normalize_margins_pass1(pages)
+    report = _refine_margins_with_nombre(pages, pass1)
+    assert id(p) in report.mapped_body_ids
+    assert p.margin.crop.x0 <= 10
+
+
+def test_pass1_keeps_supplied_folio_outside_the_body_ink_box():
+    pages = _outer_folio_pages(layout="near")
+    p = pages[0]
+    p.margin.nombre_box = Box(1690, 2300, 1720, 2330)
+    normalize_margins_pass1(pages)
+    crop, content, folio = p.margin.crop, p.margin.content, p.margin.nombre_box
+    assert crop.x0 <= content.x0
+    assert crop.x1 >= folio.x1
+    assert crop.y1 >= folio.y1
+    assert crop.width == pytest.approx(p.margin.target_w)
