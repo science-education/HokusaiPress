@@ -1355,6 +1355,69 @@ def _folio_region(points: list[tuple[float, float]]) -> _FolioRegion | None:
     return _FolioRegion(np.median(local, axis=0))
 
 
+def _additional_folio_regions(
+    points: list[tuple[float, float]], primary: _FolioRegion | None,
+) -> list[_FolioRegion]:
+    """Find other recurring slots, for example at chapter openings."""
+    regions = []
+    while primary is not None:
+        points = [point for point in points if not np.isfinite(primary.distance(point))]
+        if len(points) < GUIDED_MIN_MATCH_PAGES:
+            break
+        primary = _folio_region(points)
+        if sum(np.isfinite(primary.distance(point)) for point in points) < GUIDED_MIN_MATCH_PAGES:
+            break
+        regions.append(primary)
+    return regions
+
+
+def _folio_separated_from_body(
+    gray: np.ndarray, box: Box, *, top: bool, px_per_mm: float,
+) -> bool:
+    """Look inward from a running head for its gap to the type area."""
+    w = gray.shape[1]
+    edge = int(np.ceil(box.y1)) if top else int(np.floor(box.y0))
+    # A header/footer gap must be wider than ordinary interline whitespace.
+    gap = max(1, round(2.5 * px_per_mm))
+    # Start the gap within one glyph height of the folio's inner edge.
+    reach = gap + int(np.ceil(box.height))
+    if top:
+        strip = gray[edge:edge + reach, w // 10:9 * w // 10]
+    else:
+        strip = gray[max(0, edge - reach):edge, w // 10:9 * w // 10]
+    if len(strip) < gap:
+        return False
+    # Ignore isolated specks and narrow rules spanning the gutter.
+    empty = np.mean(strip <= min(ink_threshold(strip), 215), axis=1) < 0.01
+    return bool(np.any(np.convolve(empty, np.ones(gap, dtype=int), "valid") == gap))
+
+
+def _previous_arabic_folio(page, number: int) -> Box | None:
+    """A prior image-based reading can corroborate the current numbered run."""
+    if (number > 0 and page.page_number == number and page.page_number_source == "folio"
+            and page.margin is not None and page.margin.nombre_source == "folio"
+            and parse_numeral(page.nombre_text or "") == number):
+        return page.margin.nombre_box
+    return None
+
+
+def _preserved_folio_candidate(
+    saved: Box, candidates: list[_SequenceCandidate], region: _FolioRegion,
+    top_end: int, bottom_start: int,
+) -> _SequenceCandidate | None:
+    if saved.y1 > top_end and saved.y0 < bottom_start:
+        return None
+    # The current detector must independently locate the same ink outside
+    # the body, in the slot established by the current run.
+    nearby = [c for c in candidates if np.isfinite(region.distance(c.region_point))]
+    candidate = max(nearby, key=lambda c: _iou(c.box, saved), default=None)
+    if candidate is None or _iou(candidate.box, saved) < .5:
+        return None
+    # The component can omit a narrow first or last digit. Keep the full token
+    # that was previously read so the renderer can protect all its glyphs.
+    return _SequenceCandidate(saved, candidate.probabilities, candidate.region_point)
+
+
 @lru_cache(maxsize=64)
 def _number_targets(
     low: int, high: int, glyph_count: int,
@@ -1484,6 +1547,12 @@ def localize_folios_guided(
                     opened_pdfs.append(tls.pdf)
         return tls.pdf
 
+    def page_gray(i, p):
+        original = (originals[i] if originals is not None else _extract_page_bgr_fast(
+            thread_pdf(), p.source.raw_page_index, source_path, p
+        ))
+        return cv2.cvtColor(original, cv2.COLOR_BGR2GRAY) if original.ndim == 3 else original
+
     def extract(item):
         i, p = item
         missing = {"box_M": None, "top": [], "bottom": []}
@@ -1491,10 +1560,7 @@ def localize_folios_guided(
                 or p.page_number_source == "manual"):
             return missing, None, [], 1
         try:
-            original = (originals[i] if originals is not None else _extract_page_bgr_fast(
-                thread_pdf(), p.source.raw_page_index, source_path, p
-            ))
-            gray = cv2.cvtColor(original, cv2.COLOR_BGR2GRAY) if original.ndim == 3 else original
+            gray = page_gray(i, p)
             h, w = gray.shape
             scale = GUIDED_WORK_DPI / (p.dpi or GUIDED_WORK_DPI)
             ow, oh = max(1, round(w * scale)), max(1, round(h * scale))
@@ -1608,6 +1674,124 @@ def localize_folios_guided(
     if verified < GUIDED_MIN_MATCH_PAGES or verified * 3 < len(ordered):
         return result(applied=False, reason="insufficient_sequence_support", seq_verified=verified)
 
+    primary_selected = selected.copy()
+    primary_dominant = Counter(shift for shift, (_, ok) in zip(path, primary_selected)
+                               if ok).most_common(1)[0][0]
+    extra_regions = [_additional_folio_regions(points, region)
+                     for points, region in zip(matches, regions)]
+    for i, (number, (_, _, candidates, low), (_, ok)) in enumerate(zip(numbers, extracted, selected)):
+        if ok:
+            continue
+        eligible = [
+            (probability(c, number, low), c) for c in candidates
+            if any(np.isfinite(region.distance(c.region_point)) for region in extra_regions[number % 2])
+        ]
+        if eligible:
+            prob, candidate = max(eligible, key=lambda hit: hit[0])
+            if prob >= GUIDED_MATCH_PROBABILITY:
+                selected[i] = (candidate, True)
+
+    preserved = 0
+    for i, (p, number, (pt, strips, candidates, _), (_, ok)) in enumerate(
+        zip(ordered, numbers, extracted, selected)
+    ):
+        region = regions[number % 2]
+        if ok or region is None or not candidates:
+            continue
+        saved = _previous_arabic_folio(p, number)
+        if saved is None:
+            continue
+        scale = pt["box_M"][0, 0]
+        saved_scaled = Box(saved.x0 * scale, saved.y0 * scale, saved.x1 * scale, saved.y1 * scale)
+        carried = _preserved_folio_candidate(saved_scaled, candidates, region,
+                                             strips[0].shape[0], pt["bot_y0"])
+        if carried is not None:
+            selected[i] = (carried, True)
+            preserved += 1
+
+    def reread(row):
+        i, p = items[row]
+        number = int(numbers[row])
+        region = regions[number % 2]
+        if selected[row][1] or number <= 0 or region is None or extracted[row][0]["box_M"] is None:
+            return None
+        try:
+            gray = page_gray(i, p)
+        except cv2.error as exc:
+            logging.getLogger(__name__).warning(
+                "%s p%d: folio reread failed: %s", p.source.path, p.source.page_index + 1, exc,
+            )
+            return None
+        h, w = gray.shape
+        cx, cy = region.center
+        # Retry only at the established slot, with enough room for the
+        # reference reader's window and a number touching its perimeter.
+        top = cy < 0.5
+        x0, x1 = max(0, int((cx - .045) * w)), min(w, int(np.ceil((cx + .045) * w)))
+        y0, y1 = max(0, int((cy - .04) * h)), min(h, int(np.ceil((cy + .04) * h)))
+        if x1 <= x0 or y1 <= y0:
+            return None
+        matrix = cv2.getRotationMatrix2D((w / 2, h / 2), p.deskew.angle_deg, 1)
+        matrix[:, 2] -= (x0, y0)
+        crop = cv2.warpAffine(gray, matrix, (x1 - x0, y1 - y0), borderValue=255)
+        px_per_mm = (p.dpi or GUIDED_WORK_DPI) / 25.4
+        boxes = _detect_band_tokens(crop, 0 if top else y0, px_per_mm)
+        edge = 0 if top else y0
+        saved = _previous_arabic_folio(p, number)
+        if (saved is not None and x0 <= saved.x0 < saved.x1 <= x1
+                and y0 <= saved.y0 < saved.y1 <= y1):
+            boxes.append((saved.x0 - x0, saved.y0 - y0 + edge,
+                          saved.x1 - x0, saved.y1 - y0 + edge))
+        body_top, body_bottom = limits[id(p)]
+        best = None
+        best_score = -np.inf
+        for box in boxes:
+            b = Box(box[0] + x0, box[1] + y0 - edge, box[2] + x0, box[3] + y0 - edge)
+            point = ((b.x0 + b.x1) / (2 * w), (b.y0 + b.y1) / (2 * h))
+            distance = region.distance(point)
+            if not np.isfinite(distance):
+                continue
+            # A tight reread must independently agree with the decoded run.
+            # This stricter gate is for candidates outside the primary search.
+            _, _, confidence, match = _read_token_crop(rec, crop, edge, box, number, expected_v=number)
+            if not match or confidence < .85:
+                continue
+            score = np.log(confidence) - distance
+            if score <= best_score:
+                continue
+            if b.y1 > h * body_top and b.y0 < h * body_bottom:
+                # A long running header/footer sometimes extends the OCR body
+                # box. Admit its folio only if there is a clear gap from body text.
+                affine = matrix.copy()
+                affine[0, 2] += x0
+                strip = cv2.warpAffine(gray, affine, (w, y1 - y0), borderValue=255)
+                local = Box(b.x0, b.y0 - y0, b.x1, b.y1 - y0)
+                if not _folio_separated_from_body(strip, local, top=top, px_per_mm=px_per_mm):
+                    continue
+            scale = extracted[row][0]["box_M"][0, 0]
+            best = _SequenceCandidate(Box(b.x0 * scale, b.y0 * scale, b.x1 * scale, b.y1 * scale),
+                                      np.empty(0), point)
+            best_score = score
+        return best
+
+    # Reread only unverified pages. Files opened during the primary extraction
+    # have already been closed, including the calling thread's reader.
+    tls = threading.local()
+    opened_pdfs.clear()
+    try:
+        if max_workers > 1:
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                recovered = list(executor.map(reread, range(len(ordered))))
+        else:
+            recovered = [reread(row) for row in range(len(ordered))]
+    finally:
+        for pdf in opened_pdfs:
+            pdf.close()
+    for i, candidate in enumerate(recovered):
+        if candidate is not None:
+            selected[i] = (candidate, True)
+
+    verified = sum(ok for _, ok in selected)
     confirmed = []
     pos_only = 0
     for p, number, shift, (pt, _, _, _), (candidate, ok) in zip(
@@ -1650,8 +1834,8 @@ def localize_folios_guided(
     # back onto the front matter's physical parity using the dominant mapping.
     centers = {}
     band_by_parity = {}
-    for p, (pt, strips, _, _), (candidate, ok) in zip(ordered, extracted, selected):
-        if not ok or p.folio_sequence_shift != dominant:
+    for p, (pt, strips, _, _), (candidate, ok) in zip(ordered, extracted, primary_selected):
+        if not ok or p.folio_sequence_shift != primary_dominant:
             continue
         parity = p.source.page_index % 2
         if parity in centers:
@@ -1668,5 +1852,5 @@ def localize_folios_guided(
         applied=True, dom_off=1 - dominant, constant_shift=constant,
         band=Counter(band_by_parity.values()).most_common(1)[0][0],
         total_detected=verified + pos_only, seq_verified=verified, pos_only=pos_only,
-        roman_verified=roman_added, shift_changes=changes,
+        preserved_verified=preserved, roman_verified=roman_added, shift_changes=changes,
     )

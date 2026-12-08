@@ -5,11 +5,18 @@ import pytest
 
 from hokusai_press.nombre_reader import (
     CHARSET,
+    _SequenceCandidate,
+    _additional_folio_regions,
     _best_folio_shifts,
     _ctc_decode,
     _ctc_string_probability,
     _detect_band_tokens,
+    _folio_region,
+    _folio_separated_from_body,
+    _preserved_folio_candidate,
+    _previous_arabic_folio,
 )
+from hokusai_press.model import Box, Margin, PageParams, SourceRef
 
 
 def test_ctc_strings_sum_paths_and_require_a_blank_between_repeated_digits():
@@ -68,6 +75,55 @@ def test_large_restart_requires_stronger_evidence_than_a_repeated_misread():
     path, _ = _best_folio_shifts(scores, shifts)
     np.testing.assert_array_equal(path[:50], np.zeros(50))
     np.testing.assert_array_equal(path[50:], np.full(70, 100))
+
+
+def test_secondary_folio_slots_require_recurring_run_matches():
+    main = [(0.8, 0.91)] * 9
+    alternate = [(0.46, 0.92)] * 5
+    outliers = [(0.1, 0.15)] * 4
+    regions = _additional_folio_regions(main + alternate + outliers, _folio_region(main))
+    assert len(regions) == 1
+    assert regions[0].distance(alternate[0]) == pytest.approx(0)
+
+
+@pytest.mark.parametrize("top", [True, False])
+def test_folio_reread_requires_a_gap_between_running_head_and_body(top):
+    gray = np.full((80, 180), 255, dtype=np.uint8)
+    gray[15:22, 30:150] = 0  # Running head, on the same line as the folio.
+    gray[27:60, 30:150] = 0  # Body starts too close to the head.
+    box = Box(153, 15, 170, 22)
+    if not top:
+        gray = np.flipud(gray).copy()
+        box = Box(153, 58, 170, 65)
+    assert not _folio_separated_from_body(gray, box, top=top, px_per_mm=4)
+    if top:
+        gray[22:36] = 255
+    else:
+        gray[44:58] = 255
+    assert _folio_separated_from_body(gray, box, top=top, px_per_mm=4)
+
+
+def test_saved_folio_must_be_an_image_based_reading_that_agrees_with_the_run():
+    box = Box(153, 15, 170, 22)
+    page = PageParams(source=SourceRef(path="scan.pdf", page_index=20))
+    page.margin = Margin(Box(20, 25, 170, 70), nombre_box=box, nombre_source="folio")
+    page.page_number = 17
+    page.nombre_text = "017"
+    page.page_number_source = "folio"
+    assert _previous_arabic_folio(page, 17) == box
+    assert _previous_arabic_folio(page, 18) is None
+    page.page_number_source = "inferred"
+    assert _previous_arabic_folio(page, 17) is None
+
+
+def test_preserved_folio_keeps_all_digits_and_stays_outside_body():
+    book_slot = _folio_region([(0.8, 0.1)])
+    component = _SequenceCandidate(Box(160, 15, 170, 22), np.zeros(3), (0.8, 0.1))
+    saved = Box(153, 15, 170, 22)
+    selected = _preserved_folio_candidate(saved, [component], book_slot, 23, 75)
+    assert selected is not None
+    assert selected.box == saved
+    assert _preserved_folio_candidate(saved, [component], book_slot, 21, 75) is None
 
 
 @pytest.mark.parametrize("top", [True, False])
