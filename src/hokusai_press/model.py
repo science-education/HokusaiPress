@@ -223,6 +223,8 @@ class PageParams:
     highlighter_stroke_adjust: Optional[float] = None
     review_shift: Optional[tuple[float, float]] = None  # deskewed source pixels
     review_binarize: Optional[str] = None
+    # Physical (one-based) minus printed page number, on CTC-verified pages.
+    folio_sequence_shift: Optional[int] = None
 
     def needs_review(self) -> bool:
         return self.review_status == ReviewStatus.NEEDS_REVIEW
@@ -290,7 +292,8 @@ def _model_fields(fields):
     """Keep the serialized payload of an unsplit page backward-compatible."""
     return {key: value for key, value in fields
             if value is not None or key not in (
-                "source_page_index", "spread_side", "review_shift", "review_binarize")}
+                "source_page_index", "spread_side", "review_shift", "review_binarize",
+                "folio_sequence_shift")}
 
 
 def _enc(obj):
@@ -360,6 +363,7 @@ def _decode_page(d) -> PageParams:
         highlighter_stroke_adjust=d.get("highlighter_stroke_adjust"),
         review_shift=tuple(d["review_shift"]) if d.get("review_shift") else None,
         review_binarize=d.get("review_binarize"),
+        folio_sequence_shift=d.get("folio_sequence_shift"),
     )
 
 

@@ -590,6 +590,7 @@ setMode(localStorage.getItem('hp_mode') || 'gray');   // restore last mode
                if m.nombre_box else None)
         m.nombre_box = Box(edit.x0, edit.y0, edit.x1, edit.y1)
         m.nombre_source = "manual"
+        params.folio_sequence_shift = None
         store.log_decision(doc_id, page_index, edit.decided_by, "nombre",
                            old, [edit.x0, edit.y0, edit.x1, edit.y1],
                            page_features(params))
@@ -610,6 +611,7 @@ setMode(localStorage.getItem('hp_mode') || 'gray');   // restore last mode
             raise HTTPException(404, "no nombre to delete")
         params.margin.nombre_box = None    # normalize falls back to centering
         params.margin.nombre_source = None
+        params.folio_sequence_shift = None
         store.log_decision(doc_id, page_index, "human", "nombre_delete",
                            None, None, page_features(params))
         store.upsert_page(doc_id, page_index, params)

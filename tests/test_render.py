@@ -110,6 +110,26 @@ def test_rebuild_keeps_a_footer_band_containing_a_verified_folio():
     assert np.array_equal(out[766:784, 430:444], img[766:784, 430:444])
 
 
+def test_tiny_sequence_folio_outside_crop_is_rendered():
+    img = np.full((120, 100, 3), 255, dtype=np.uint8)
+    img[30:80, 20:70] = 0
+    img[113:115, 30:33] = 0
+    params = PageParams(
+        source=SourceRef(path="book.pdf", page_index=0),
+        dpi=150,
+        margin=Margin(content=Box(20, 30, 70, 80), confidence=1.0,
+                      crop=Box(0, 10, 100, 100), target_w=100, target_h=90,
+                      nombre_box=Box(30, 113, 33, 115), nombre_source="folio"),
+        page_number=1,
+        folio_sequence_shift=0,
+    )
+    settings = RenderSettings(target_dpi=150)
+    out, _, _, _ = render_page_image(img, params, settings)
+    assert out.shape == (90, 100, 3)
+    assert out[:70].min() == 0
+    assert out[-3:].min() < 128
+
+
 def test_remove_edge_shadows_whitens_band_keeps_content():
     img = np.full((400, 300, 3), 255, dtype=np.uint8)
     img[:, 294:300] = 0          # full-height dark bar at the right edge = shadow
