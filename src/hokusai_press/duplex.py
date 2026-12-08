@@ -238,8 +238,10 @@ def apply_duplex_translation_exceptions(
 
         rj_x = oj[0] - pairing.med[slots[j] % 2][0]
         rj_y = oj[1] - pairing.med[slots[j] % 2][1]
-        ox_p = pairing.med[slots[i] % 2][0] - rj_x
-        oy_p = pairing.med[slots[i] % 2][1] + rj_y
+        is_spread = any(getattr(q.source, "spread_side", None) for q in pages if not q.blank)
+        m_lim = 16.0 if is_spread else 10.0
+        ox_p = float(np.clip(pairing.med[slots[i] % 2][0] - rj_x, -m_lim, m_lim))
+        oy_p = float(np.clip(pairing.med[slots[i] % 2][1] + rj_y, -m_lim, m_lim))
         x0 = m.page_w / 2.0 + ox_p * px_per_mm - cw / 2.0
         y0 = m.page_h / 2.0 + oy_p * px_per_mm - ch / 2.0
         cand_partner = Box(x0, y0, x0 + cw, y0 + ch)
@@ -259,7 +261,8 @@ def apply_duplex_translation_exceptions(
             result["partner"].append(i)
             continue
 
-        ox_m, oy_m = pairing.med[slots[i] % 2]
+        ox_m = float(np.clip(pairing.med[slots[i] % 2][0], -m_lim, m_lim))
+        oy_m = float(np.clip(pairing.med[slots[i] % 2][1], -m_lim, m_lim))
         x0_m = m.page_w / 2.0 + ox_m * px_per_mm - cw / 2.0
         y0_m = m.page_h / 2.0 + oy_m * px_per_mm - ch / 2.0
         cand_median = Box(x0_m, y0_m, x0_m + cw, y0_m + ch)

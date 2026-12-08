@@ -1322,6 +1322,9 @@ def _fix_oversized_paper_pages(pages: list[PageParams], source_path: str) -> Non
             continue
         pw = new_paper[2] - new_paper[0]
         ph = new_paper[3] - new_paper[1]
+        if pw < exp_w * 0.92 or ph < exp_h * 0.92:
+            # Mis-cropped paper (e.g. solid-fill divider): keep full raw frame.
+            continue
         same_orient = (pw > ph) == (exp_w > exp_h)
         cands = (0, 180) if same_orient else (90, 270)
         if p.regions:

@@ -595,3 +595,122 @@ def test_pass1_keeps_supplied_folio_outside_the_body_ink_box():
     assert crop.x1 >= folio.x1
     assert crop.y1 >= folio.y1
     assert crop.width == pytest.approx(p.margin.target_w)
+
+
+def test_unified_virtual_type_area_centers_when_s_le_8mm():
+    # 300 DPI: 1 mm = 11.811 px; paper = 175 x 250 mm -> 2067 x 2953 px
+    px_mm = 300.0 / 25.4
+    pw, ph = round(175 * px_mm), round(250 * px_mm)
+    pages = []
+    for i in range(16):
+        par = i % 2
+        # Main body 110mm wide, gutter 10mm, plus repeated sidebar on fore-edge (total 145mm, fore=15mm, gut=10mm -> S=2.5mm <= 8mm)
+        if par == 0:
+            body_b = Box(50 * px_mm, 30 * px_mm, 165 * px_mm, 220 * px_mm)
+            side_b = Box(15 * px_mm, 40 * px_mm, 45 * px_mm, 180 * px_mm)
+            nb = Box(15 * px_mm, 230 * px_mm, 22 * px_mm, 235 * px_mm)
+        else:
+            body_b = Box(10 * px_mm, 30 * px_mm, 125 * px_mm, 220 * px_mm)
+            side_b = Box(130 * px_mm, 40 * px_mm, 160 * px_mm, 180 * px_mm)
+            nb = Box(153 * px_mm, 230 * px_mm, 160 * px_mm, 235 * px_mm)
+        regs = [_text(body_b)] + ([_text(side_b)] if i % 3 != 0 else [])
+        c = Box(
+            min(r.box.x0 for r in regs),
+            body_b.y0,
+            max(r.box.x1 for r in regs),
+            nb.y1,
+        )
+        p = PageParams(
+            source=SourceRef(path="dummy.pdf", page_index=i),
+            dpi=300,
+            page_number=i + 1,
+            page_number_source="folio",
+            regions=regs,
+            margin=Margin(content=c, page_w=pw, page_h=ph, nombre_box=nb, confidence=0.9),
+        )
+        pages.append(p)
+    normalize_margins(pages)
+    # Centering S=2.5mm shifts crop by <= 3mm, far below 10mm
+    for p in pages:
+        u_mm = abs(0.5 * p.margin.page_w - (p.margin.crop.x0 + 0.5 * p.margin.crop.width)) / px_mm
+        assert u_mm <= 4.0
+
+
+def test_unified_hard_10mm_limit_and_noclip_priority():
+    px_mm = 300.0 / 25.4
+    pw, ph = round(140 * px_mm), round(210 * px_mm)
+    pages = []
+    for i in range(16):
+        par = i % 2
+        body_b = Box(20 * px_mm, 25 * px_mm, 120 * px_mm, 185 * px_mm)
+        nb = Box((15 if par == 0 else 120) * px_mm, 192 * px_mm, (20 if par == 0 else 125) * px_mm, 197 * px_mm)
+        p = PageParams(
+            source=SourceRef(path="dummy.pdf", page_index=i),
+            dpi=300,
+            page_number=i + 1,
+            page_number_source="folio",
+            regions=[_text(body_b)],
+            margin=Margin(content=Box(body_b.x0, body_b.y0, body_b.x1, nb.y1), page_w=pw, page_h=ph, nombre_box=nb, confidence=0.9),
+        )
+        pages.append(p)
+    # Outlier folio 25mm inward on page 2 -> must be rejected by gate, |u| <= 10mm
+    pages[2].margin.nombre_box = Box(45 * px_mm, 192 * px_mm, 50 * px_mm, 197 * px_mm)
+    # Wide content near edge on page 4 -> no-clip keeps content inside crop
+    pages[4].margin.content = Box(2 * px_mm, 25 * px_mm, 138 * px_mm, 197 * px_mm)
+    normalize_margins(pages)
+    u2 = abs(0.5 * pw - (pages[2].margin.crop.x0 + 0.5 * pages[2].margin.crop.width)) / px_mm
+    assert u2 <= 10.0
+    assert pages[4].margin.crop.x0 <= pages[4].margin.content.x0 + 0.5
+    assert pages[4].margin.crop.x1 >= pages[4].margin.content.x1 - 0.5
+
+
+def test_unified_bottom_alignment_when_tops_differ():
+    px_mm = 300.0 / 25.4
+    pw, ph = round(150 * px_mm), round(220 * px_mm)
+    pages = []
+    for i in range(16):
+        par = i % 2
+        # par=0 has top band (y0=20mm), par=1 starts lower (y0=45mm), both end at y1=195mm
+        y0 = (20 if par == 0 else 45) * px_mm
+        body_b = Box(20 * px_mm, y0, 130 * px_mm, 195 * px_mm)
+        nb = Box((15 if par == 0 else 130) * px_mm, 202 * px_mm, (20 if par == 0 else 135) * px_mm, 207 * px_mm)
+        p = PageParams(
+            source=SourceRef(path="dummy.pdf", page_index=i),
+            dpi=300,
+            page_number=i + 1,
+            page_number_source="folio",
+            regions=[_text(body_b)],
+            margin=Margin(content=Box(body_b.x0, body_b.y0, body_b.x1, nb.y1), page_w=pw, page_h=ph, nombre_box=nb, confidence=0.9),
+        )
+        pages.append(p)
+    normalize_margins(pages)
+    # Folio y at bottom should match across parities within 1mm
+    fy0 = (0.5 * (pages[0].margin.nombre_box.y0 + pages[0].margin.nombre_box.y1) - pages[0].margin.crop.y0) / px_mm
+    fy1 = (0.5 * (pages[1].margin.nombre_box.y0 + pages[1].margin.nombre_box.y1) - pages[1].margin.crop.y0) / px_mm
+    assert abs(fy0 - fy1) < 1.0
+
+
+def test_unified_logical_parity_across_blank_flip():
+    px_mm = 300.0 / 25.4
+    pw, ph = round(150 * px_mm), round(220 * px_mm)
+    pages = []
+    for i in range(16):
+        # Printed page_number skips 1 at i=8 (uninserted blank), flipping physical parity
+        pn = i + 1 if i < 8 else i + 2
+        par = pn % 2
+        body_b = Box((18 if par == 0 else 22) * px_mm, 25 * px_mm, (128 if par == 0 else 132) * px_mm, 195 * px_mm)
+        nb = Box((15 if par == 0 else 130) * px_mm, 202 * px_mm, (20 if par == 0 else 135) * px_mm, 207 * px_mm)
+        p = PageParams(
+            source=SourceRef(path="dummy.pdf", page_index=i),
+            dpi=300,
+            page_number=pn,
+            page_number_source="folio",
+            regions=[_text(body_b)],
+            margin=Margin(content=Box(body_b.x0, body_b.y0, body_b.x1, nb.y1), page_w=pw, page_h=ph, nombre_box=nb, confidence=0.9),
+        )
+        pages.append(p)
+    normalize_margins(pages)
+    # Page 8 (pn=10, even) must match page 0 (pn=1? wait pn=2 is i=1 -> even)
+    fx_i1 = (pages[1].margin.nombre_box.x0 - pages[1].margin.crop.x0) / px_mm
+    fx_i8 = (pages[8].margin.nombre_box.x0 - pages[8].margin.crop.x0) / px_mm
+    assert abs(fx_i1 - fx_i8) < 1.0
