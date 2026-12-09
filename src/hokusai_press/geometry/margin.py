@@ -2558,8 +2558,7 @@ def _normalize_margins_unified(pages, have, output_margin_mm: float = 5.0) -> se
     def raw_folio_desire(p):
         m = p.margin
         nb = m.nombre_box
-        if not (has_folio_consensus and nb and p.page_number is not None
-                and p.page_number_source not in (None, "inferred")):
+        if not (has_folio_consensus and nb):
             return None
         if getattr(m, "tinted", False) or getattr(m, "fill", False) or Flag.CONTENT_SCALED_DOWN in p.flags:
             return None
