@@ -1070,3 +1070,87 @@ def test_outlier_gate_falls_back_folio_to_body_to_same_side_median():
     p11_body_r = _to_mm(p11.regions[-1].box.x1 - p11.margin.crop.x0)
     assert abs(p11_body_r - ref_body_r) < 0.2
     assert abs(_to_mm(p13.margin.crop.x0) - _to_mm(pages[9].margin.crop.x0)) < 0.2
+
+
+def test_untrusted_narrow_folio_with_real_scan_shift_is_accepted():
+    """An untrusted (page_number=None) page with a real 4mm scan shift on both
+    folio and body, and a narrow single-digit nombre_box (0.7mm vs 4.0mm median),
+    must align by folio when body agrees."""
+    pages: list[PageParams] = []
+    for i in range(20):
+        p = _make_yokogaki_book_page(
+            i,
+            nb_outer_x_mm=125.0 if i % 2 == 0 else 15.0,
+            nb_y_mm=192.0,
+            nb_w_mm=4.0,
+            nb_h_mm=2.2,
+            page_number=100 + i,
+        )
+        p.page_number_source = "folio"
+        pages.append(p)
+
+    # Page 11: page_number=None, narrow 0.7mm folio box (e.g. single digit '1'),
+    # and whole page (both folio and body) shifted by (+4.0mm, +3.0mm).
+    p11 = pages[11]
+    p11.page_number = None
+    p11.page_number_source = None
+    p11.margin.nombre_source = "folio"
+    p11.margin.nombre_box = Box(_mm(15.0 + 4.0), _mm(191.0 + 3.0), _mm(15.7 + 4.0), _mm(193.2 + 3.0))
+    for r in p11.regions:
+        r.box = Box(r.box.x0 + _mm(4.0), r.box.y0 + _mm(3.0), r.box.x1 + _mm(4.0), r.box.y1 + _mm(3.0))
+    p11.margin.content = Box(
+        min(r.box.x0 for r in p11.regions),
+        min(r.box.y0 for r in p11.regions),
+        max(r.box.x1 for r in p11.regions),
+        max(r.box.y1 for r in p11.regions),
+    )
+
+    normalize_margins(pages, output_margin_mm=5.0)
+
+    ref_x0 = _to_mm(pages[9].margin.nombre_box.x0 - pages[9].margin.crop.x0)
+    ref_cy = _to_mm(0.5 * (pages[9].margin.nombre_box.y0 + pages[9].margin.nombre_box.y1) - pages[9].margin.crop.y0)
+    p11_x0 = _to_mm(p11.margin.nombre_box.x0 - p11.margin.crop.x0)
+    p11_cy = _to_mm(0.5 * (p11.margin.nombre_box.y0 + p11.margin.nombre_box.y1) - p11.margin.crop.y0)
+    assert abs(p11_x0 - ref_x0) < 0.2
+    assert abs(p11_cy - ref_cy) < 0.2
+
+
+def test_no_page_number_book_with_consistent_folio_offset_aligns_by_folio():
+    """When a book has page_number=None on all pages, but nombre_source='folio'
+    has a tight, consistent offset relative to the body, folios are aligned."""
+    pages: list[PageParams] = []
+    for i in range(20):
+        # Scan jitter of +-2mm on the whole page (body + folio move together),
+        # while body has slight 0.8mm extra variation on odd pages.
+        scan_x = ((i % 4) - 1.5) * 1.0
+        p = _make_yokogaki_book_page(
+            i,
+            nb_outer_x_mm=(125.0 if i % 2 == 0 else 15.0),
+            nb_y_mm=192.0,
+            nb_w_mm=3.2,
+            nb_h_mm=2.0,
+            page_number=None,
+            nombre_source="folio",
+            paper_shift_x_mm=scan_x,
+        )
+        p.page_number_source = None
+        if i % 2 == 1:
+            # Body edge varies slightly (+/-0.5mm), folio is the true anchor
+            dx = 0.5 if (i % 4 == 1) else -0.5
+            for r in p.regions:
+                r.box = Box(r.box.x0 + _mm(dx), r.box.y0, r.box.x1 + _mm(dx), r.box.y1)
+            p.margin.content = Box(
+                min(r.box.x0 for r in p.regions),
+                min(r.box.y0 for r in p.regions),
+                max(r.box.x1 for r in p.regions),
+                max(r.box.y1 for r in p.regions),
+            )
+        pages.append(p)
+
+    normalize_margins(pages, output_margin_mm=5.0)
+
+    odd_nb_x0 = [
+        _to_mm(p.margin.nombre_box.x0 - p.margin.crop.x0)
+        for p in pages if p.source.page_index % 2 == 1
+    ]
+    assert max(odd_nb_x0) - min(odd_nb_x0) < 0.2

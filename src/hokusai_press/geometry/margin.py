@@ -2753,7 +2753,7 @@ def _normalize_margins_unified(
             trusted_nb_h[par] = float(np.median(ths))
             has_trusted_stats[par] = True
 
-    def raw_folio_desire(p):
+    def raw_folio_desire(p, *, check_body: bool = True):
         m = p.margin
         nb = m.nombre_box
         if not (has_folio_consensus and nb):
@@ -2769,19 +2769,29 @@ def _normalize_margins_unified(
         am = anchor_mode[par]
         cur_x = 0.5 * (nb.x0 + nb.x1) * k if am == "center" else (nb.x0 * k if am == "left" else nb.x1 * k)
         cur_y = 0.5 * (nb.y0 + nb.y1) * k
+        u = 0.5 * pw - (cur_x - folio_tx[par] + 0.5 * W)
+        v = 0.5 * ph - (cur_y - folio_ty[par] + 0.5 * H)
         if not is_trusted_folio(p):
             if not has_trusted_stats[par]:
+                return None
+            tw_med = trusted_nb_w[par]
+            th_med = trusted_nb_h[par]
+            if not (min(0.35 * tw_med, 0.5) <= nw <= max(1.8 * tw_med, tw_med + 2.5)):
+                return None
+            if not (0.60 * th_med <= nh <= max(1.5 * th_med, th_med + 1.2)):
+                return None
+            if not is_spread and (abs(cur_x - trusted_ref_x[par]) > 8.0 or abs(cur_y - trusted_ref_y[par]) > 10.0):
+                return None
+            if is_spread and abs(cur_y - trusted_ref_y[par]) > 14.0:
                 return None
             tol_x = max(1.5, 4.0 * trusted_mad_x[par])
             tol_y = max(1.5, 4.0 * trusted_mad_y[par])
             if abs(cur_x - trusted_ref_x[par]) > tol_x or abs(cur_y - trusted_ref_y[par]) > tol_y:
-                return None
-            tw_med = trusted_nb_w[par]
-            th_med = trusted_nb_h[par]
-            if not (0.35 * tw_med <= nw <= max(1.8 * tw_med, tw_med + 2.5)):
-                return None
-            if not (0.60 * th_med <= nh <= max(1.5 * th_med, th_med + 1.2)):
-                return None
+                if not check_body:
+                    return None
+                bd = _raw_body_desire(p)
+                if bd is None or abs(u - bd[0]) > 2.5 or (bd[1] is not None and abs(v - bd[1]) > 2.5):
+                    return None
         else:
             if nh > max(med_nb_h[par] * 2.2, med_nb_h[par] + 3.5) or nw > max(med_nb_w[par] * 3.5, med_nb_w[par] + 8.0):
                 return None
@@ -2789,8 +2799,6 @@ def _normalize_margins_unified(
                 return None
             if is_spread and abs(cur_y - raw_ref_y[par]) > 14.0:
                 return None
-        u = 0.5 * pw - (cur_x - folio_tx[par] + 0.5 * W)
-        v = 0.5 * ph - (cur_y - folio_ty[par] + 0.5 * H)
         return u, v
 
     folio_desires_by_par: dict[int, list[tuple[float, float]]] = {0: [], 1: []}
@@ -2850,6 +2858,56 @@ def _normalize_margins_unified(
         bd = _raw_body_desire(p)
         if bd is not None and bd[1] is not None:
             body_desires_by_par[logical_par[p.source.page_index]].append((bd[0], bd[1]))
+
+    # For books/parities with too few OCR-confirmed folios, allow consistent
+    # nombre_source=='folio' detections if their offset relative to the body is tight.
+    for par in (0, 1):
+        if has_trusted_stats[par]:
+            continue
+        am = anchor_mode[par]
+        f_obs = [
+            item for item in folio_obs[par]
+            if getattr(item[5].margin, "nombre_source", None) == "folio"
+        ]
+        if len(f_obs) < 6:
+            continue
+        dxs: list[float] = []
+        dys: list[float] = []
+        for x0, x1, cy, pw, ph, p in f_obs:
+            bd = _raw_body_desire(p)
+            if bd is None or bd[1] is None:
+                continue
+            cur_x = 0.5 * (x0 + x1) if am == "center" else (x0 if am == "left" else x1)
+            u_f = 0.5 * pw - (cur_x - folio_tx[par] + 0.5 * W)
+            v_f = 0.5 * ph - (cy - folio_ty[par] + 0.5 * H)
+            dxs.append(u_f - bd[0])
+            dys.append(v_f - bd[1])
+        if len(dxs) >= 6:
+            dx_arr = np.asarray(dxs)
+            dy_arr = np.asarray(dys)
+            mad_dx = float(np.median(np.abs(dx_arr - np.median(dx_arr))))
+            mad_dy = float(np.median(np.abs(dy_arr - np.median(dy_arr))))
+            if mad_dx <= 1.2 and mad_dy <= 1.2:
+                txs = np.array([
+                    0.5 * (x0 + x1) if am == "center" else (x0 if am == "left" else x1)
+                    for x0, x1, *_ in f_obs
+                ])
+                tys_obs = np.array([cy for _, _, cy, *_ in f_obs])
+                tws = np.array([x1 - x0 for x0, x1, *_ in f_obs])
+                ths = np.array([p.margin.nombre_box.height * 25.4 / p.dpi for *_, p in f_obs])
+                rx = float(np.median(txs))
+                ry = float(np.median(tys_obs))
+                trusted_ref_x[par] = rx
+                trusted_ref_y[par] = ry
+                trusted_mad_x[par] = float(np.median(np.abs(txs - rx)))
+                trusted_mad_y[par] = float(np.median(np.abs(tys_obs - ry)))
+                trusted_nb_w[par] = float(np.median(tws))
+                trusted_nb_h[par] = float(np.median(ths))
+                has_trusted_stats[par] = True
+                for *_, p in f_obs:
+                    fd = raw_folio_desire(p, check_body=True)
+                    if fd is not None:
+                        folio_desires_by_par[par].append(fd)
 
     u_sys: dict[int, float] = {}
     v_sys: dict[int, float] = {}
