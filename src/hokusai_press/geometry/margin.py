@@ -1803,13 +1803,11 @@ def protect_edge_folio(p, ef: Box) -> bool:
 
 
 def _clips_interior_ocr_text(p, crop: Box, dpi: float) -> bool:
-    """True if crop clips any OCR text region outside the NOMBRE_BLEED_MM edge band."""
+    """True if crop clips any interior region or bleed-safe content edge."""
     m = p.margin
     bleed = _mm_to_px(NOMBRE_BLEED_MM, dpi)
     pw, ph = m.page_w, m.page_h
     for r in p.regions or []:
-        if not r.ocr_text:
-            continue
         b = r.box
         if pw and ph and (
             b.x0 < bleed or b.y0 < bleed or b.x1 > pw - bleed or b.y1 > ph - bleed
@@ -1817,6 +1815,16 @@ def _clips_interior_ocr_text(p, crop: Box, dpi: float) -> bool:
             continue
         if (b.x0 < crop.x0 - 0.5 or b.x1 > crop.x1 + 0.5
                 or b.y0 < crop.y0 - 0.5 or b.y1 > crop.y1 + 0.5):
+            return True
+    if m.content is not None:
+        c = m.content
+        if (not pw or c.x0 >= bleed) and c.x0 < crop.x0 - 0.5:
+            return True
+        if (not ph or c.y0 >= bleed) and c.y0 < crop.y0 - 0.5:
+            return True
+        if (not pw or c.x1 <= pw - bleed) and c.x1 > crop.x1 + 0.5:
+            return True
+        if (not ph or c.y1 <= ph - bleed) and c.y1 > crop.y1 + 0.5:
             return True
     return False
 
@@ -1852,9 +1860,24 @@ def _protected_box(p, dpi: float, type_box: Box | None = None) -> Box:
         boxes.append(m.edge_folio_box)
     if m.glyph_box is not None:
         boxes.append(m.glyph_box)
+    x0s = [b.x0 for b in boxes]
+    y0s = [b.y0 for b in boxes]
+    x1s = [b.x1 for b in boxes]
+    y1s = [b.y1 for b in boxes]
+    if m.content is not None:
+        if not pw or m.content.x0 >= bleed:
+            x0s.append(m.content.x0)
+        if not ph or m.content.y0 >= bleed:
+            y0s.append(m.content.y0)
+        if not pw or m.content.x1 <= pw - bleed:
+            x1s.append(m.content.x1)
+        if not ph or m.content.y1 <= ph - bleed:
+            y1s.append(m.content.y1)
     return Box(
-        min(b.x0 for b in boxes), min(b.y0 for b in boxes),
-        max(b.x1 for b in boxes), max(b.y1 for b in boxes),
+        min(x0s) if x0s else m.content.x0,
+        min(y0s) if y0s else m.content.y0,
+        max(x1s) if x1s else m.content.x1,
+        max(y1s) if y1s else m.content.y1,
     )
 
 
@@ -2756,12 +2779,21 @@ def _normalize_margins_unified(
     anchored_uv: dict[int, list[tuple[float, float]]] = {0: [], 1: []}
     unanchored_pages: list = []
 
-    def _place_with_shift(p, u_des: float, v_des: float, *, has_tf: bool = False) -> tuple[float, float]:
+    def _place_with_shift(
+        p, u_des: float, v_des: float, *, has_tf: bool = False,
+    ) -> tuple[float, float]:
         m = p.margin
         k = 25.4 / p.dpi
         px_per_mm = p.dpi / 25.4
         pw, ph = m.page_w * k, m.page_h * k
         c_full = _protected_box(p, p.dpi)
+        if not has_tf and m.content is not None:
+            c_full = Box(
+                min(c_full.x0, m.content.x0),
+                min(c_full.y0, m.content.y0),
+                max(c_full.x1, m.content.x1),
+                max(c_full.y1, m.content.y1),
+            )
         c_prot = c_full
         nb = m.nombre_box
         par = logical_par[p.source.page_index]

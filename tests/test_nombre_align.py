@@ -862,3 +862,50 @@ def test_is_folio_in_frame_detects_gray_badge_vs_white_margin():
     dark_strip = np.full((bh, bw), 255, dtype=np.uint8)
     dark_strip[int(6 * pm):int(14 * pm), int(22 * pm):int(33 * pm)] = 60
     assert _is_folio_in_frame(dark_strip, 0, box, pm) is True
+
+
+def test_bleed_safe_decorative_content_protected_even_beyond_folio():
+    """Bleed-safe figure/decorative ink in m.content (>= NOMBRE_BLEED_MM from edge)
+    must remain protected even when folio-outer relaxation narrows around nombre_box."""
+    pages = [
+        _make_yokogaki_book_page(
+            i, nb_outer_x_mm=125.0 if i % 2 == 0 else 15.0,
+            nb_y_mm=188.0, page_number=i + 10,
+        )
+        for i in range(20)
+    ]
+    # Page 6 has folio on right/bottom (y=188mm). Place decorative band at y1=196mm
+    # (4mm from 200mm bottom edge >= NOMBRE_BLEED_MM=3mm), outside regions/glyph_box.
+    p = pages[6]
+    m = p.margin
+    m.content = Box(m.content.x0, m.content.y0, m.content.x1, _mm(196.0))
+    # Shift folio downward relative to book so folio alignment wants to crop near y1=196mm
+    m.nombre_box = Box(m.nombre_box.x0, _mm(193.0), m.nombre_box.x1, _mm(195.5))
+    normalize_margins(pages, output_margin_mm=5.0)
+    assert m.crop.y1 >= m.content.y1 + _mm(1.2) - 1e-3
+
+
+def test_unanchored_page_projects_content_box_inside_paper():
+    """An unanchored page moving by same-side median must still project m.content
+    inside the output paper even when m.content lies within NOMBRE_BLEED_MM."""
+    pages = [
+        _make_yokogaki_book_page(
+            i, nb_outer_x_mm=125.0 if i % 2 == 0 else 15.0,
+            nb_y_mm=192.0, page_number=i + 10,
+        )
+        for i in range(20)
+    ]
+    # Shift even pages' folio left by 5mm so same-side median shifts crop.x0 rightward (+5mm)
+    for i in range(0, 18, 2):
+        pages[i].margin.nombre_box.x0 -= _mm(5.0)
+        pages[i].margin.nombre_box.x1 -= _mm(5.0)
+    # Page 18 (even) is unanchored with content starting at 0.8mm from left edge
+    p = pages[18]
+    p.regions = []
+    p.margin.nombre_box = None
+    p.page_number = None
+    p.page_number_source = None
+    p.margin.glyph_box = Box(_mm(15.0), _mm(25.0), _mm(120.0), _mm(180.0))
+    p.margin.content = Box(_mm(0.8), _mm(25.0), _mm(120.0), _mm(180.0))
+    normalize_margins(pages, output_margin_mm=5.0)
+    assert p.margin.crop.x0 <= p.margin.content.x0 + 1e-3
