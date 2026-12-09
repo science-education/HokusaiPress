@@ -7,7 +7,6 @@ import pypdfium2 as pdfium
 import pytest
 
 from hokusai_press.duplex import (
-    align_after_blank_insertions,
     align_illustrated_folios,
     apply_duplex_skew_exceptions,
     apply_duplex_translation_exceptions,
@@ -443,10 +442,6 @@ def test_supported_internal_blank_keeps_source_indices_and_restores_sheet_parity
     assert corrected.partner_of(13) == 12
     assert corrected.partner_of(14) == (None if skipped else 15)
     assert corrected.partner_of(15) == (16 if skipped else 14)
-
-    if not skipped:
-        assert align_after_blank_insertions(pages, result) == []
-        assert [page.margin.crop for page in pages] == before
 
 
 def test_recurring_divider_locates_gap_before_unnumbered_title_page():

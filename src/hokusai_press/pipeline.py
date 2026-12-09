@@ -277,7 +277,9 @@ def _correct_half_turns(doc, originals, worker_args, norm_pages, stages, align_n
     context = [changes.get(i) or deepcopy(p) for i, p in sorted(by_index.items())]
     nombre.infer_folio_runs(context)
     if align_nombre:
-        margin_mod.normalize_margins(context, doc.render.output_margin_mm)
+        margin_mod.normalize_margins(
+            context, doc.render.output_margin_mm, insert_before=doc.blank_insert_before,
+        )
     elif stages.output.normalize_margins:
         margin_mod.normalize_margins_pass1(context, doc.render.output_margin_mm)
     if stages.output.normalize_margins:
@@ -730,52 +732,47 @@ def analyze_document(
     else:
         norm_pages = doc.pages
 
+    orig_by_idx = {p.source.page_index: img for p, img in zip(doc.pages, originals)}
     if stages.output.normalize_margins:
-        if align_nombre:
-            # Pass 1: type-area margin normalization
-            margin_mod.normalize_margins_pass1(norm_pages, doc.render.output_margin_mm)
-            # Pass 2a: Pass-1-guided margin-band folio localization
-            if will_run_guided:
-                t_folio = perf_counter()
-                guided = nombre_reader_mod.localize_folios_guided(
-                    norm_pages,
-                    originals=originals,
-                    max_workers=effective_workers,
-                )
-                prof["folio_align"] += perf_counter() - t_folio
-                if guided.get("applied"):
-                    gap_w = nombre_mod.refresh_gap_warnings(norm_pages)
-                    warnings = [msg for msg in warnings if "page(s) may be missing" not in msg] + gap_w
-                else:
-                    # Fallback to per-page folio reader if guided pair didn't form
-                    _run_legacy_nombre_reader()
-                    gap_w = nombre_mod.resolve(doc.pages, heights, widths, total_pages=total_pages)
-                    warnings = [msg for msg in warnings if "page(s) may be missing" not in msg] + gap_w
-            # Pass 2b + Pass 3: folio-aligned margin refinement (idempotent)
-            margin_mod.normalize_margins(norm_pages, doc.render.output_margin_mm)
-        else:
-            margin_mod.normalize_margins_pass1(norm_pages, doc.render.output_margin_mm)
-        _apply_edge_folio_protection(
-            norm_pages,
-            originals_by_idx={p.source.page_index: img for p, img in zip(doc.pages, originals)},
-        )
+        # 1. Type-area estimation and Pass-1 crops for guided folio localization
+        margin_mod.normalize_margins_pass1(norm_pages, doc.render.output_margin_mm)
+        # 2. Guided folio localization
+        if align_nombre and will_run_guided:
+            t_folio = perf_counter()
+            guided = nombre_reader_mod.localize_folios_guided(
+                norm_pages,
+                originals=originals,
+                max_workers=effective_workers,
+            )
+            prof["folio_align"] += perf_counter() - t_folio
+            if guided.get("applied"):
+                gap_w = nombre_mod.refresh_gap_warnings(norm_pages)
+                warnings = [msg for msg in warnings if "page(s) may be missing" not in msg] + gap_w
+            else:
+                # Fallback to per-page folio reader if guided pair didn't form
+                _run_legacy_nombre_reader()
+                gap_w = nombre_mod.resolve(doc.pages, heights, widths, total_pages=total_pages)
+                warnings = [msg for msg in warnings if "page(s) may be missing" not in msg] + gap_w
+
     if stages.output.normalize_margins or (stages.output.insert_blanks and pages is None):
         from .duplex import (
-            align_after_blank_insertions,
             align_illustrated_folios,
             apply_duplex_skew_exceptions,
             detect_blank_insertions,
             determine_duplex_pairing,
             logical_page_indices,
         )
+        # 3. Blank-insertion detection and logical slot assignment (before placement)
         pairing = determine_duplex_pairing(norm_pages)
-        orig_by_idx = {p.source.page_index: img for p, img in zip(doc.pages, originals)}
         ins = None
         if stages.output.insert_blanks and pages is None:
             ins = detect_blank_insertions(norm_pages, pairing, orig_by_idx.__getitem__)
-        if ins and ins.get("gaps"):
-            slots = logical_page_indices(norm_pages, ins["insert_before"])
-            pairing = determine_duplex_pairing(norm_pages, logical_indices=slots)
+            doc.blank_insert_before = ins["insert_before"]
+            if ins.get("gaps"):
+                slots = logical_page_indices(norm_pages, ins["insert_before"])
+                pairing = determine_duplex_pairing(norm_pages, logical_indices=slots)
+
+        # 4. Duplex skew exceptions (re-analyze affected pages before final placement)
         if stages.output.normalize_margins and stages.deskew and pairing.known:
             skew_changes = apply_duplex_skew_exceptions(
                 norm_pages, pairing, orig_by_idx.get,
@@ -805,22 +802,23 @@ def analyze_document(
                         img, p.deskew, p.regions, p.dpi,
                         remove_shadows=stages.output.remove_shadows,
                     )
-                    if ins and ins.get("gaps") and old_margin is not None:
+                    if old_margin is not None and p.margin is not None:
                         p.margin.tinted = old_margin.tinted
                         if old_margin.nombre_source != "geom":
                             p.margin.nombre_box = old_margin.nombre_box
                             p.margin.nombre_source = old_margin.nombre_source
-                if align_nombre:
-                    margin_mod.normalize_margins(norm_pages, doc.render.output_margin_mm)
-                else:
-                    margin_mod.normalize_margins_pass1(norm_pages, doc.render.output_margin_mm)
-                _apply_edge_folio_protection(norm_pages, originals_by_idx=orig_by_idx)
-        if ins is not None:
+
+        # 5. Single-pass placement using post-insertion logical parity + 6. Edge folio protection
+        if stages.output.normalize_margins:
             if align_nombre:
-                align_after_blank_insertions(norm_pages, ins, orig_by_idx.__getitem__)
-            doc.blank_insert_before = ins["insert_before"]
-        if align_nombre:
-            align_illustrated_folios(norm_pages, orig_by_idx.get)
+                margin_mod.normalize_margins(
+                    norm_pages, doc.render.output_margin_mm, insert_before=doc.blank_insert_before,
+                )
+            else:
+                margin_mod.normalize_margins_pass1(norm_pages, doc.render.output_margin_mm)
+            _apply_edge_folio_protection(norm_pages, originals_by_idx=orig_by_idx)
+            if align_nombre:
+                align_illustrated_folios(norm_pages, orig_by_idx.get)
     if use_ocr and not keep_orientation:
         updated_gaps = _correct_half_turns(doc, originals, worker_args, norm_pages, stages, align_nombre)
         if updated_gaps is not None:
@@ -1139,31 +1137,19 @@ def recompute_margins(store: Store, doc_id: str,
     Recompute every page because the output size and folio grid are shared
     across the document.
     """
-    from .duplex import (
-        _legacy_blank_insertions,
-        align_after_blank_insertions,
-        align_illustrated_folios,
-        determine_duplex_pairing,
-    )
+    from .duplex import align_illustrated_folios
     from .source import load_single, orient
 
     rows = store.list_pages(doc_id)
     pages = [r.params for r in rows]
-    margin_mod.normalize_margins(pages, output_margin_mm)
     inserts = store.get_doc_meta(doc_id).get("blank_insert_before", [])
+    margin_mod.normalize_margins(pages, output_margin_mm, insert_before=inserts)
     by_index = {p.source.page_index: p.source for p in pages}
 
     def load(idx: int) -> np.ndarray:
         ref = by_index[idx]
         return orient(load_single(ref.path, ref.raw_page_index)[0], ref)
 
-    if inserts:
-        legacy = _legacy_blank_insertions(pages, determine_duplex_pairing(pages))
-        if inserts != legacy["insert_before"]:
-            have_source = all(ref.path and os.path.isfile(ref.path) for ref in by_index.values())
-            align_after_blank_insertions(
-                pages, {"insert_before": inserts, "gaps": inserts}, load if have_source else None,
-            )
     align_illustrated_folios(
         pages, lambda idx: load(idx) if os.path.isfile(by_index[idx].path or "") else None,
     )
@@ -1466,22 +1452,16 @@ def recompute_shadows_and_margins(store: Store, doc_id: str, source_path: str,
         if flag is not None and not p.blank and flag not in p.flags:
             p.flags.append(flag)
 
-    if align_nombre:
-        # Pass 1 -> Pass 2a (guided folio localization) -> Pass 2b/3
-        margin_mod.normalize_margins_pass1(pages, output_margin_mm)
-        if os.environ.get("HOKUSAI_DISABLE_NOMBRE_READER") != "1":
-            guided = nombre_reader_mod.localize_folios_guided(
-                pages, source_path=source_path, max_workers=max_workers,
-            )
-            if guided.get("applied"):
-                nombre_mod.refresh_gap_warnings(pages)
-        margin_mod.normalize_margins(pages, output_margin_mm)
-    else:
-        margin_mod.normalize_margins_pass1(pages, output_margin_mm)
-    _apply_edge_folio_protection(pages, source_path=source_path)
+    # 1. Type-area estimation + 2. Guided folio localization
+    margin_mod.normalize_margins_pass1(pages, output_margin_mm)
+    if align_nombre and os.environ.get("HOKUSAI_DISABLE_NOMBRE_READER") != "1":
+        guided = nombre_reader_mod.localize_folios_guided(
+            pages, source_path=source_path, max_workers=max_workers,
+        )
+        if guided.get("applied"):
+            nombre_mod.refresh_gap_warnings(pages)
 
     from .duplex import (
-        align_after_blank_insertions,
         align_illustrated_folios,
         apply_duplex_skew_exceptions,
         detect_blank_insertions,
@@ -1497,10 +1477,13 @@ def recompute_shadows_and_margins(store: Store, doc_id: str, source_path: str,
         img, _ = load_single(source_path, by_index[idx].source.raw_page_index)
         return orient(img, by_index[idx].source)
 
+    # 3. Blank-insertion detection and logical slot assignment (before placement)
     ins = detect_blank_insertions(pages, pairing, _load_oriented)
     if ins.get("gaps"):
         slots = logical_page_indices(pages, ins["insert_before"])
         pairing = determine_duplex_pairing(pages, logical_indices=slots)
+
+    # 4. Duplex skew exceptions (re-analyze affected pages before final placement)
     if pairing.known:
         skew_changes = apply_duplex_skew_exceptions(pages, pairing, _load_oriented)
         if skew_changes:
@@ -1511,16 +1494,19 @@ def recompute_shadows_and_margins(store: Store, doc_id: str, source_path: str,
                     _, p.margin = _load_and_compute_margin((source_path, p))[1:3]
                     if p.margin is not None and old_margin is not None:
                         p.margin.tinted = old_margin.tinted
-                        if ins.get("gaps") and old_margin.nombre_source != "geom":
+                        if old_margin.nombre_source != "geom":
                             p.margin.nombre_box = old_margin.nombre_box
                             p.margin.nombre_source = old_margin.nombre_source
-            if align_nombre:
-                margin_mod.normalize_margins(pages, output_margin_mm)
-            else:
-                margin_mod.normalize_margins_pass1(pages, output_margin_mm)
-            _apply_edge_folio_protection(pages, source_path=source_path)
+
+    # 5. Single-pass placement using post-insertion logical parity + 6. Edge folio protection
     if align_nombre:
-        align_after_blank_insertions(pages, ins, _load_oriented)
+        margin_mod.normalize_margins(
+            pages, output_margin_mm, insert_before=ins["insert_before"],
+        )
+    else:
+        margin_mod.normalize_margins_pass1(pages, output_margin_mm)
+    _apply_edge_folio_protection(pages, source_path=source_path)
+    if align_nombre:
         align_illustrated_folios(pages, _load_oriented)
     meta = store.get_doc_meta(doc_id)
     if pairing.known or ins["insert_before"] or "blank_insert_before" in meta:

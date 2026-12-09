@@ -714,3 +714,102 @@ def test_unified_logical_parity_across_blank_flip():
     fx_i1 = (pages[1].margin.nombre_box.x0 - pages[1].margin.crop.x0) / px_mm
     fx_i8 = (pages[8].margin.nombre_box.x0 - pages[8].margin.crop.x0) / px_mm
     assert abs(fx_i1 - fx_i8) < 1.0
+
+
+def test_insert_before_shifts_logical_parity_for_unnumbered_page_after_blank():
+    from hokusai_press.geometry.margin import _logical_parities
+
+    px_mm = 300.0 / 25.4
+    pw, ph = round(150 * px_mm), round(220 * px_mm)
+    pages = []
+    for i in range(16):
+        pn = i + 1 if i < 8 else i + 2
+        par = pn % 2
+        # Parity 0 (even) has body shifted +4mm left; parity 1 (odd) shifted +4mm right
+        dx = -4.0 if par == 0 else 4.0
+        body_b = Box((20 + dx) * px_mm, 25 * px_mm, (130 + dx) * px_mm, 195 * px_mm)
+        nb = Box((15 if par == 0 else 130) * px_mm, 202 * px_mm, (20 if par == 0 else 135) * px_mm, 207 * px_mm)
+        p = PageParams(
+            source=SourceRef(path="dummy.pdf", page_index=i),
+            dpi=300,
+            page_number=pn,
+            page_number_source="folio",
+            regions=[_text(body_b)],
+            margin=Margin(content=Box(body_b.x0, body_b.y0, body_b.x1, nb.y1), page_w=pw, page_h=ph, nombre_box=nb, confidence=0.9),
+        )
+        pages.append(p)
+
+    # Make page 8 (right after the blank gap) an unnumbered chapter divider with no folio
+    pages[8].page_number = None
+    pages[8].page_number_source = None
+    pages[8].margin.nombre_box = None
+    pages[8].margin.nombre_source = None
+    pages[8].margin.content = Box(65 * px_mm, 80 * px_mm, 85 * px_mm, 120 * px_mm)
+    pages[8].regions = [_text(pages[8].margin.content)]
+
+    parities = _logical_parities(pages, insert_before=[8])
+    # Before gap (i=7 -> pn=8, par=0); blank inserted before i=8 -> i=8 is odd/even?
+    # i=7 has slot=7, pn=8 -> par=0. i=8 has slot=9 -> par=(9 + 1) % 2 = 0 (matching pn=10)!
+    assert parities[8] == 0
+    assert parities[9] == 1
+
+    normalize_margins(pages, insert_before=[8])
+    # Page 8 must receive parity-0's net shift, not parity-1's opposite shift
+    u_0 = (0.5 * pw - (pages[1].margin.crop.x0 + 0.5 * pages[1].margin.crop.width)) / px_mm
+    u_1 = (0.5 * pw - (pages[0].margin.crop.x0 + 0.5 * pages[0].margin.crop.width)) / px_mm
+    u_8 = (0.5 * pw - (pages[8].margin.crop.x0 + 0.5 * pages[8].margin.crop.width)) / px_mm
+    assert abs(u_8 - u_0) < 0.2
+    assert abs(u_8 - u_1) > 2.0
+
+
+def test_unanchored_page_moves_by_same_side_median_with_noclip():
+    px_mm = 300.0 / 25.4
+    pw, ph = round(150 * px_mm), round(220 * px_mm)
+    pages = []
+    for i in range(16):
+        par = (i + 1) % 2
+        # Give par=0 and par=1 distinct systematic shifts (+4mm vs -4mm in x, +3mm in y)
+        dx = -4.0 if par == 0 else 4.0
+        dy = -3.0
+        body_b = Box((20 + dx) * px_mm, (25 + dy) * px_mm, (130 + dx) * px_mm, (195 + dy) * px_mm)
+        nb = Box(((15 if par == 0 else 130) + dx) * px_mm, (202 + dy) * px_mm,
+                 ((20 if par == 0 else 135) + dx) * px_mm, (207 + dy) * px_mm)
+        p = PageParams(
+            source=SourceRef(path="dummy.pdf", page_index=i),
+            dpi=300,
+            page_number=i + 1,
+            page_number_source="folio",
+            regions=[_text(body_b)],
+            margin=Margin(content=Box(body_b.x0, body_b.y0, body_b.x1, nb.y1), page_w=pw, page_h=ph, nombre_box=nb, confidence=0.9),
+        )
+        pages.append(p)
+
+    # Page 16: unanchored part-title / colophon (par=1), small centered content
+    p16 = PageParams(
+        source=SourceRef(path="dummy.pdf", page_index=16),
+        dpi=300,
+        regions=[_text(Box(60 * px_mm, 80 * px_mm, 90 * px_mm, 120 * px_mm))],
+        margin=Margin(content=Box(60 * px_mm, 80 * px_mm, 90 * px_mm, 120 * px_mm), page_w=pw, page_h=ph, confidence=0.9),
+    )
+    # Page 17: unanchored page (par=0) with content near left edge -> must be projected to no-clip
+    p17 = PageParams(
+        source=SourceRef(path="dummy.pdf", page_index=17),
+        dpi=300,
+        regions=[_text(Box(2 * px_mm, 80 * px_mm, 90 * px_mm, 120 * px_mm))],
+        margin=Margin(content=Box(2 * px_mm, 80 * px_mm, 90 * px_mm, 120 * px_mm), page_w=pw, page_h=ph, confidence=0.9),
+    )
+    pages.extend([p16, p17])
+
+    normalize_margins(pages)
+
+    # p16 (par=1) should move by the same-side (par=1) median shift (u, v)
+    u_par1 = (0.5 * pw - (pages[0].margin.crop.x0 + 0.5 * pages[0].margin.crop.width)) / px_mm
+    v_par1 = (0.5 * ph - (pages[0].margin.crop.y0 + 0.5 * pages[0].margin.crop.height)) / px_mm
+    u_16 = (0.5 * pw - (p16.margin.crop.x0 + 0.5 * p16.margin.crop.width)) / px_mm
+    v_16 = (0.5 * ph - (p16.margin.crop.y0 + 0.5 * p16.margin.crop.height)) / px_mm
+    assert abs(u_16 - u_par1) < 0.2
+    assert abs(v_16 - v_par1) < 0.2
+
+    # p17 (par=0) must never clip its left-edge content
+    assert p17.margin.crop.x0 <= p17.margin.content.x0 + 0.5
+    assert p17.margin.crop.x1 >= p17.margin.content.x1 - 0.5

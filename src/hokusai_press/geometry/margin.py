@@ -22,9 +22,10 @@ edge) -- see docs/OCR_CONSOLIDATION_PLAN.md.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Optional, Sequence
 
 import cv2
 import numpy as np
@@ -2218,13 +2219,22 @@ def _refine_margins_with_nombre(pages, pass1: dict) -> NombreAlignReport:
     return report
 
 
-def _logical_parities(pages) -> dict[int, int]:
+def _logical_parities(
+    pages,
+    insert_before: Optional[Sequence[int]] = None,
+) -> dict[int, int]:
     """Assign logical printed-page parity (page_number % 2) with piecewise shift propagation.
 
-    Uses both trusted printed page numbers and, for mirror-folio books, trusted
-    folio box sides (left vs right) so blank-page gaps with missing OCR numbers
-    never invert the parity assignment.
+    When ``insert_before`` is provided, each page's logical slot
+    (``page_index + bisect_right(boundaries, page_index)``) is used so that
+    detected blank-page gaps shift subsequent pages' parity consistently even
+    when their folio digits are unreadable.
     """
+    boundaries = sorted(set(insert_before)) if insert_before else []
+    slot_of = {
+        p.source.page_index: p.source.page_index + bisect_right(boundaries, p.source.page_index)
+        for p in pages
+    }
     arabic = [
         p for p in pages
         if p.page_number is not None and p.page_number_source in ("folio", "inverted_folio")
@@ -2255,18 +2265,19 @@ def _logical_parities(pages) -> dict[int, int]:
                 if abs(fx - 0.5) >= 0.15:
                     known_map[idx] = par_for_left if fx < 0.5 else (1 - par_for_left)
 
-    known_shifts = sorted((idx, (par - idx) % 2) for idx, par in known_map.items())
+    known_shifts = sorted((slot_of[idx], (par - slot_of[idx]) % 2) for idx, par in known_map.items())
     out: dict[int, int] = {}
     for p in pages:
         idx = p.source.page_index
         if idx in known_map:
             out[idx] = known_map[idx]
         elif known_shifts:
-            prev = [sh for i0, sh in known_shifts if i0 <= idx]
+            slot = slot_of[idx]
+            prev = [sh for s0, sh in known_shifts if s0 <= slot]
             sh = prev[-1] if prev else known_shifts[0][1]
-            out[idx] = (idx + sh) % 2
+            out[idx] = (slot + sh) % 2
         else:
-            out[idx] = idx % 2
+            out[idx] = slot_of[idx] % 2
     return out
 
 
@@ -2304,12 +2315,18 @@ def _virtual_frame_for_parity(ps_par, bodies, bf: Box) -> tuple[float, float]:
     return vx0, vx1
 
 
-def _normalize_margins_unified(pages, have, output_margin_mm: float = 5.0) -> set[int]:
+def _normalize_margins_unified(
+    pages,
+    have,
+    output_margin_mm: float = 5.0,
+    *,
+    insert_before: Optional[Sequence[int]] = None,
+) -> set[int]:
     """Unified placement solver: shared type area, virtual-frame centering (S <= 8mm)
     vs mirror preservation (S > 8mm), logical parity, outlier gates relative to S,
     hard |u|,|v| <= 10mm (16mm spread), and strict no-clip projection."""
     is_spread = any(getattr(p.source, "spread_side", None) for p in have)
-    logical_par = _logical_parities(have)
+    logical_par = _logical_parities(have, insert_before=insert_before)
 
     pws = [p.margin.page_w * 25.4 / p.dpi for p in have if p.margin.page_w]
     phs = [p.margin.page_h * 25.4 / p.dpi for p in have if p.margin.page_h]
@@ -2712,51 +2729,14 @@ def _normalize_margins_unified(pages, have, output_margin_mm: float = 5.0) -> se
 
     M_lim = 16.0 if is_spread else 10.0
     aligned_ids: set[int] = set()
+    anchored_uv: dict[int, list[tuple[float, float]]] = {0: [], 1: []}
+    unanchored_pages: list = []
 
-    for p in have:
+    def _place_with_shift(p, u_des: float, v_des: float) -> tuple[float, float]:
         m = p.margin
-        if m.fill:
-            aligned_ids.add(id(p))
-            continue
         k = 25.4 / p.dpi
         px_per_mm = p.dpi / 25.4
         pw, ph = m.page_w * k, m.page_h * k
-        par = logical_par[p.source.page_index]
-        has_tf = bool(m.nombre_box and (
-            (p.page_number is not None and p.page_number_source not in (None, "inferred"))
-            or getattr(m, "nombre_source", None) in ("folio", "manual")
-        ))
-
-        u_des, v_des, mode = 0.0, 0.0, "matter_zero"
-        if is_sheet_anomaly(pw, ph, has_tf) or getattr(m, "tinted", False):
-            u_des, v_des, mode = 0.0, 0.0, "anomaly_or_tinted"
-        else:
-            fd = raw_folio_desire(p)
-            if fd is not None and abs(fd[0] - u_sys[par]) <= g_anchor_x[par] and abs(fd[1] - v_sys[par]) <= (14.0 if is_spread else 10.0):
-                u_des, v_des, mode = fd[0], fd[1], "folio"
-                aligned_ids.add(id(p))
-            elif id(p) in bodies and bodies[id(p)][0] == main_dir and par in body_tx:
-                b = bodies[id(p)][1]
-                long_span = (b.width if main_dir == "h" else b.height) * k
-                ref_span = W_type if main_dir == "h" else H_type
-                if long_span >= 0.85 * ref_span:
-                    bx = (b.x1 if body_use_x1[par] else b.x0) * k
-                    by = (b.y1 if use_bottom_y else b.y0) * k
-                    bu = 0.5 * pw - (bx - body_tx[par] + 0.5 * W)
-                    if use_bottom_y and b.height * k < 0.85 * H_type:
-                        bv = v_sys[par]
-                    else:
-                        bv = 0.5 * ph - (by - body_ty[par] + 0.5 * H)
-                    if abs(bu - u_sys[par]) <= g_anchor_x[par] and abs(bv - v_sys[par]) <= (14.0 if is_spread else 10.0):
-                        u_des, v_des, mode = bu, bv, "body"
-                        aligned_ids.add(id(p))
-                    elif is_spread:
-                        u_des, v_des, mode = u_sys[par], v_sys[par], "spread_matter"
-                elif is_spread:
-                    u_des, v_des, mode = u_sys[par], v_sys[par], "spread_matter"
-            elif is_spread:
-                u_des, v_des, mode = u_sys[par], v_sys[par], "spread_matter"
-
         c = m.content
         nb = m.nombre_box
         px0, py0, px1, py1 = c.x0 * k, c.y0 * k, c.x1 * k, c.y1 * k
@@ -2806,11 +2786,77 @@ def _normalize_margins_unified(pages, have, output_margin_mm: float = 5.0) -> se
                 p.flags.append(Flag.CONTENT_SCALED_DOWN)
         else:
             p.flags = [f for f in p.flags if f != Flag.CONTENT_SCALED_DOWN]
+        return u, v
+
+    for p in have:
+        m = p.margin
+        if m.fill:
+            aligned_ids.add(id(p))
+            continue
+        k = 25.4 / p.dpi
+        pw, ph = m.page_w * k, m.page_h * k
+        par = logical_par[p.source.page_index]
+        has_tf = bool(m.nombre_box and (
+            (p.page_number is not None and p.page_number_source not in (None, "inferred"))
+            or getattr(m, "nombre_source", None) in ("folio", "manual")
+        ))
+
+        if is_sheet_anomaly(pw, ph, has_tf) or getattr(m, "tinted", False):
+            _place_with_shift(p, 0.0, 0.0)
+            continue
+
+        fd = raw_folio_desire(p)
+        if fd is not None and abs(fd[0] - u_sys[par]) <= g_anchor_x[par] and abs(fd[1] - v_sys[par]) <= (14.0 if is_spread else 10.0):
+            u, v = _place_with_shift(p, fd[0], fd[1])
+            anchored_uv[par].append((u, v))
+            aligned_ids.add(id(p))
+            continue
+
+        if id(p) in bodies and bodies[id(p)][0] == main_dir and par in body_tx:
+            b = bodies[id(p)][1]
+            long_span = (b.width if main_dir == "h" else b.height) * k
+            ref_span = W_type if main_dir == "h" else H_type
+            if long_span >= 0.85 * ref_span:
+                bx = (b.x1 if body_use_x1[par] else b.x0) * k
+                by = (b.y1 if use_bottom_y else b.y0) * k
+                bu = 0.5 * pw - (bx - body_tx[par] + 0.5 * W)
+                if use_bottom_y and b.height * k < 0.85 * H_type:
+                    bv = v_sys[par]
+                else:
+                    bv = 0.5 * ph - (by - body_ty[par] + 0.5 * H)
+                if abs(bu - u_sys[par]) <= g_anchor_x[par] and abs(bv - v_sys[par]) <= (14.0 if is_spread else 10.0):
+                    u, v = _place_with_shift(p, bu, bv)
+                    anchored_uv[par].append((u, v))
+                    aligned_ids.add(id(p))
+                    continue
+
+        unanchored_pages.append(p)
+
+    # Pages without a folio or virtual-frame anchor move by the same-side median
+    # net shift (including centering systematic shift), projected to no-clip.
+    u_med: dict[int, float] = {}
+    v_med: dict[int, float] = {}
+    for par in (0, 1):
+        if anchored_uv[par]:
+            u_med[par] = float(np.median([uv[0] for uv in anchored_uv[par]]))
+            v_med[par] = float(np.median([uv[1] for uv in anchored_uv[par]]))
+        else:
+            u_med[par] = u_sys[par]
+            v_med[par] = v_sys[par]
+
+    for p in unanchored_pages:
+        par = logical_par[p.source.page_index]
+        _place_with_shift(p, u_med[par], v_med[par])
 
     return aligned_ids
 
 
-def normalize_margins(pages, output_margin_mm: float = 5.0) -> None:
+def normalize_margins(
+    pages,
+    output_margin_mm: float = 5.0,
+    *,
+    insert_before: Optional[Sequence[int]] = None,
+) -> None:
     """Uniform page size with type-area registration (Pass 1) and robust
     folio-aligned refinement (Pass 2b/3) when trusted folios are present.
 
@@ -2825,10 +2871,10 @@ def normalize_margins(pages, output_margin_mm: float = 5.0) -> None:
     if pass1:
         have = [p for p in pages if not p.blank and p.margin and p.margin.content and p.dpi]
         if pass1.get("use_dpi") and len(have) >= 6:
-            aligned_ids = _normalize_margins_unified(pages, have, output_margin_mm=output_margin_mm)
+            aligned_ids = _normalize_margins_unified(
+                pages, have, output_margin_mm=output_margin_mm, insert_before=insert_before,
+            )
             if aligned_ids:
-                from ..duplex import apply_duplex_translation_exceptions
-                apply_duplex_translation_exceptions(pages, skip_ids=aligned_ids)
                 return
         report = _refine_margins_with_nombre(pages, pass1)
         place_matter_pages(pages, pass1)
