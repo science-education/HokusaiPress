@@ -2714,6 +2714,45 @@ def _normalize_margins_unified(
                 body_ty = {0: y0_0, 1: y0_1}
 
     # --- Per-page systematic reference, outlier gate G_anchor, and constrained placement ---
+    def is_trusted_folio(p) -> bool:
+        m = p.margin
+        nb_src = getattr(m, "nombre_source", None)
+        if nb_src == "manual":
+            return True
+        if p.page_number is None:
+            return False
+        if p.page_number_source in ("inferred", "folio_roman"):
+            return False
+        return p.page_number_source is not None or nb_src in ("folio", "ocr")
+
+    trusted_ref_x: dict[int, float] = {}
+    trusted_ref_y: dict[int, float] = {}
+    trusted_mad_x: dict[int, float] = {}
+    trusted_mad_y: dict[int, float] = {}
+    trusted_nb_w: dict[int, float] = {}
+    trusted_nb_h: dict[int, float] = {}
+    has_trusted_stats: dict[int, bool] = {0: False, 1: False}
+    for par in (0, 1):
+        am = anchor_mode[par]
+        t_obs = [item for item in folio_obs[par] if is_trusted_folio(item[5])]
+        if len(t_obs) >= 4:
+            txs = np.array([
+                0.5 * (x0 + x1) if am == "center" else (x0 if am == "left" else x1)
+                for x0, x1, *_ in t_obs
+            ])
+            tys_obs = np.array([cy for _, _, cy, *_ in t_obs])
+            tws = np.array([x1 - x0 for x0, x1, *_ in t_obs])
+            ths = np.array([p.margin.nombre_box.height * 25.4 / p.dpi for *_, p in t_obs])
+            rx = float(np.median(txs))
+            ry = float(np.median(tys_obs))
+            trusted_ref_x[par] = rx
+            trusted_ref_y[par] = ry
+            trusted_mad_x[par] = float(np.median(np.abs(txs - rx)))
+            trusted_mad_y[par] = float(np.median(np.abs(tys_obs - ry)))
+            trusted_nb_w[par] = float(np.median(tws))
+            trusted_nb_h[par] = float(np.median(ths))
+            has_trusted_stats[par] = True
+
     def raw_folio_desire(p):
         m = p.margin
         nb = m.nombre_box
@@ -2727,15 +2766,29 @@ def _normalize_margins_unified(
         pw, ph = m.page_w * k, m.page_h * k
         par = logical_par[p.source.page_index]
         nw, nh = nb.width * k, nb.height * k
-        if nh > max(med_nb_h[par] * 2.2, med_nb_h[par] + 3.5) or nw > max(med_nb_w[par] * 3.5, med_nb_w[par] + 8.0):
-            return None
         am = anchor_mode[par]
         cur_x = 0.5 * (nb.x0 + nb.x1) * k if am == "center" else (nb.x0 * k if am == "left" else nb.x1 * k)
         cur_y = 0.5 * (nb.y0 + nb.y1) * k
-        if not is_spread and (abs(cur_x - raw_ref_x[par]) > 8.0 or abs(cur_y - raw_ref_y[par]) > 10.0):
-            return None
-        if is_spread and abs(cur_y - raw_ref_y[par]) > 14.0:
-            return None
+        if not is_trusted_folio(p):
+            if not has_trusted_stats[par]:
+                return None
+            tol_x = max(1.5, 4.0 * trusted_mad_x[par])
+            tol_y = max(1.5, 4.0 * trusted_mad_y[par])
+            if abs(cur_x - trusted_ref_x[par]) > tol_x or abs(cur_y - trusted_ref_y[par]) > tol_y:
+                return None
+            tw_med = trusted_nb_w[par]
+            th_med = trusted_nb_h[par]
+            if not (0.35 * tw_med <= nw <= max(1.8 * tw_med, tw_med + 2.5)):
+                return None
+            if not (0.60 * th_med <= nh <= max(1.5 * th_med, th_med + 1.2)):
+                return None
+        else:
+            if nh > max(med_nb_h[par] * 2.2, med_nb_h[par] + 3.5) or nw > max(med_nb_w[par] * 3.5, med_nb_w[par] + 8.0):
+                return None
+            if not is_spread and (abs(cur_x - raw_ref_x[par]) > 8.0 or abs(cur_y - raw_ref_y[par]) > 10.0):
+                return None
+            if is_spread and abs(cur_y - raw_ref_y[par]) > 14.0:
+                return None
         u = 0.5 * pw - (cur_x - folio_tx[par] + 0.5 * W)
         v = 0.5 * ph - (cur_y - folio_ty[par] + 0.5 * H)
         return u, v
@@ -2744,6 +2797,8 @@ def _normalize_margins_unified(
     folio_body_x_out: dict[int, list[float]] = {0: [], 1: []}
     folio_body_y_out: dict[int, list[float]] = {0: [], 1: []}
     for p in have:
+        if not is_trusted_folio(p):
+            continue
         fd = raw_folio_desire(p)
         if fd is not None:
             par = logical_par[p.source.page_index]
@@ -2768,28 +2823,56 @@ def _normalize_margins_unified(
         if len(folio_body_y_out[par]) >= 4:
             body_ty[par] = float(np.median(folio_body_y_out[par]))
 
+    def _raw_body_desire(p) -> Optional[tuple[float, float]]:
+        par = logical_par[p.source.page_index]
+        if id(p) not in bodies or bodies[id(p)][0] != main_dir or par not in body_tx:
+            return None
+        b = bodies[id(p)][1]
+        k = 25.4 / p.dpi
+        long_span = (b.width if main_dir == "h" else b.height) * k
+        ref_span = W_type if main_dir == "h" else H_type
+        if long_span < 0.85 * ref_span:
+            return None
+        pw, ph = p.margin.page_w * k, p.margin.page_h * k
+        bx = (b.x1 if body_use_x1[par] else b.x0) * k
+        by = (b.y1 if use_bottom_y else b.y0) * k
+        bu = 0.5 * pw - (bx - body_tx[par] + 0.5 * W)
+        if use_bottom_y and b.height * k < 0.85 * H_type:
+            bv = None
+        else:
+            bv = 0.5 * ph - (by - body_ty[par] + 0.5 * H)
+        return bu, bv
+
+    body_desires_by_par: dict[int, list[tuple[float, float]]] = {0: [], 1: []}
+    for p in have:
+        if getattr(p.margin, "tinted", False) or getattr(p.margin, "fill", False):
+            continue
+        bd = _raw_body_desire(p)
+        if bd is not None and bd[1] is not None:
+            body_desires_by_par[logical_par[p.source.page_index]].append((bd[0], bd[1]))
+
     u_sys: dict[int, float] = {}
     v_sys: dict[int, float] = {}
     g_anchor_x: dict[int, float] = {}
     for par in (0, 1):
         fore_left = par0_fore_left if par == 0 else (not par0_fore_left)
-        if is_spread and len(folio_desires_by_par[par]) >= 4:
-            u_sys[par] = float(np.median([x[0] for x in folio_desires_by_par[par]]))
-            v_sys[par] = float(np.median([x[1] for x in folio_desires_by_par[par]]))
-            res_u = [x[0] - u_sys[par] for x in folio_desires_by_par[par]]
+        ref_desires = (
+            folio_desires_by_par[par]
+            if len(folio_desires_by_par[par]) >= 4
+            else body_desires_by_par[par]
+        )
+        if len(ref_desires) >= 4:
+            u_sys[par] = float(np.median([x[0] for x in ref_desires]))
+            v_sys[par] = float(np.median([x[1] for x in ref_desires]))
+            res_u = [x[0] - u_sys[par] for x in ref_desires]
             mad = float(np.median(np.abs(np.asarray(res_u) - np.median(res_u))))
-            g_anchor_x[par] = float(np.clip(6.0 * mad + 3.0, 5.0, 12.0))
+            g_anchor_x[par] = float(np.clip(6.0 * mad + 3.0, 5.0, 12.0 if is_spread else 10.0))
         else:
             # Systematic horizontal shift relative to original mirror position:
             # delta_center > 0 means move inward from fore-edge (+x if fore_left else -x).
             u_sys[par] = 0.0 if use_mirror else (delta_center if fore_left else -delta_center)
             v_sys[par] = 0.0
-            if len(folio_desires_by_par[par]) >= 4:
-                res_u = [x[0] - u_sys[par] for x in folio_desires_by_par[par]]
-                mad = float(np.median(np.abs(np.asarray(res_u) - np.median(res_u))))
-                g_anchor_x[par] = float(np.clip(6.0 * mad + 3.0, 5.0, 10.0))
-            else:
-                g_anchor_x[par] = 10.0
+            g_anchor_x[par] = 10.0
 
     M_lim = 16.0 if is_spread else 10.0
     aligned_ids: set[int] = set()
@@ -2900,10 +2983,7 @@ def _normalize_margins_unified(
             "logical_parity": par,
             "anchor_mode": anchor_mode[par],
         }
-        has_tf = bool(m.nombre_box and (
-            (p.page_number is not None and p.page_number_source not in (None, "inferred"))
-            or getattr(m, "nombre_source", None) in ("folio", "manual")
-        ))
+        has_tf = bool(m.nombre_box and is_trusted_folio(p))
 
         if is_sheet_anomaly(pw, ph, has_tf) or getattr(m, "tinted", False):
             _place_with_shift(p, 0.0, 0.0, has_tf=has_tf)
@@ -2916,23 +2996,15 @@ def _normalize_margins_unified(
             aligned_ids.add(id(p))
             continue
 
-        if id(p) in bodies and bodies[id(p)][0] == main_dir and par in body_tx:
-            b = bodies[id(p)][1]
-            long_span = (b.width if main_dir == "h" else b.height) * k
-            ref_span = W_type if main_dir == "h" else H_type
-            if long_span >= 0.85 * ref_span:
-                bx = (b.x1 if body_use_x1[par] else b.x0) * k
-                by = (b.y1 if use_bottom_y else b.y0) * k
-                bu = 0.5 * pw - (bx - body_tx[par] + 0.5 * W)
-                if use_bottom_y and b.height * k < 0.85 * H_type:
-                    bv = v_sys[par]
-                else:
-                    bv = 0.5 * ph - (by - body_ty[par] + 0.5 * H)
-                if abs(bu - u_sys[par]) <= g_anchor_x[par] and abs(bv - v_sys[par]) <= (14.0 if is_spread else 10.0):
-                    u, v = _place_with_shift(p, bu, bv, has_tf=has_tf)
-                    anchored_uv[par].append((u, v))
-                    aligned_ids.add(id(p))
-                    continue
+        bd = _raw_body_desire(p)
+        if bd is not None:
+            bu = bd[0]
+            bv = v_sys[par] if bd[1] is None else bd[1]
+            if abs(bu - u_sys[par]) <= g_anchor_x[par] and abs(bv - v_sys[par]) <= (14.0 if is_spread else 10.0):
+                u, v = _place_with_shift(p, bu, bv, has_tf=has_tf)
+                anchored_uv[par].append((u, v))
+                aligned_ids.add(id(p))
+                continue
 
         unanchored_pages.append(p)
 

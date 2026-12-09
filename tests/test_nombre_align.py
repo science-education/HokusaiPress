@@ -910,3 +910,163 @@ def test_unanchored_page_projects_content_box_inside_paper():
     p.margin.content = Box(_mm(0.8), _mm(25.0), _mm(120.0), _mm(180.0))
     normalize_margins(pages, output_margin_mm=5.0)
     assert p.margin.crop.x0 <= p.margin.content.x0 + 1e-3
+
+
+def test_inferred_nombre_box_outliers_rejected_and_do_not_inflate_gate():
+    """Inferred pages with shifted or mismatched nombre_box must not be used
+    for alignment and must not inflate g_anchor_x / corrupt body calibration."""
+    pages: list[PageParams] = []
+    for i in range(30):
+        is_odd = (i % 2 == 1)
+        p = _make_yokogaki_book_page(
+            i,
+            nb_outer_x_mm=125.0 if not is_odd else 15.0,
+            nb_y_mm=192.0,
+            nb_w_mm=3.2,
+            nb_h_mm=2.0,
+            page_number=10 + i,
+        )
+        p.page_number_source = "folio"
+        pages.append(p)
+
+    # Make several odd pages inferred with bad nombre_box (like chapter/running-head hits)
+    for idx in (11, 13, 15, 17, 19, 21, 23):
+        p = pages[idx]
+        p.page_number_source = "inferred"
+        p.margin.nombre_source = "folio"
+        if idx in (11, 13, 15, 17):
+            # Shifted inward by 6mm (same size) -> rejected by position tolerance
+            p.margin.nombre_box = Box(_mm(21.0), _mm(191.0), _mm(24.2), _mm(193.0))
+        else:
+            # Near folio position, but 2.5x wider -> rejected by size consistency
+            p.margin.nombre_box = Box(_mm(15.0), _mm(191.0), _mm(23.0), _mm(193.0))
+        # Update content box so it includes the bad nombre_box
+        m = p.margin
+        m.content = Box(
+            min(m.content.x0, m.nombre_box.x0),
+            min(m.content.y0, m.nombre_box.y0),
+            max(m.content.x1, m.nombre_box.x1),
+            max(m.content.y1, m.nombre_box.y1),
+        )
+
+    normalize_margins(pages, output_margin_mm=5.0)
+
+    # All odd pages should align on their body right edge within < 0.2 mm
+    odd_body_r = [
+        _to_mm(p.regions[-1].box.x1 - p.margin.crop.x0)
+        for p in pages if p.source.page_index % 2 == 1
+    ]
+    assert max(odd_body_r) - min(odd_body_r) < 0.2
+
+
+def test_inferred_nombre_box_within_position_and_size_is_accepted():
+    """An inferred page whose nombre_box matches trusted folio position (within
+    max(1.5mm, 4*MAD)) and size should still align by nombre_box."""
+    pages: list[PageParams] = []
+    for i in range(20):
+        p = _make_yokogaki_book_page(
+            i,
+            nb_outer_x_mm=125.0 if i % 2 == 0 else 15.0,
+            nb_y_mm=192.0,
+            nb_w_mm=3.2,
+            nb_h_mm=2.0,
+            page_number=10 + i,
+        )
+        p.page_number_source = "folio"
+        pages.append(p)
+
+    # Page 11 is inferred with 1.0mm scan shift on both paper/folio and slightly offset body
+    p11 = pages[11]
+    p11.page_number_source = "inferred"
+    p11.margin.nombre_box = Box(_mm(16.0), _mm(191.0), _mm(19.2), _mm(193.0))
+    # Shift body by 3mm so body-only would differ from folio alignment
+    for r in p11.regions:
+        r.box = Box(r.box.x0 + _mm(3.0), r.box.y0, r.box.x1 + _mm(3.0), r.box.y1)
+    p11.margin.content = Box(
+        min(r.box.x0 for r in p11.regions),
+        min(r.box.y0 for r in p11.regions),
+        max(r.box.x1 for r in p11.regions),
+        max(r.box.y1 for r in p11.regions),
+    )
+
+    normalize_margins(pages, output_margin_mm=5.0)
+
+    ref_x0 = _to_mm(pages[9].margin.nombre_box.x0 - pages[9].margin.crop.x0)
+    p11_x0 = _to_mm(p11.margin.nombre_box.x0 - p11.margin.crop.x0)
+    assert abs(p11_x0 - ref_x0) < 0.1
+
+
+def test_no_page_number_book_ignores_untrusted_nombre_box():
+    """When a book has no trusted page_number pages (only page_number=None with
+    nombre_source='folio'), erratic nombre_boxes must be ignored in favor of body."""
+    pages: list[PageParams] = []
+    for i in range(20):
+        # Erratic nombre_box positions on odd pages
+        nb_x = 125.0 if i % 2 == 0 else (15.0 + (i % 5) * 2.5)
+        p = _make_yokogaki_book_page(
+            i,
+            nb_outer_x_mm=nb_x,
+            nb_y_mm=192.0,
+            nb_w_mm=3.2,
+            nb_h_mm=2.0,
+            page_number=None,
+            nombre_source="folio",
+        )
+        p.page_number_source = None
+        pages.append(p)
+
+    normalize_margins(pages, output_margin_mm=5.0)
+
+    odd_body_r = [
+        _to_mm(p.regions[-1].box.x1 - p.margin.crop.x0)
+        for p in pages if p.source.page_index % 2 == 1
+    ]
+    assert max(odd_body_r) - min(odd_body_r) < 0.2
+
+
+def test_outlier_gate_falls_back_folio_to_body_to_same_side_median():
+    """Outlier gate relative to same-side systematic median drops outlier
+    folio -> body, and outlier body -> same-side median."""
+    pages: list[PageParams] = []
+    for i in range(20):
+        # Systematic 3mm paper shift on odd pages
+        shift = 3.0 if i % 2 == 1 else 0.0
+        p = _make_yokogaki_book_page(
+            i,
+            nb_outer_x_mm=125.0 if i % 2 == 0 else 15.0,
+            nb_y_mm=192.0,
+            nb_w_mm=3.2,
+            nb_h_mm=2.0,
+            page_number=10 + i,
+            paper_shift_x_mm=shift,
+        )
+        p.page_number_source = "folio"
+        pages.append(p)
+
+    # Page 11 (odd, trusted folio): folio shifted by +7mm (exceeds g_anchor_x=5.0),
+    # while body remains at the systematic +3mm position -> should fall back to body.
+    p11 = pages[11]
+    p11.margin.nombre_box = Box(_mm(15.0 + 3.0 + 7.0), _mm(191.0), _mm(18.2 + 3.0 + 7.0), _mm(193.0))
+
+    # Page 13 (odd, no folio): body shifted by +7mm (exceeds g_anchor_x=5.0)
+    # -> should fall back to same-side median (crop.x0 matches regular odd pages).
+    p13 = pages[13]
+    p13.margin.nombre_box = None
+    p13.margin.nombre_source = None
+    p13.page_number = None
+    p13.page_number_source = None
+    for r in p13.regions:
+        r.box = Box(r.box.x0 + _mm(7.0), r.box.y0, r.box.x1 + _mm(7.0), r.box.y1)
+    p13.margin.content = Box(
+        min(r.box.x0 for r in p13.regions),
+        min(r.box.y0 for r in p13.regions),
+        max(r.box.x1 for r in p13.regions),
+        max(r.box.y1 for r in p13.regions),
+    )
+
+    normalize_margins(pages, output_margin_mm=5.0)
+
+    ref_body_r = _to_mm(pages[9].regions[-1].box.x1 - pages[9].margin.crop.x0)
+    p11_body_r = _to_mm(p11.regions[-1].box.x1 - p11.margin.crop.x0)
+    assert abs(p11_body_r - ref_body_r) < 0.2
+    assert abs(_to_mm(p13.margin.crop.x0) - _to_mm(pages[9].margin.crop.x0)) < 0.2
