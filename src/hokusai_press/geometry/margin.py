@@ -607,7 +607,20 @@ TINY_AREA_FRAC = 3e-5         # a component this small is a dot ...
 ISOLATED_FRAC = 0.02          # ... and garbage when nothing else is within this
 
 
-def _marginal_text_rows(stats: np.ndarray, w: int, h: int, top: float, bottom: float) -> list[Box]:
+def _body_glyph_size(stats: np.ndarray, box: Box, h: int) -> float:
+    """Median height of character-sized components inside the body box."""
+    x, y, cw, ch, area = stats[1:].T
+    inside = ((x >= box.x0) & (x + cw <= box.x1) & (y >= box.y0) & (y + ch <= box.y1)
+              & (ch >= 0.007 * h) & (ch <= 0.045 * h)
+              & (cw >= 0.4 * ch) & (cw <= 2.2 * ch) & (area >= 0.14 * cw * ch))
+    if np.count_nonzero(inside) < 20:
+        return 0.0
+    return float(np.median(ch[inside]))
+
+
+def _marginal_text_rows(
+    stats: np.ndarray, w: int, h: int, top: float, bottom: float, body_h: float = 0.0,
+) -> list[Box]:
     """Find short horizontal runs of glyphs in the outer top or bottom band."""
     x, y, cw, ch, area = stats[1:].T
     edges = ((y + ch <= top) & (y < 0.12 * h)) | ((y >= bottom) & (y + ch > 0.88 * h))
@@ -615,10 +628,14 @@ def _marginal_text_rows(stats: np.ndarray, w: int, h: int, top: float, bottom: f
              & (ch >= 0.003 * h) & (ch <= 0.035 * h)
              & (cw >= 0.18 * ch) & (cw <= 4.5 * ch) & (area >= 0.14 * cw * ch) & edges)
     glyphs = [tuple(map(int, row)) for row in np.column_stack((x, y, x + cw, y + ch))[valid]]
+    min_anchor_h = max(0.0075 * h, 0.55 * body_h)
+    min_short_h = max(0.010 * h, 0.65 * body_h)
     rows = []
     while glyphs:
         anchor = max(glyphs, key=lambda g: g[3] - g[1])
         height = anchor[3] - anchor[1]
+        if height < min_anchor_h:
+            break
         line = sorted(g for g in glyphs if abs(g[3] - anchor[3]) <= 0.35 * height
                       and g[3] - g[1] >= 0.55 * height)
         line_set = set(line)
@@ -626,17 +643,32 @@ def _marginal_text_rows(stats: np.ndarray, w: int, h: int, top: float, bottom: f
         breaks = [i for i in range(1, len(line)) if line[i][0] - line[i - 1][2] > 4 * height]
         starts, ends = [0, *breaks], [*breaks, len(line)]
         for start, end in zip(starts, ends):
-            if end - start >= 3:
-                run = line[start:end]
-                rows.append(Box(run[0][0], min(t[1] for t in run),
-                                max(t[2] for t in run), max(t[3] for t in run)))
+            n = end - start
+            if n < 3:
+                continue
+            run = line[start:end]
+            hs = sorted(t[3] - t[1] for t in run)
+            med_h = hs[n // 2]
+            if med_h < min_anchor_h:
+                continue
+            if n < 5:
+                if med_h < min_short_h:
+                    continue
+                if any((t[2] - t[0]) > 3.5 * height for t in run):
+                    continue
+                if any(run[i][0] - run[i - 1][2] > 2.5 * height for i in range(1, n)):
+                    continue
+            rows.append(Box(run[0][0], min(t[1] for t in run),
+                            max(t[2] for t in run), max(t[3] for t in run)))
     return rows
 
 
 def marginal_text_lines(stats: np.ndarray, w: int, h: int, box: Box) -> list[Box]:
     """Find isolated horizontal and vertical text just outside a content boundary."""
-    lines = _marginal_text_rows(stats, w, h, box.y0, box.y1)
-    columns = _marginal_text_rows(stats[:, [1, 0, 3, 2, 4]], h, w, box.x0, box.x1)
+    bh = _body_glyph_size(stats, box, h)
+    bw = _body_glyph_size(stats[:, [1, 0, 3, 2, 4]], Box(box.y0, box.x0, box.y1, box.x1), w)
+    lines = _marginal_text_rows(stats, w, h, box.y0, box.y1, bh)
+    columns = _marginal_text_rows(stats[:, [1, 0, 3, 2, 4]], h, w, box.x0, box.x1, bw)
     lines.extend(Box(row.y0, row.x0, row.y1, row.x1) for row in columns)
     return lines
 
@@ -1860,24 +1892,9 @@ def _protected_box(p, dpi: float, type_box: Box | None = None) -> Box:
         boxes.append(m.edge_folio_box)
     if m.glyph_box is not None:
         boxes.append(m.glyph_box)
-    x0s = [b.x0 for b in boxes]
-    y0s = [b.y0 for b in boxes]
-    x1s = [b.x1 for b in boxes]
-    y1s = [b.y1 for b in boxes]
-    if m.content is not None:
-        if not pw or m.content.x0 >= bleed:
-            x0s.append(m.content.x0)
-        if not ph or m.content.y0 >= bleed:
-            y0s.append(m.content.y0)
-        if not pw or m.content.x1 <= pw - bleed:
-            x1s.append(m.content.x1)
-        if not ph or m.content.y1 <= ph - bleed:
-            y1s.append(m.content.y1)
     return Box(
-        min(x0s) if x0s else m.content.x0,
-        min(y0s) if y0s else m.content.y0,
-        max(x1s) if x1s else m.content.x1,
-        max(y1s) if y1s else m.content.y1,
+        min(b.x0 for b in boxes), min(b.y0 for b in boxes),
+        max(b.x1 for b in boxes), max(b.y1 for b in boxes),
     )
 
 

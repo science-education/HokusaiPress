@@ -874,11 +874,12 @@ def test_bleed_safe_decorative_content_protected_even_beyond_folio():
         )
         for i in range(20)
     ]
-    # Page 6 has folio on right/bottom (y=188mm). Place decorative band at y1=196mm
-    # (4mm from 200mm bottom edge >= NOMBRE_BLEED_MM=3mm), outside regions/glyph_box.
+    # Page 6 has folio on right/bottom (y=188mm). Place decorative glyph band at y1=196mm
+    # (4mm from 200mm bottom edge >= NOMBRE_BLEED_MM=3mm).
     p = pages[6]
     m = p.margin
     m.content = Box(m.content.x0, m.content.y0, m.content.x1, _mm(196.0))
+    m.glyph_box = Box(m.content.x0, m.content.y0, m.content.x1, _mm(196.0))
     # Shift folio downward relative to book so folio alignment wants to crop near y1=196mm
     m.nombre_box = Box(m.nombre_box.x0, _mm(193.0), m.nombre_box.x1, _mm(195.5))
     normalize_margins(pages, output_margin_mm=5.0)

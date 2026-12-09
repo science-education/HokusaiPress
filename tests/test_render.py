@@ -504,3 +504,23 @@ def test_margin_fill_keeps_merged_glyph_running_head():
     assert int((out[25:39, 110:262, 0] < 100).sum()) > 1000
 
 
+def test_margin_fill_whitening_drops_thin_edge_scan_specks():
+    """Margin fill must not treat thin vertical scan-edge line fragments
+    as vertical marginal text."""
+    h, w = 1080, 750
+    img = np.full((h, w, 3), 255, dtype=np.uint8)
+    img[100:950, 100:650] = 20
+    # Thin 3px-wide broken vertical scan specks near the right edge (x=735..738)
+    for y in (200, 230, 260, 290, 320):
+        img[y:y + 12, 735:738] = 20
+
+    params = _params(Box(90.0, 90.0, 660.0, 960.0), dpi=150)
+    params.margin.crop = Box(0.0, 0.0, float(w), float(h))
+    params.margin.target_w = w
+    params.margin.target_h = h
+    settings = RenderSettings(target_dpi=150, margin_mode="normalize")
+    out, _, _, _ = render_page_image(img, params, settings)
+    assert (out[:, 730:] == 255).all()
+
+
+
