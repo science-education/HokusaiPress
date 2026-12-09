@@ -65,8 +65,11 @@ def test_outer_folio_frame_centres_facing_pages_even_without_detected_folios():
     normalize_margins(pages)
     for i, p in enumerate(pages):
         crop = p.margin.crop
+        # Without regions for the marginal notes, the unified virtual type area
+        # sees only the body (S = 23mm > 8mm) and preserves the original mirror
+        # margins (270px fore-edge clearance) instead of centering to 195px.
         clearance = 270 - crop.x0 if i % 2 else crop.x1 - 1530
-        assert clearance == pytest.approx(195)
+        assert clearance == pytest.approx(270)
         assert crop.x0 <= p.margin.content.x0 < p.margin.content.x1 <= crop.x1
 
 

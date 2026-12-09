@@ -1323,6 +1323,38 @@ def _read_roman_front_matter(
 
 
 # Search the reference reader's ±300-page range, using one-based physical pages.
+def _is_folio_in_frame(
+    strip: Optional[np.ndarray],
+    y_offset: int,
+    box: Box,
+    px_per_mm: float,
+) -> bool:
+    """Return True if the folio box sits inside a gray/halftone frame or dark badge."""
+    if strip is None or strip.ndim != 2:
+        return False
+    sh, sw = strip.shape
+    pad = max(2, int(round(1.5 * px_per_mm)))
+    x0 = max(0, int(np.floor(box.x0)) - pad)
+    y0 = max(0, int(np.floor(box.y0 - y_offset)) - pad)
+    x1 = min(sw, int(np.ceil(box.x1)) + pad)
+    y1 = min(sh, int(np.ceil(box.y1 - y_offset)) + pad)
+    if x1 - x0 < 6 or y1 - y0 < 6:
+        return False
+    ix0 = max(x0, int(np.floor(box.x0))) - x0
+    iy0 = max(y0, int(np.floor(box.y0 - y_offset))) - y0
+    ix1 = min(x1, int(np.ceil(box.x1))) - x0
+    iy1 = min(y1, int(np.ceil(box.y1 - y_offset))) - y0
+    roi = strip[y0:y1, x0:x1]
+    ring = np.ones(roi.shape, dtype=bool)
+    if ix1 > ix0 and iy1 > iy0:
+        ring[iy0:iy1, ix0:ix1] = False
+    ring_vals = roi[ring]
+    if ring_vals.size < 16:
+        return False
+    # Gray/halftone frame or dark badge surrounding the digits has substantial non-white ink.
+    return float(np.mean(ring_vals <= 225)) >= 0.25
+
+
 GUIDED_MAX_SHIFT = 300
 # The missing-observation model lets an unprinted or unreadable page pass
 # through the sequence without rewarding a wholly unsupported shift.
@@ -1873,7 +1905,7 @@ def localize_folios_guided(
     verified = sum(ok for _, ok in selected)
     confirmed = []
     pos_only = 0
-    for p, number, shift, (pt, _, _, _), (candidate, ok) in zip(
+    for p, number, shift, (pt, strips, _, _), (candidate, ok) in zip(
         ordered, numbers, path, extracted, selected
     ):
         if not p.margin or p.margin.nombre_source == "manual" or p.page_number_source == "manual":
@@ -1890,6 +1922,13 @@ def localize_folios_guided(
         b = candidate.box
         p.margin.nombre_box = Box(b.x0 / scale, b.y0 / scale, b.x1 / scale, b.y1 / scale)
         p.margin.nombre_source = "folio"
+        if strips is not None:
+            in_top = b.y1 <= strips[0].shape[0]
+            strip = strips[0] if in_top else strips[1]
+            y_off = 0 if in_top else int(pt.get("bot_y0", 0))
+            p.margin.nombre_in_frame = _is_folio_in_frame(strip, y_off, b, GUIDED_PX_PER_MM)
+        else:
+            p.margin.nombre_in_frame = False
         if ok:
             p.page_number = int(number)
             p.nombre_text = str(number)

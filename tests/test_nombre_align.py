@@ -317,10 +317,13 @@ def test_no_clip_no_scale_fill_blank_and_idempotent():
     for p, c_first in zip(pages, crops_first):
         assert p.margin.crop == c_first
 
-    # Blank, unnumbered, and fill pages stay at exact Pass-1 crop
+    # Blank and fill pages stay at exact Pass-1 crop; unnumbered page 19 moves
+    # by the same-side (odd parity) median net shift under the unified model.
     assert pages[20].margin.fill is True
-    for idx in (18, 19, 20):
+    for idx in (18, 20):
         assert pages[idx].margin.crop == pass1[idx].margin.crop
+    assert abs(pages[19].margin.crop.x0 - pages[17].margin.crop.x0) < 1e-6
+    assert abs(pages[19].margin.crop.y0 - pages[17].margin.crop.y0) < 1e-6
 
     # Zero scaling: crop width & height identical to Pass 1, no new CONTENT_SCALED_DOWN
     for p, p1 in zip(pages, pass1):
@@ -772,3 +775,90 @@ def test_normal_folio_page_crop_unchanged():
     normalize_margins(pages, output_margin_mm=5.0)
     for p, cb in zip(pages, crops_before):
         assert p.margin.crop == cb
+
+
+def test_anchor_mode_center_requires_frame_and_digit_advantage():
+    """Outer-edge mirror folios select anchor_mode='center' ONLY when both:
+    (1) the folios sit inside a frame/badge (nombre_in_frame=True), and
+    (2) different digit widths align distinctly better on center (>= 0.5mm).
+    """
+    def make_mirror_book(*, in_frame: bool, center_aligned: bool) -> list[PageParams]:
+        pages: list[PageParams] = []
+        for i in range(20):
+            # 10 pages with 2-digit (w=3.0mm), 10 pages with 3-digit (w=5.0mm)
+            is_3d = (i >= 10)
+            pn = (100 + i) if is_3d else (20 + i)
+            nb_w = 5.0 if is_3d else 3.0
+            if center_aligned:
+                # Center fixed at 123mm (recto) / 17mm (verso) -> outer differs by 1.0mm
+                cx = 123.0 if i % 2 == 0 else 17.0
+                p = _make_yokogaki_book_page(
+                    i,
+                    nb_outer_x_mm=cx,
+                    nb_y_mm=192.0,
+                    nb_w_mm=nb_w,
+                    page_number=pn,
+                    centered=True,
+                )
+            else:
+                # Outer fixed at 125mm (recto) / 15mm (verso) -> outer differs by 0.0mm
+                ox = 125.0 if i % 2 == 0 else 15.0
+                p = _make_yokogaki_book_page(
+                    i,
+                    nb_outer_x_mm=ox,
+                    nb_y_mm=192.0,
+                    nb_w_mm=nb_w,
+                    page_number=pn,
+                    centered=False,
+                )
+            p.margin.nombre_in_frame = in_frame
+            pages.append(p)
+        return pages
+
+    # Case 1: Framed/badged AND center-aligned across 2/3 digits -> center mode
+    framed_center = make_mirror_book(in_frame=True, center_aligned=True)
+    normalize_margins(framed_center, output_margin_mm=5.0)
+    assert framed_center[0].placement_debug is not None
+    assert framed_center[0].placement_debug["anchor_mode"] == "center"
+    assert framed_center[1].placement_debug["anchor_mode"] == "center"
+    assert framed_center[0].placement_debug["has_frame_badge"] is True
+    assert framed_center[0].placement_debug["digit_max_adv_mm"] >= 0.50
+    even_cxs = [_to_mm(0.5 * (p.margin.nombre_box.x0 + p.margin.nombre_box.x1) - p.margin.crop.x0)
+                for p in framed_center if p.source.page_index % 2 == 0]
+    assert max(even_cxs) - min(even_cxs) < 0.1
+
+    # Case 2: NOT framed (even if center-aligned in raw coords) -> outer edge mode
+    unframed_center = make_mirror_book(in_frame=False, center_aligned=True)
+    normalize_margins(unframed_center, output_margin_mm=5.0)
+    assert unframed_center[0].placement_debug["anchor_mode"] == "right"
+    assert unframed_center[1].placement_debug["anchor_mode"] == "left"
+    assert unframed_center[0].placement_debug["has_frame_badge"] is False
+
+    # Case 3: Framed, but outer-aligned across 2/3 digits (adv < 0.5mm) -> outer edge mode
+    framed_outer = make_mirror_book(in_frame=True, center_aligned=False)
+    normalize_margins(framed_outer, output_margin_mm=5.0)
+    assert framed_outer[0].placement_debug["anchor_mode"] == "right"
+    assert framed_outer[1].placement_debug["anchor_mode"] == "left"
+    assert framed_outer[0].placement_debug["digit_max_adv_mm"] < 0.0
+
+
+def test_is_folio_in_frame_detects_gray_badge_vs_white_margin():
+    from hokusai_press.nombre_reader import _is_folio_in_frame
+
+    pm = 150.0 / 25.4
+    bh, bw = int(round(20 * pm)), int(round(60 * pm))
+    box = Box(25 * pm, 8 * pm, 30 * pm, 12 * pm)
+
+    # White background around digits -> False
+    white_strip = np.full((bh, bw), 255, dtype=np.uint8)
+    assert _is_folio_in_frame(white_strip, 0, box, pm) is False
+
+    # Gray corner frame / halftone badge around digits -> True
+    gray_strip = np.full((bh, bw), 255, dtype=np.uint8)
+    gray_strip[int(6 * pm):int(14 * pm), int(22 * pm):int(33 * pm)] = 185
+    assert _is_folio_in_frame(gray_strip, 0, box, pm) is True
+
+    # Dark solid badge around digits -> True
+    dark_strip = np.full((bh, bw), 255, dtype=np.uint8)
+    dark_strip[int(6 * pm):int(14 * pm), int(22 * pm):int(33 * pm)] = 60
+    assert _is_folio_in_frame(dark_strip, 0, box, pm) is True

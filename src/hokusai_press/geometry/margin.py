@@ -2395,6 +2395,13 @@ def _normalize_margins_unified(
     med_nb_h: dict[int, float] = {}
     d_fore = 0.0
 
+    iqr_outer_sum = 0.0
+    iqr_center_sum = 0.0
+    has_frame_badge = False
+    frame_frac = 0.0
+    digit_advs: list[dict] = []
+    use_center_anchor = False
+
     if has_folio_consensus:
         mfx0 = float(np.median([0.5 * (x0 + x1) / pw for x0, x1, _, pw, _, _ in folio_obs[0]]))
         mfx1 = float(np.median([0.5 * (x0 + x1) / pw for x0, x1, _, pw, _, _ in folio_obs[1]]))
@@ -2402,14 +2409,16 @@ def _normalize_margins_unified(
         mfy1 = float(np.median([cy / ph for _, _, cy, _, ph, _ in folio_obs[1]]))
         same_band = (mfy0 < 0.16 and mfy1 < 0.16) or (mfy0 > 0.84 and mfy1 > 0.84)
 
+        all_obs = folio_obs[0] + folio_obs[1]
+        frame_count = sum(1 for *_, p in all_obs if getattr(p.margin, "nombre_in_frame", False))
+        frame_frac = frame_count / len(all_obs) if all_obs else 0.0
+        has_frame_badge = (frame_count >= 6 and frame_frac >= 0.40)
+
         if same_band and abs((mfx0 + mfx1) - 1.0) <= 0.14 and abs(mfx0 - mfx1) >= 0.25:
             is_mirror_folio = True
             folio_side[0] = "left" if mfx0 < 0.5 else "right"
             folio_side[1] = "right" if folio_side[0] == "left" else "left"
 
-            iqr_outer_sum = 0.0
-            iqr_center_sum = 0.0
-            digit_diff_ok = True
             for par in (0, 1):
                 sub = folio_obs[par]
                 if is_spread:
@@ -2422,15 +2431,29 @@ def _normalize_margins_unified(
                                 for x0, x1, _, pw, _, _ in sub]
                 iqr_outer_sum += float(np.subtract(*np.percentile(out_vals, [75, 25])))
                 iqr_center_sum += float(np.subtract(*np.percentile(cen_vals, [75, 25])))
-                d2_idx = [i for i, item in enumerate(sub) if item[5].page_number is not None and 10 <= item[5].page_number <= 99]
-                d3_idx = [i for i, item in enumerate(sub) if item[5].page_number is not None and 100 <= item[5].page_number <= 999]
-                if len(d2_idx) >= 5 and len(d3_idx) >= 5:
-                    d23_out = abs(float(np.median([out_vals[i] for i in d2_idx])) - float(np.median([out_vals[i] for i in d3_idx])))
-                    d23_cen = abs(float(np.median([cen_vals[i] for i in d2_idx])) - float(np.median([cen_vals[i] for i in d3_idx])))
-                    if d23_cen >= d23_out:
-                        digit_diff_ok = False
 
-            use_center_anchor = (iqr_center_sum + 0.50 < iqr_outer_sum) and digit_diff_ok
+                by_digits: dict[int, list[int]] = {}
+                for i, item in enumerate(sub):
+                    pn = item[5].page_number
+                    if pn is not None and pn >= 1:
+                        by_digits.setdefault(len(str(pn)), []).append(i)
+                eligible = sorted(d for d, idxs in by_digits.items() if len(idxs) >= 4)
+                for a_idx in range(len(eligible)):
+                    for b_idx in range(a_idx + 1, len(eligible)):
+                        da, db = eligible[a_idx], eligible[b_idx]
+                        ia, ib = by_digits[da], by_digits[db]
+                        d_out = abs(float(np.median([out_vals[i] for i in ia])) - float(np.median([out_vals[i] for i in ib])))
+                        d_cen = abs(float(np.median([cen_vals[i] for i in ia])) - float(np.median([cen_vals[i] for i in ib])))
+                        digit_advs.append({
+                            "par": par, "digits": [da, db],
+                            "d_out_mm": round(d_out, 4),
+                            "d_cen_mm": round(d_cen, 4),
+                            "adv_mm": round(d_out - d_cen, 4),
+                        })
+
+            adv_vals = [d["adv_mm"] for d in digit_advs]
+            digit_center_better = bool(adv_vals) and max(adv_vals) >= 0.50 and min(adv_vals) >= -0.25
+            use_center_anchor = has_frame_badge and digit_center_better
             for par in (0, 1):
                 anchor_mode[par] = "center" if use_center_anchor else folio_side[par]
 
@@ -2545,6 +2568,7 @@ def _normalize_margins_unified(
     f_star = 0.0
     g_star = 0.0
     W_virt = W_type
+    S_book: Optional[float] = None
     if 0 in vbounds_par and 1 in vbounds_par:
         vx0_0, vx1_0 = vbounds_par[0]
         vx0_1, vx1_1 = vbounds_par[1]
@@ -2732,51 +2756,60 @@ def _normalize_margins_unified(
     anchored_uv: dict[int, list[tuple[float, float]]] = {0: [], 1: []}
     unanchored_pages: list = []
 
-    def _place_with_shift(p, u_des: float, v_des: float) -> tuple[float, float]:
+    def _place_with_shift(p, u_des: float, v_des: float, *, has_tf: bool = False) -> tuple[float, float]:
         m = p.margin
         k = 25.4 / p.dpi
         px_per_mm = p.dpi / 25.4
         pw, ph = m.page_w * k, m.page_h * k
-        c = m.content
+        c_full = _protected_box(p, p.dpi)
+        c_prot = c_full
         nb = m.nombre_box
-        px0, py0, px1, py1 = c.x0 * k, c.y0 * k, c.x1 * k, c.y1 * k
-        if m.glyph_box is not None:
-            gb = m.glyph_box
-            px0, py0 = min(px0, gb.x0 * k), min(py0, gb.y0 * k)
-            px1, py1 = max(px1, gb.x1 * k), max(py1, gb.y1 * k)
-        if nb and ((p.page_number is not None and p.page_number_source not in (None, "inferred"))
-                   or getattr(m, "nombre_source", None) in ("folio", "manual")):
-            nx0, ny0, nx1, ny1 = nb.x0 * k, nb.y0 * k, nb.x1 * k, nb.y1 * k
-            px0, py0 = min(px0, nx0), min(py0, ny0)
-            px1, py1 = max(px1, nx1), max(py1, ny1)
-        if m.edge_folio_box is not None:
-            ef = m.edge_folio_box
-            px0, py0 = min(px0, ef.x0 * k), min(py0, ef.y0 * k)
-            px1, py1 = max(px1, ef.x1 * k), max(py1, ef.y1 * k)
+        par = logical_par[p.source.page_index]
+        if nb is not None and has_tf and has_folio_consensus:
+            side = folio_side[par]
+            cx0, cy0, cx1, cy1 = c_full.x0, c_full.y0, c_full.x1, c_full.y1
+            if side == "left":
+                cx0 = max(cx0, nb.x0)
+            elif side == "right":
+                cx1 = min(cx1, nb.x1)
+            if folio_ty[par] > 0.5 * H:
+                cy1 = min(cy1, nb.y1)
+            else:
+                cy0 = max(cy0, nb.y0)
+            c_prot = Box(cx0, cy0, cx1, cy1)
 
-        # Keep at least 1.2mm edge clearance when the original page had >= 1.2mm,
-        # preventing no-clip clamping from pushing marks into the 1.0mm edge band.
-        px0_pad = max(0.0, px0 - min(1.2, max(0.0, px0)))
-        py0_pad = max(0.0, py0 - min(1.2, max(0.0, py0)))
-        px1_pad = min(pw, px1 + min(1.2, max(0.0, pw - px1)))
-        py1_pad = min(ph, py1 + min(1.2, max(0.0, ph - py1)))
+        def _compute_crop(prot_box: Box) -> tuple[float, float, float, float, float, float]:
+            px0, py0, px1, py1 = prot_box.x0 * k, prot_box.y0 * k, prot_box.x1 * k, prot_box.y1 * k
+            # Keep at least 1.2mm edge clearance when the original page had >= 1.2mm,
+            # preventing no-clip clamping from pushing marks into the 1.0mm edge band.
+            px0_pad = max(0.0, px0 - min(1.2, max(0.0, px0)))
+            py0_pad = max(0.0, py0 - min(1.2, max(0.0, py0)))
+            px1_pad = min(pw, px1 + min(1.2, max(0.0, pw - px1)))
+            py1_pad = min(ph, py1 + min(1.2, max(0.0, ph - py1)))
 
-        tw = max(W, px1_pad - px0_pad)
-        th = max(H, py1_pad - py0_pad)
-        u_min_nc = 0.5 * pw - 0.5 * tw - px0_pad
-        u_max_nc = 0.5 * pw + 0.5 * tw - px1_pad
-        v_min_nc = 0.5 * ph - 0.5 * th - py0_pad
-        v_max_nc = 0.5 * ph + 0.5 * th - py1_pad
+            tw = max(W, px1_pad - px0_pad)
+            th = max(H, py1_pad - py0_pad)
+            u_min_nc = 0.5 * pw - 0.5 * tw - px0_pad
+            u_max_nc = 0.5 * pw + 0.5 * tw - px1_pad
+            v_min_nc = 0.5 * ph - 0.5 * th - py0_pad
+            v_max_nc = 0.5 * ph + 0.5 * th - py1_pad
 
-        u = float(np.clip(u_des, -M_lim, M_lim))
-        v = float(np.clip(v_des, -M_lim, M_lim))
-        u = float(np.clip(u, u_min_nc, u_max_nc))
-        v = float(np.clip(v, v_min_nc, v_max_nc))
+            u = float(np.clip(u_des, -M_lim, M_lim))
+            v = float(np.clip(v_des, -M_lim, M_lim))
+            u = float(np.clip(u, u_min_nc, u_max_nc))
+            v = float(np.clip(v, v_min_nc, v_max_nc))
 
-        cx0 = (0.5 * pw - 0.5 * tw - u) * px_per_mm
-        cy0 = (0.5 * ph - 0.5 * th - v) * px_per_mm
+            cx0 = (0.5 * pw - 0.5 * tw - u) * px_per_mm
+            cy0 = (0.5 * ph - 0.5 * th - v) * px_per_mm
+            return u, v, cx0, cy0, tw, th
+
+        u, v, cx0, cy0, tw, th = _compute_crop(c_prot)
         tw_px = tw * px_per_mm
         th_px = th * px_per_mm
+        if c_prot is not c_full and _clips_interior_ocr_text(p, Box(cx0, cy0, cx0 + tw_px, cy0 + th_px), p.dpi):
+            u, v, cx0, cy0, tw, th = _compute_crop(c_full)
+            tw_px = tw * px_per_mm
+            th_px = th * px_per_mm
 
         m.target_w = int(round(W * px_per_mm))
         m.target_h = int(round(H * px_per_mm))
@@ -2788,6 +2821,23 @@ def _normalize_margins_unified(
             p.flags = [f for f in p.flags if f != Flag.CONTENT_SCALED_DOWN]
         return u, v
 
+    folio_layout = (
+        "mirror" if is_mirror_folio
+        else ("center" if is_center_folio else ("single_side" if is_single_side_folio else "none"))
+    )
+    adv_vals = [d["adv_mm"] for d in digit_advs]
+    debug_base = {
+        "folio_layout": folio_layout,
+        "has_frame_badge": has_frame_badge,
+        "frame_frac": round(frame_frac, 4),
+        "digit_advs": digit_advs,
+        "digit_max_adv_mm": round(max(adv_vals), 4) if adv_vals else None,
+        "iqr_outer_sum_mm": round(iqr_outer_sum, 4),
+        "iqr_center_sum_mm": round(iqr_center_sum, 4),
+        "use_mirror": use_mirror,
+        "s_book_mm": round(S_book, 4) if S_book is not None else None,
+    }
+
     for p in have:
         m = p.margin
         if m.fill:
@@ -2796,18 +2846,23 @@ def _normalize_margins_unified(
         k = 25.4 / p.dpi
         pw, ph = m.page_w * k, m.page_h * k
         par = logical_par[p.source.page_index]
+        p.placement_debug = {
+            **debug_base,
+            "logical_parity": par,
+            "anchor_mode": anchor_mode[par],
+        }
         has_tf = bool(m.nombre_box and (
             (p.page_number is not None and p.page_number_source not in (None, "inferred"))
             or getattr(m, "nombre_source", None) in ("folio", "manual")
         ))
 
         if is_sheet_anomaly(pw, ph, has_tf) or getattr(m, "tinted", False):
-            _place_with_shift(p, 0.0, 0.0)
+            _place_with_shift(p, 0.0, 0.0, has_tf=has_tf)
             continue
 
         fd = raw_folio_desire(p)
         if fd is not None and abs(fd[0] - u_sys[par]) <= g_anchor_x[par] and abs(fd[1] - v_sys[par]) <= (14.0 if is_spread else 10.0):
-            u, v = _place_with_shift(p, fd[0], fd[1])
+            u, v = _place_with_shift(p, fd[0], fd[1], has_tf=has_tf)
             anchored_uv[par].append((u, v))
             aligned_ids.add(id(p))
             continue
@@ -2825,7 +2880,7 @@ def _normalize_margins_unified(
                 else:
                     bv = 0.5 * ph - (by - body_ty[par] + 0.5 * H)
                 if abs(bu - u_sys[par]) <= g_anchor_x[par] and abs(bv - v_sys[par]) <= (14.0 if is_spread else 10.0):
-                    u, v = _place_with_shift(p, bu, bv)
+                    u, v = _place_with_shift(p, bu, bv, has_tf=has_tf)
                     anchored_uv[par].append((u, v))
                     aligned_ids.add(id(p))
                     continue

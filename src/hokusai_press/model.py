@@ -167,6 +167,8 @@ class Margin:
     bg_tint_frac: float = 0.0
     # True when the whole sheet has a uniform tinted/halftone/solid background.
     tinted: bool = False
+    # True when the folio digits sit inside a surrounding frame, badge, or halftone box.
+    nombre_in_frame: bool = False
 
 
 @dataclass
@@ -225,6 +227,8 @@ class PageParams:
     review_binarize: Optional[str] = None
     # Physical (one-based) minus printed page number, on CTC-verified pages.
     folio_sequence_shift: Optional[int] = None
+    # Diagnostic summary of placement / anchor_mode selection for pixel verification.
+    placement_debug: Optional[dict] = None
 
     def needs_review(self) -> bool:
         return self.review_status == ReviewStatus.NEEDS_REVIEW
@@ -293,7 +297,7 @@ def _model_fields(fields):
     return {key: value for key, value in fields
             if value is not None or key not in (
                 "source_page_index", "spread_side", "review_shift", "review_binarize",
-                "folio_sequence_shift")}
+                "folio_sequence_shift", "placement_debug")}
 
 
 def _enc(obj):
@@ -348,6 +352,7 @@ def _decode_page(d) -> PageParams:
             fill=margin.get("fill", False),
             bg_tint_frac=float(margin.get("bg_tint_frac", 0.0) or 0.0),
             tinted=bool(margin.get("tinted", False)),
+            nombre_in_frame=bool(margin.get("nombre_in_frame", False)),
         ),
         regions=[_decode_region(r) for r in d.get("regions", [])],
         page_kind=PageKind(d.get("page_kind", "auto")),
@@ -364,6 +369,7 @@ def _decode_page(d) -> PageParams:
         review_shift=tuple(d["review_shift"]) if d.get("review_shift") else None,
         review_binarize=d.get("review_binarize"),
         folio_sequence_shift=d.get("folio_sequence_shift"),
+        placement_debug=d.get("placement_debug"),
     )
 
 
