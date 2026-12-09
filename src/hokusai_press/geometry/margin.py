@@ -2581,10 +2581,32 @@ def _normalize_margins_unified(pages, have, output_margin_mm: float = 5.0) -> se
         return u, v
 
     folio_desires_by_par: dict[int, list[tuple[float, float]]] = {0: [], 1: []}
+    folio_body_x_out: dict[int, list[float]] = {0: [], 1: []}
+    folio_body_y_out: dict[int, list[float]] = {0: [], 1: []}
     for p in have:
         fd = raw_folio_desire(p)
         if fd is not None:
-            folio_desires_by_par[logical_par[p.source.page_index]].append(fd)
+            par = logical_par[p.source.page_index]
+            folio_desires_by_par[par].append(fd)
+            if id(p) in bodies and bodies[id(p)][0] == main_dir:
+                b = bodies[id(p)][1]
+                k = 25.4 / p.dpi
+                long_span = (b.width if main_dir == "h" else b.height) * k
+                ref_span = W_type if main_dir == "h" else H_type
+                if long_span >= 0.85 * ref_span and (not use_bottom_y or b.height * k >= 0.85 * H_type):
+                    pw, ph = p.margin.page_w * k, p.margin.page_h * k
+                    bx = (b.x1 if main_dir == "v" else b.x0) * k
+                    by = (b.y1 if use_bottom_y else b.y0) * k
+                    folio_body_x_out[par].append(bx - (0.5 * pw - 0.5 * W - fd[0]))
+                    folio_body_y_out[par].append(by - (0.5 * ph - 0.5 * H - fd[1]))
+
+    # Calibrate body targets to match folio-aligned pages so un-folioed body pages
+    # (e.g. page_number_source='inferred') never jump relative to folio-aligned pages.
+    for par in (0, 1):
+        if len(folio_body_x_out[par]) >= 4:
+            body_tx[par] = float(np.median(folio_body_x_out[par]))
+        if len(folio_body_y_out[par]) >= 4:
+            body_ty[par] = float(np.median(folio_body_y_out[par]))
 
     u_sys: dict[int, float] = {}
     v_sys: dict[int, float] = {}
@@ -2639,7 +2661,10 @@ def _normalize_margins_unified(pages, have, output_margin_mm: float = 5.0) -> se
                     bx = (b.x1 if main_dir == "v" else b.x0) * k
                     by = (b.y1 if use_bottom_y else b.y0) * k
                     bu = 0.5 * pw - (bx - body_tx[par] + 0.5 * W)
-                    bv = 0.5 * ph - (by - body_ty[par] + 0.5 * H)
+                    if use_bottom_y and b.height * k < 0.85 * H_type:
+                        bv = v_sys[par]
+                    else:
+                        bv = 0.5 * ph - (by - body_ty[par] + 0.5 * H)
                     if abs(bu - u_sys[par]) <= g_anchor_x[par] and abs(bv - v_sys[par]) <= (14.0 if is_spread else 10.0):
                         u_des, v_des, mode = bu, bv, "body"
                         aligned_ids.add(id(p))
