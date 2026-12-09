@@ -610,10 +610,10 @@ ISOLATED_FRAC = 0.02          # ... and garbage when nothing else is within this
 def _marginal_text_rows(stats: np.ndarray, w: int, h: int, top: float, bottom: float) -> list[Box]:
     """Find short horizontal runs of glyphs in the outer top or bottom band."""
     x, y, cw, ch, area = stats[1:].T
-    edges = ((y + ch <= top) & (y < 0.06 * h)) | ((y >= bottom) & (y + ch > 0.94 * h))
+    edges = ((y + ch <= top) & (y < 0.12 * h)) | ((y >= bottom) & (y + ch > 0.88 * h))
     valid = ((x > 0) & (x + cw < w) & (y > 0) & (y + ch < h)
-             & (ch >= 0.003 * h) & (ch <= 0.025 * h)
-             & (cw >= 0.18 * ch) & (cw <= 2.4 * ch) & (area >= 0.14 * cw * ch) & edges)
+             & (ch >= 0.003 * h) & (ch <= 0.035 * h)
+             & (cw >= 0.18 * ch) & (cw <= 4.5 * ch) & (area >= 0.14 * cw * ch) & edges)
     glyphs = [tuple(map(int, row)) for row in np.column_stack((x, y, x + cw, y + ch))[valid]]
     rows = []
     while glyphs:
@@ -626,7 +626,7 @@ def _marginal_text_rows(stats: np.ndarray, w: int, h: int, top: float, bottom: f
         breaks = [i for i in range(1, len(line)) if line[i][0] - line[i - 1][2] > 4 * height]
         starts, ends = [0, *breaks], [*breaks, len(line)]
         for start, end in zip(starts, ends):
-            if end - start >= 5:
+            if end - start >= 3:
                 run = line[start:end]
                 rows.append(Box(run[0][0], min(t[1] for t in run),
                                 max(t[2] for t in run), max(t[3] for t in run)))

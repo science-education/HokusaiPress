@@ -311,6 +311,10 @@ def render_page_image(
             pad_ef = 0.6 * ef.height
             fb = Box(min(fb.x0, ef.x0 - pad_ef), min(fb.y0, ef.y0 - pad_ef),
                      max(fb.x1, ef.x1 + pad_ef), max(fb.y1, ef.y1 + pad_ef))
+        for r in params.regions:
+            if r.layout_label in ("running_head", "page_number"):
+                fb = Box(min(fb.x0, r.box.x0), min(fb.y0, r.box.y0),
+                         max(fb.x1, r.box.x1), max(fb.y1, r.box.y1))
         b = _map_box(fb, box_M)
         x0 = max(0, min(ow, int(round(b.x0))))
         y0 = max(0, min(oh, int(round(b.y0))))

@@ -453,3 +453,54 @@ def test_deskewed_6deg_photo_region_and_margin_fill_align(tmp_path, monkeypatch)
         _, photo_iou = _box_metrics(warped_photo_box, _bounds(colored_mask))
         assert photo_iou >= 0.8
 
+
+def test_margin_fill_keeps_short_heading_and_outer_running_head():
+    """Margin fill must not whiten short headings (< 5 glyphs, > 6% from edge)
+    or OCR-labeled running heads that lie outside m.content."""
+    h, w = 1400, 1000
+    img = np.full((h, w, 3), 255, dtype=np.uint8)
+    # Body inside content
+    img[220:1200, 180:820] = 20
+    # Short 3-glyph heading at y=115..139 (~8.2% from top edge, outside content)
+    for x in (700, 740, 780):
+        img[115:139, x:x + 20] = 20
+    # OCR-labeled running_head at y=55..75 (outside content)
+    img[55:75, 160:320] = 20
+
+    params = _params(Box(150.0, 200.0, 850.0, 1250.0), dpi=300)
+    params.margin.crop = Box(0.0, 0.0, float(w), float(h))
+    params.margin.target_w = w
+    params.margin.target_h = h
+    params.regions = [
+        Region(
+            kind=RegionKind.TEXT,
+            box=Box(160.0, 55.0, 320.0, 75.0),
+            layout_label="running_head",
+            ocr_text="学習評価のための資料",
+        )
+    ]
+    settings = RenderSettings(target_dpi=300, margin_mode="normalize")
+    out, _, _, _ = render_page_image(img, params, settings)
+    assert int((out[115:139, 700:800, 0] < 100).sum()) > 1000
+    assert int((out[55:75, 160:320, 0] < 100).sum()) > 1000
+
+
+def test_margin_fill_keeps_merged_glyph_running_head():
+    """Margin fill must preserve running heads even when adjacent glyphs merge
+    horizontally (e.g. at 150 DPI preview resolution)."""
+    h, w = 1233, 835
+    img = np.full((h, w, 3), 255, dtype=np.uint8)
+    img[180:1100, 120:720] = 20
+    # 3 horizontally wide merged glyph blocks (ch=14, cw=42 -> cw/ch=3.0)
+    for x in (110, 165, 220):
+        img[25:39, x:x + 42] = 20
+
+    params = _params(Box(100.0, 150.0, 750.0, 1150.0), dpi=150)
+    params.margin.crop = Box(0.0, 0.0, float(w), float(h))
+    params.margin.target_w = w
+    params.margin.target_h = h
+    settings = RenderSettings(target_dpi=150, margin_mode="normalize")
+    out, _, _, _ = render_page_image(img, params, settings)
+    assert int((out[25:39, 110:262, 0] < 100).sum()) > 1000
+
+
