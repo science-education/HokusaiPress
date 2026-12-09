@@ -2637,6 +2637,46 @@ def _normalize_margins_unified(
             g_star = g_orig
             delta_center = 0.0
 
+    # Clamp centering shift so that at least 75% of folio pages stay within
+    # full-content no-clip bounds and don't split between clamped and unclamped.
+    if not use_mirror and has_folio_consensus and is_mirror_folio and abs(delta_center) > 1e-6:
+        dc_mins: list[float] = []
+        dc_maxs: list[float] = []
+        for par in (0, 1):
+            am = anchor_mode[par]
+            tx_orig = folio_tx[par]
+            is_left = folio_side[par] == "left"
+            for x0, x1, _, pw, ph, p in folio_obs[par]:
+                k = 25.4 / p.dpi
+                c_full = _protected_box(p, p.dpi)
+                if p.margin.content is not None:
+                    c_full = Box(
+                        min(c_full.x0, p.margin.content.x0),
+                        min(c_full.y0, p.margin.content.y0),
+                        max(c_full.x1, p.margin.content.x1),
+                        max(c_full.y1, p.margin.content.y1),
+                    )
+                px0 = c_full.x0 * k
+                px1 = c_full.x1 * k
+                px0_pad = max(0.0, px0 - min(1.2, max(0.0, px0)))
+                px1_pad = min(pw, px1 + min(1.2, max(0.0, pw - px1)))
+                tw_p = max(W, px1_pad - px0_pad)
+                u_min_nc = 0.5 * pw - 0.5 * tw_p - px0_pad
+                u_max_nc = 0.5 * pw + 0.5 * tw_p - px1_pad
+                cur_x = 0.5 * (x0 + x1) if am == "center" else (x0 if am == "left" else x1)
+                u_base = 0.5 * pw - (cur_x - tx_orig + 0.5 * W)
+                if is_left:
+                    dc_mins.append(u_min_nc - u_base)
+                    dc_maxs.append(u_max_nc - u_base)
+                else:
+                    dc_mins.append(u_base - u_max_nc)
+                    dc_maxs.append(u_base - u_min_nc)
+        if dc_mins:
+            if delta_center < 0.0:
+                delta_center = min(0.0, max(delta_center, float(np.percentile(dc_mins, 75))))
+            else:
+                delta_center = max(0.0, min(delta_center, float(np.percentile(dc_maxs, 25))))
+
     # Shift folio target by delta_center when centering (S <= 8mm)
     if not use_mirror and has_folio_consensus and is_mirror_folio and abs(delta_center) > 1e-6:
         d_fore_eff = max(4.0, d_fore + delta_center)
@@ -2885,9 +2925,21 @@ def _normalize_margins_unified(
         if len(dxs) >= 6:
             dx_arr = np.asarray(dxs)
             dy_arr = np.asarray(dys)
-            mad_dx = float(np.median(np.abs(dx_arr - np.median(dx_arr))))
-            mad_dy = float(np.median(np.abs(dy_arr - np.median(dy_arr))))
-            if mad_dx <= 1.2 and mad_dy <= 1.2:
+            dx_med = float(np.median(dx_arr))
+            dy_med = float(np.median(dy_arr))
+            mad_dx = float(np.median(np.abs(dx_arr - dx_med)))
+            mad_dy = float(np.median(np.abs(dy_arr - dy_med)))
+            iqr_dx = float(np.percentile(dx_arr, 75) - np.percentile(dx_arr, 25))
+            iqr_dy = float(np.percentile(dy_arr, 75) - np.percentile(dy_arr, 25))
+            p90_dx = float(np.percentile(np.abs(dx_arr - dx_med), 90))
+            p90_dy = float(np.percentile(np.abs(dy_arr - dy_med), 90))
+            tws_arr = np.array([x1 - x0 for x0, x1, *_ in f_obs])
+            tw_med = float(np.median(tws_arr))
+            tw_iqr = float(np.percentile(tws_arr, 75) - np.percentile(tws_arr, 25))
+            if (mad_dx <= 1.2 and mad_dy <= 1.2
+                    and iqr_dx <= 1.5 and iqr_dy <= 1.5
+                    and p90_dx <= 1.8 and p90_dy <= 1.8
+                    and tw_iqr <= max(0.5, 0.5 * tw_med)):
                 txs = np.array([
                     0.5 * (x0 + x1) if am == "center" else (x0 if am == "left" else x1)
                     for x0, x1, *_ in f_obs

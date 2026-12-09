@@ -1154,3 +1154,67 @@ def test_no_page_number_book_with_consistent_folio_offset_aligns_by_folio():
         for p in pages if p.source.page_index % 2 == 1
     ]
     assert max(odd_nb_x0) - min(odd_nb_x0) < 0.2
+
+
+def test_no_page_number_book_with_erratic_outliers_falls_back_to_body():
+    """When page_number=None and nombre_source='folio' has >10% erratic outliers
+    relative to the body (e.g. mixed 1-digit/2-digit or heading detections),
+    it must NOT enable folio alignment and must fall back to body alignment."""
+    pages: list[PageParams] = []
+    for i in range(20):
+        # Odd pages: 2 out of 10 (20%) have nombre_box shifted by +4.5mm relative to body
+        err_dx = 4.5 if (i % 2 == 1 and i in (3, 13)) else 0.0
+        p = _make_yokogaki_book_page(
+            i,
+            nb_outer_x_mm=(125.0 if i % 2 == 0 else 15.0 + err_dx),
+            nb_y_mm=192.0,
+            nb_w_mm=3.2,
+            nb_h_mm=2.0,
+            page_number=None,
+            nombre_source="folio",
+        )
+        p.page_number_source = None
+        pages.append(p)
+
+    normalize_margins(pages, output_margin_mm=5.0)
+
+    odd_body_r = [
+        _to_mm(p.regions[-1].box.x1 - p.margin.crop.x0)
+        for p in pages if p.source.page_index % 2 == 1
+    ]
+    assert max(odd_body_r) - min(odd_body_r) < 0.2
+
+
+def test_centering_shift_clamped_by_no_clip_prevents_folio_split():
+    """When centering (S_book <= 8mm) would push >=25% of pages past their
+    full-content no-clip bounds, delta_center is clamped so folios stay aligned
+    instead of splitting between c_prot-aligned and c_full-clamped pages."""
+    pages: list[PageParams] = []
+    for i in range(20):
+        # Asymmetric outer/gutter margins (S_book ~ 4mm):
+        # content sits from 2.0mm..120.0mm on even, 20.0mm..138.0mm on odd (page_w=140mm).
+        # Centering wants ~9mm outward shift, which hits no-clip at ~2mm.
+        if i % 2 == 0:
+            p = _make_yokogaki_book_page(
+                i, nb_outer_x_mm=125.0, nb_y_mm=192.0, nb_w_mm=3.2, nb_h_mm=2.0,
+                page_number=10 + i, extra_content_x1_mm=(138.0 if i < 12 else None),
+            )
+        else:
+            p = _make_yokogaki_book_page(
+                i, nb_outer_x_mm=15.0, nb_y_mm=192.0, nb_w_mm=3.2, nb_h_mm=2.0,
+                page_number=10 + i,
+            )
+            # Shift odd body closer to left edge on 60% of odd pages
+            if i < 12:
+                p.regions[0].box = Box(_mm(2.0), p.regions[0].box.y0, p.regions[0].box.x1, p.regions[0].box.y1)
+                p.margin.content = Box(_mm(2.0), p.margin.content.y0, p.margin.content.x1, p.margin.content.y1)
+        p.page_number_source = "folio"
+        pages.append(p)
+
+    normalize_margins(pages, output_margin_mm=5.0)
+
+    odd_nb_x0 = [
+        _to_mm(p.margin.nombre_box.x0 - p.margin.crop.x0)
+        for p in pages if p.source.page_index % 2 == 1
+    ]
+    assert max(odd_nb_x0) - min(odd_nb_x0) < 0.5
