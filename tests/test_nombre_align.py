@@ -1218,3 +1218,36 @@ def test_centering_shift_clamped_by_no_clip_prevents_folio_split():
         for p in pages if p.source.page_index % 2 == 1
     ]
     assert max(odd_nb_x0) - min(odd_nb_x0) < 0.5
+
+
+def test_inferred_page_number_with_folio_source_excluded_from_folio_consensus():
+    """Pages with page_number_source='inferred' must not enter folio_obs even
+    when nombre_source='folio', so false-positive bottom-line detections cannot
+    hijack folio_ty away from true OCR-confirmed folios."""
+    pages: list[PageParams] = []
+    for i in range(30):
+        # Odd pages: first 6 are true folios at y=192mm, remaining 9 are inferred
+        # with a bogus folio box 15mm higher (y=177mm) and shorter body height.
+        is_odd = (i % 2 == 1)
+        is_true_folio = (not is_odd) or (i < 12)
+        nb_y = 192.0 if is_true_folio else 177.0
+        p = _make_yokogaki_book_page(
+            i,
+            nb_outer_x_mm=(125.0 if i % 2 == 0 else 15.0),
+            nb_y_mm=nb_y,
+            nb_w_mm=3.2,
+            nb_h_mm=2.0,
+            page_number=10 + i,
+            nombre_source="folio",
+        )
+        p.page_number_source = "folio" if is_true_folio else "inferred"
+        pages.append(p)
+
+    normalize_margins(pages, output_margin_mm=5.0)
+
+    true_odd_cy = [
+        _to_mm(0.5 * (p.margin.nombre_box.y0 + p.margin.nombre_box.y1) - p.margin.crop.y0)
+        for p in pages if p.source.page_index % 2 == 1 and p.page_number_source == "folio"
+    ]
+    assert len(true_odd_cy) == 6
+    assert max(true_odd_cy) - min(true_odd_cy) < 0.2

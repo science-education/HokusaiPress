@@ -2412,7 +2412,10 @@ def _normalize_margins_unified(
         if p.page_number_source == "folio_roman":
             continue
         trusted_num = (p.page_number is not None and p.page_number_source not in (None, "inferred"))
-        trusted_src = (getattr(m, "nombre_source", None) in ("folio", "manual"))
+        nb_src = getattr(m, "nombre_source", None)
+        trusted_src = (nb_src == "manual") or (
+            nb_src == "folio" and p.page_number_source != "inferred"
+        )
         if nb and (trusted_num or trusted_src):
             k = 25.4 / p.dpi
             pw, ph = m.page_w * k, m.page_h * k
