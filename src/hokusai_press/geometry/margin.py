@@ -2686,6 +2686,20 @@ def _normalize_margins_unified(
         for par in (0, 1):
             folio_tx[par] = d_fore_eff if folio_side[par] == "left" else (W - d_fore_eff)
 
+    # A centred folio is centred on the type area, not on the paper: the
+    # original keeps the type area toward the gutter, so its offset from the
+    # paper centre swaps sign between the two faces of a sheet. When the
+    # virtual frame is centred, place the folio by its offset from that frame.
+    if (not use_mirror and has_folio_consensus and is_center_folio
+            and 0 in vbounds_par and 1 in vbounds_par):
+        offs = {}
+        for par in (0, 1):
+            vc = 0.5 * (vbounds_par[par][0] + vbounds_par[par][1])
+            offs[par] = float(np.median([0.5 * (x0 + x1) - vc for x0, x1, *_ in folio_obs[par]]))
+        if abs(offs[0] - offs[1]) <= 0.015 * W:
+            offs = {0: 0.5 * (offs[0] + offs[1]), 1: 0.5 * (offs[0] + offs[1])}
+        folio_tx = {par: 0.5 * W + offs[par] for par in (0, 1)}
+
     # Minimal canvas widening for outer-protruding folios/headers (only when centering, not S > 8mm)
     if has_folio_consensus and not is_spread and not use_mirror:
         req_ws = []
