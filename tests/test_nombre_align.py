@@ -1251,3 +1251,24 @@ def test_inferred_page_number_with_folio_source_excluded_from_folio_consensus():
     ]
     assert len(true_odd_cy) == 6
     assert max(true_odd_cy) - min(true_odd_cy) < 0.2
+
+
+def test_trim_bleed_only_gives_up_ink_at_the_paper_edge():
+    from hokusai_press.geometry.margin import _trim_bleed
+    from hokusai_press.model import Region, RegionKind
+
+    page = _make_yokogaki_book_page(0, nb_outer_x_mm=125.0, nb_y_mm=192.0, page_number=10)
+    m = page.margin
+    text = Box(_mm(20.0), _mm(30.0), _mm(120.0), _mm(180.0))
+    page.regions = [Region(box=text, kind=RegionKind.TEXT)]
+    # A decoration printed off the top edge gives up to 3 mm, never past text.
+    bled = Box(_mm(20.0), _mm(0.3), _mm(120.0), _mm(180.0))
+    assert abs(_trim_bleed(page, 300.0, bled).y0 - _mm(3.3)) < 1e-6
+    near_text = Box(_mm(20.0), _mm(1.0), _mm(120.0), _mm(180.0))
+    page.regions = [Region(box=Box(_mm(20.0), _mm(3.5), _mm(120.0), _mm(180.0)), kind=RegionKind.TEXT)]
+    assert abs(_trim_bleed(page, 300.0, near_text).y0 - _mm(3.5)) < 1e-6
+    # A mark that stops short of the edge is content and is kept whole.
+    page.regions = [Region(box=text, kind=RegionKind.TEXT)]
+    inside = Box(_mm(20.0), _mm(2.0), _mm(120.0), _mm(180.0))
+    assert _trim_bleed(page, 300.0, inside).y0 == inside.y0
+    assert m.page_h > 0

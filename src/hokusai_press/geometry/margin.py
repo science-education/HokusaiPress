@@ -867,16 +867,24 @@ TINTED_DARK_DELTA = 10.0
 TINTED_DARK_FRAC_MIN = 0.90
 TINTED_FLAT_TOL = 12.0
 TINTED_FLAT_SD_MAX = 10.0
+# A tinted sheet is tinted out to its edges; a shaded panel inside the type
+# area leaves white margins. The band between these fractions of each side
+# (inside the sheet, clear of the very edge) must be dark on most sides.
+TINTED_EDGE_BAND_FRAC = (0.02, 0.06)
+TINTED_EDGE_DARK_SIDES = 3
 
 
-def compute_page_tint_stats(image_bgr: np.ndarray) -> tuple[float, float, np.ndarray]:
-    """Return (median_level, flatness_sd, tile_medians) inside the sheet margins.
+def compute_page_tint_stats(image_bgr: np.ndarray) -> tuple[float, float, np.ndarray, tuple[float, ...]]:
+    """Return (median_level, flatness_sd, tile_medians, edge_levels) of the sheet.
 
     Blurs with a 15px box filter to average out halftone dots, then takes
     medians over 32x32 non-overlapping tiles inside the outer 6% trim.
+    edge_levels are the blurred medians of the left, right, top and bottom
+    bands at TINTED_EDGE_BAND_FRAC of the sheet.
     """
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY) if image_bgr.ndim == 3 else image_bgr
     h, w = gray.shape[:2]
+    edge = _edge_band_levels(gray)
     y0, y1 = int(h * TINTED_EDGE_TRIM_FRAC), int(h * (1.0 - TINTED_EDGE_TRIM_FRAC))
     x0, x1 = int(w * TINTED_EDGE_TRIM_FRAC), int(w * (1.0 - TINTED_EDGE_TRIM_FRAC))
     core = gray[y0:y1, x0:x1] if (y1 > y0 and x1 > x0) else gray
@@ -886,7 +894,7 @@ def compute_page_tint_stats(image_bgr: np.ndarray) -> tuple[float, float, np.nda
     nx = blurred.shape[1] // t
     if ny <= 0 or nx <= 0:
         lvl = float(np.median(blurred)) if blurred.size else 255.0
-        return lvl, 0.0, np.empty(0, dtype=np.float32)
+        return lvl, 0.0, np.empty(0, dtype=np.float32), edge
     tiles = (
         blurred[:ny * t, :nx * t]
         .reshape(ny, t, nx, t)
@@ -897,7 +905,17 @@ def compute_page_tint_stats(image_bgr: np.ndarray) -> tuple[float, float, np.nda
     lvl = float(np.median(tm))
     near = tm[np.abs(tm - lvl) <= TINTED_FLAT_TOL]
     flat_sd = float(np.std(near)) if near.size else 0.0
-    return lvl, flat_sd, tm
+    return lvl, flat_sd, tm, edge
+
+
+def _edge_band_levels(gray: np.ndarray) -> tuple[float, ...]:
+    """Blurred median levels of the left, right, top and bottom edge bands."""
+    h, w = gray.shape[:2]
+    a, b = TINTED_EDGE_BAND_FRAC
+    xa, xb, ya, yb = int(w * a), max(int(w * a) + 1, int(w * b)), int(h * a), max(int(h * a) + 1, int(h * b))
+    blurred = cv2.blur(gray, (TINTED_BLUR_PX, TINTED_BLUR_PX))
+    bands = (blurred[:, xa:xb], blurred[:, w - xb:w - xa], blurred[ya:yb, :], blurred[h - yb:h - ya, :])
+    return tuple(float(np.median(band)) if band.size else 255.0 for band in bands)
 
 
 def detect_tinted_pages(
@@ -908,8 +926,8 @@ def detect_tinted_pages(
     from collections import Counter
 
     non_blank_lvls = [
-        lvl for p, (lvl, _, tm) in zip(pages, tile_stats)
-        if not p.blank and tm.size > 0
+        st[0] for p, st in zip(pages, tile_stats)
+        if not p.blank and st[2].size > 0
     ]
     book_lvl = float(np.median(non_blank_lvls)) if non_blank_lvls else 255.0
 
@@ -926,15 +944,21 @@ def detect_tinted_pages(
     )
 
     out: list[bool] = []
-    for p, (lvl, flat_sd, tm) in zip(pages, tile_stats):
+    for p, stats in zip(pages, tile_stats):
+        lvl, flat_sd, tm = stats[:3]
         if p.blank or tm.size == 0:
             out.append(False)
             continue
         dark_frac = float((tm < book_lvl - TINTED_DARK_DELTA).mean())
+        edge_dark = (
+            sum(e <= book_lvl - TINTED_DARK_DELTA for e in stats[3]) >= TINTED_EDGE_DARK_SIDES
+            if len(stats) > 3 else True
+        )
         is_tinted = (
             lvl <= book_lvl - TINTED_DARK_DELTA
             and dark_frac >= TINTED_DARK_FRAC_MIN
             and flat_sd <= TINTED_FLAT_SD_MAX
+            and edge_dark
         )
         if not is_tinted and getattr(p, "source", None) and p.source.spread_side:
             s_idx = p.source.source_page_index
@@ -1416,6 +1440,12 @@ def normalize_margins_pass1(pages, output_margin_mm: float = 5.0) -> dict:
 
 
 NOMBRE_BLEED_MM = 3.0   # regions this close to the page image edge are bleed decoration
+# Ink printed off the paper edge (tint bands, chapter-opener art, edge rules)
+# may lose this much to keep the page aligned; text never does. Ink counts
+# as printed off the edge when it comes within BLEED_EDGE_MM of it -- the
+# same edge band the no-clip clamp keeps clear; a mark further in is content.
+BLEED_TRIM_MM = 3.0
+BLEED_EDGE_MM = 1.2
 
 
 def glyph_components(image: np.ndarray, deskew: Deskew, dpi: float) -> list[Box]:
@@ -1896,6 +1926,46 @@ def _protected_box(p, dpi: float, type_box: Box | None = None) -> Box:
         min(b.x0 for b in boxes), min(b.y0 for b in boxes),
         max(b.x1 for b in boxes), max(b.y1 for b in boxes),
     )
+
+
+def _text_core_box(p, dpi: float) -> Box | None:
+    """Interior OCR regions and the folio: what trimming may never reach."""
+    m = p.margin
+    bleed = _mm_to_px(NOMBRE_BLEED_MM, dpi)
+    pw, ph = m.page_w, m.page_h
+    boxes = [r.box for r in p.regions or []
+             if not (pw and ph and (r.box.x0 < bleed or r.box.y0 < bleed
+                                    or r.box.x1 > pw - bleed or r.box.y1 > ph - bleed))]
+    boxes += [b for b in (m.nombre_box, m.edge_folio_box) if b is not None]
+    if not boxes:
+        return None
+    return Box(min(b.x0 for b in boxes), min(b.y0 for b in boxes),
+               max(b.x1 for b in boxes), max(b.y1 for b in boxes))
+
+
+def _trim_bleed(p, dpi: float, box: Box) -> Box:
+    """Let a protected box give up to BLEED_TRIM_MM on each side that reaches
+    the paper edge (ink printed to bleed), never past the text core.
+
+    A side that stops inside the margin -- a framed figure or table -- is kept
+    whole: that is real content, not bleed.
+    """
+    m = p.margin
+    core = _text_core_box(p, dpi)
+    if core is None or not (m.page_w and m.page_h):
+        return box
+    edge = _mm_to_px(BLEED_EDGE_MM, dpi)
+    trim = _mm_to_px(BLEED_TRIM_MM, dpi)
+    x0, y0, x1, y1 = box.x0, box.y0, box.x1, box.y1
+    if x0 < edge:
+        x0 = max(x0, min(core.x0, x0 + trim))
+    if y0 < edge:
+        y0 = max(y0, min(core.y0, y0 + trim))
+    if x1 > m.page_w - edge:
+        x1 = min(x1, max(core.x1, x1 - trim))
+    if y1 > m.page_h - edge:
+        y1 = min(y1, max(core.y1, y1 - trim))
+    return Box(x0, y0, x1, y1)
 
 
 def _refine_margins_with_nombre(pages, pass1: dict) -> NombreAlignReport:
@@ -2659,6 +2729,7 @@ def _normalize_margins_unified(
                         max(c_full.x1, p.margin.content.x1),
                         max(c_full.y1, p.margin.content.y1),
                     )
+                c_full = _trim_bleed(p, p.dpi, c_full)
                 px0 = c_full.x0 * k
                 px1 = c_full.x1 * k
                 px0_pad = max(0.0, px0 - min(1.2, max(0.0, px0)))
@@ -3021,6 +3092,7 @@ def _normalize_margins_unified(
                 max(c_full.x1, m.content.x1),
                 max(c_full.y1, m.content.y1),
             )
+        c_full = _trim_bleed(p, p.dpi, c_full)
         c_prot = c_full
         nb = m.nombre_box
         par = logical_par[p.source.page_index]
