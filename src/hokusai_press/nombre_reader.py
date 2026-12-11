@@ -314,12 +314,73 @@ def _image_to_tensor(image: np.ndarray, method: str | None, *,
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     else:
         gray = image
-    if method:
+    if method == "badge":
+        inside = _badge_interior(gray)
+        gray = inside if inside is not None else gray
+    elif method:
         gray = _binarize(gray, method, page_label=page_label)
     im = _normalize_image(gray)
     arr = im.astype(np.float32) / 255.0
     arr = (arr - 0.5) / 0.5
     return arr[None, None, :, :]
+
+
+def _badge_interior(gray: np.ndarray) -> np.ndarray | None:
+    """Return a folio printed light on a dark filled shape as dark-on-white.
+
+    Some books print the folio in a dark disc or tab. The shape is kept
+    and inverted, and everything outside it becomes paper, so the digits
+    read like ordinary ink. Returns None when the crop has no such shape.
+    """
+    if gray.ndim == 3:
+        gray = cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape
+    if h < 6 or w < 6:
+        return None
+    thr, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    dark = (gray < thr).astype(np.uint8)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(dark, connectivity=8)
+    if n < 2:
+        return None
+    k = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    x, y, cw, ch, area = (int(v) for v in stats[k])
+    if area < 0.15 * h * w or not (0.5 <= cw / ch <= 2.0):
+        return None
+    contours, _ = cv2.findContours((labels == k).astype(np.uint8), cv2.RETR_EXTERNAL,
+                                   cv2.CHAIN_APPROX_SIMPLE)
+    filled = np.zeros_like(dark)
+    cv2.drawContours(filled, contours, -1, 1, thickness=cv2.FILLED)
+    shape_area = int(filled.sum())
+    hull = cv2.convexHull(np.vstack(contours))
+    if shape_area < 0.85 * cv2.contourArea(hull):
+        return None
+    # A dark shape around light marks: mostly ink, with real holes inside.
+    holes = (filled > 0) & (labels != k)
+    if not (0.01 * shape_area <= int(holes.sum()) <= 0.25 * shape_area):
+        return None
+    # Map the shape's own tone to paper and its light marks to ink.
+    shade = float(np.median(gray[labels == k]))
+    light = float(np.percentile(gray[holes], 90)) if holes.any() else 255.0
+    span = max(20.0, light - shade)
+    level = np.clip((gray.astype(np.float32) - shade) / span, 0.0, 1.0)
+    level[level < 0.25] = 0.0  # screen dots in the shape
+    # Drop the anti-aliased rim so it does not read as a ring of ink.
+    rim = max(1, round(min(cw, ch) * 0.06))
+    core = cv2.erode(filled, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rim + 1, 2 * rim + 1)))
+    out = np.full_like(gray, 255)
+    inside = core > 0
+    out[inside] = np.round(255.0 * (1.0 - level[inside])).astype(np.uint8)
+    # A light speck in the shape is neither digit-sized nor digit-tall;
+    # left in, it stretches the recognizer's tight crop.
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((out < 220).astype(np.uint8), connectivity=8)
+    if n > 2:
+        big_area = stats[1:, cv2.CC_STAT_AREA].max()
+        big_h = stats[1:, cv2.CC_STAT_HEIGHT].max()
+        for j in range(1, n):
+            if (stats[j, cv2.CC_STAT_AREA] < 0.1 * big_area
+                    and stats[j, cv2.CC_STAT_HEIGHT] < 0.3 * big_h):
+                out[labels == j] = 255
+    return out
 
 
 def _normalize_image(gray: np.ndarray) -> np.ndarray:
@@ -517,6 +578,12 @@ def _sauvola(gray: np.ndarray) -> np.ndarray:
 # =============================================================================
 GUIDED_WORK_DPI = 150
 GUIDED_PX_PER_MM = GUIDED_WORK_DPI / 25.4
+# A book whose run cannot be established at the work resolution is read
+# once more from finer pixels. There a halftone screen (dotted ornaments
+# flanking a folio) breaks into dots thinner than any printed stroke, so an
+# opening of this width removes it while the digits survive.
+GUIDED_FALLBACK_DPI = 300
+GUIDED_SCREEN_OPEN_MM = 0.25
 GUIDED_MIN_MATCH_PAGES = 5
 GUIDED_SEQ_CONF_FLOOR = 0.45
 
@@ -600,12 +667,27 @@ def _strip_rule_components(
     return cleaned
 
 
+def _suppress_screen(gray: np.ndarray, px_per_mm: float, open_mm: float) -> np.ndarray:
+    """Whiten halftone screens, keeping strokes thicker than open_mm.
+
+    A grayscale closing lifts every dark mark thinner than the kernel toward
+    its surroundings: a screen turns pale while strokes stay dark. The
+    original pixels are kept only where the closed image is still ink.
+    """
+    k = max(2, int(round(open_mm * px_per_mm)))
+    closed = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8))
+    cleaned = gray.copy()
+    cleaned[closed > min(ink_threshold(closed), 200)] = 255
+    return cleaned
+
+
 def _detect_band_tokens(
     gray_band: np.ndarray,
     y_offset: int,
     px_per_mm: float = GUIDED_PX_PER_MM,
     *,
     page_label: str = "",
+    screen_open_mm: float = 0.0,
 ) -> list[tuple[float, float, float, float]]:
     """Extract candidate folio token boxes (x0, y0, x1, y1) in WORK_DPI output coords.
 
@@ -618,6 +700,15 @@ def _detect_band_tokens(
     bh, bw = gray_band.shape
     if bh < 4 or bw < 4:
         return []
+    if screen_open_mm > 0:
+        # Also search a copy with halftone dots erased; keep both so a thin
+        # glyph the opening would remove is still found in the original.
+        found = _detect_band_tokens(gray_band, y_offset, px_per_mm, page_label=page_label)
+        cleaned = _suppress_screen(gray_band, px_per_mm, screen_open_mm)
+        for t in _detect_band_tokens(cleaned, y_offset, px_per_mm, page_label=page_label):
+            if not any(_iou(Box(*t), Box(*f)) > 0.55 for f in found):
+                found.append(t)
+        return found
 
     thr = min(ink_threshold(gray_band), 215)
     bin_otsu = (gray_band <= thr).astype(np.uint8)
@@ -636,7 +727,8 @@ def _detect_band_tokens(
     joined = cv2.dilate(dark, kernel)
     n, _, stats, _ = cv2.connectedComponentsWithStats(joined, connectivity=8)
 
-    min_h = 1.2 * px_per_mm
+    # Old-style 0, 1 and 2 stand only x-height tall.
+    min_h = 0.8 * px_per_mm
     max_h = 11.5 * px_per_mm
     min_w = 0.6 * px_per_mm
     max_w = 16.0 * px_per_mm
@@ -767,6 +859,33 @@ def _detect_band_tokens(
     return tokens
 
 
+def _solid_glyph(img: np.ndarray, y_off: float, box) -> bool:
+    """True when the box holds printed strokes, not halftone grain or a gradient.
+
+    A printed figure has one connected stroke spanning most of the box height
+    and strokes thick enough to survive a 2x2 opening. Screen dots and
+    show-through are many isolated specks; both tests fail on them.
+    """
+    x0, y0, x1, y1 = box
+    r0 = max(0, int(np.floor(y0 - y_off)) - 1)
+    r1 = min(img.shape[0], int(np.ceil(y1 - y_off)) + 1)
+    c0 = max(0, int(np.floor(x0)) - 1)
+    c1 = min(img.shape[1], int(np.ceil(x1)) + 1)
+    c = img[r0:r1, c0:c1]
+    if c.size == 0 or min(c.shape) < 3:
+        return True
+    t, _ = cv2.threshold(c, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    bg = float(np.percentile(c, 90))
+    dark = (c <= min(t, bg - 40)).astype(np.uint8)
+    if not dark.any():
+        return False
+    _, _, stats, _ = cv2.connectedComponentsWithStats(dark, connectivity=8)
+    if stats[1:, 3].max() < 0.35 * (r1 - r0 - 2):
+        return False
+    opened = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    return opened.sum() >= 0.05 * dark.sum()
+
+
 def _token_crop(
     strip: np.ndarray,
     y_off: int,
@@ -782,44 +901,6 @@ def _token_crop(
     cx1 = min(strip.shape[1], int(np.ceil(x1)) + pad_x)
     cy1 = min(strip.shape[0], int(np.ceil(y1 - y_off)) + pad_y)
     return strip[cy0:cy1, cx0:cx1]
-
-
-def _read_token_crop(
-    rec: _Recognizer,
-    strip: np.ndarray,
-    y_off: int,
-    box: tuple[float, float, float, float],
-    max_v: int,
-    *,
-    expected_v: int | None = None,
-    try_sauvola: bool = True,
-    page_label: str = "",
-) -> tuple[int | None, str, float, bool]:
-    crop = _token_crop(strip, y_off, box)
-    if crop.size == 0:
-        return None, "", -1.0, False
-
-    methods: tuple[str | None, ...] = (None, "otsu", "sauvola") if try_sauvola else (None, "otsu")
-    best_v: int | None = None
-    best_txt = ""
-    best_conf = -1.0
-    exp_txt = ""
-    exp_conf = -1.0
-
-    for meth in methods:
-        txt, conf = rec.predict(crop, meth, page_label=page_label)
-        v = parse_numeral(txt)
-        if v is None or v <= 0 or v > max_v:
-            continue
-        if expected_v is not None and v == expected_v and conf >= GUIDED_SEQ_CONF_FLOOR:
-            if conf > exp_conf:
-                exp_txt, exp_conf = txt, conf
-        if conf > best_conf:
-            best_v, best_txt, best_conf = v, txt, conf
-
-    if expected_v is not None and exp_conf >= GUIDED_SEQ_CONF_FLOOR:
-        return expected_v, exp_txt, exp_conf, True
-    return best_v, best_txt, best_conf, False
 
 
 def _extract_page_bgr_fast(pdf, page_index: int, source_path: str, p) -> np.ndarray:
@@ -1065,7 +1146,8 @@ def _detect_thin_roman_tokens(
     joined = cv2.dilate(dark, kernel)
     n, _, stats, _ = cv2.connectedComponentsWithStats(joined, connectivity=8)
 
-    min_h = 1.2 * px_per_mm
+    # Old-style 0, 1 and 2 stand only x-height tall.
+    min_h = 0.8 * px_per_mm
     max_h = 11.5 * px_per_mm
     min_w = 0.2 * px_per_mm
     max_w = 16.0 * px_per_mm
@@ -1148,91 +1230,87 @@ def _read_roman_front_matter(
     band_by_parity: dict[int, str],
     centers: dict[int, tuple[float, float]],
     rec: _Recognizer,
+    px_per_mm: float = GUIDED_PX_PER_MM,
 ) -> int:
-    """Detect and sequence-verify front-matter Roman folios near the body folio slot."""
+    """Detect and sequence-verify Roman folio runs near the body folio slot.
+
+    Roman runs live wherever the Arabic folios do not: front matter, and
+    back matter such as an index or a horizontally set reference section
+    that counts down from the back cover. Each run is a straight line
+    value = sign * page_index + offset with sign +1 or -1.
+    """
     import difflib
     from collections import defaultdict
 
-    body_first_idx = min(
-        (
-            p.source.page_index
-            for p in pages
-            if p.page_number is not None
+    def arabic(p):
+        return (
+            p.page_number is not None
             and p.page_number_source == "folio"
-            and not (
-                p.nombre_text
-                and parse_roman(p.nombre_text) == p.page_number
-                and parse_numeral(p.nombre_text) is None
-            )
-        ),
-        default=len(pages),
-    )
-    if body_first_idx <= 0:
+            and parse_numeral(p.nombre_text or "") is not None
+        )
+
+    arabic_idx = sorted(p.source.page_index for p in pages if arabic(p))
+    if not arabic_idx or not centers:
         return 0
+    first_arabic, last_arabic = arabic_idx[0], arabic_idx[-1]
 
     cands_by_idx: dict[int, list[tuple[float, float, tuple[float, float, float, float], list[tuple[str, float]]]]] = {}
     pages_by_idx = {p.source.page_index: (p, pt) for p, pt in zip(pages, page_tokens)}
 
-    for idx in range(body_first_idx):
-        pair = pages_by_idx.get(idx)
-        if pair is None:
+    for idx, (p, pt) in pages_by_idx.items():
+        if first_arabic <= idx <= last_arabic or arabic(p):
             continue
-        p, pt = pair
         if p.blank or not p.margin or p.margin.nombre_source == "manual" or pt["box_M"] is None:
             continue
         if idx not in band_grays_cache:
             continue
-
-        par = idx % 2
-        if par not in centers:
-            continue
-        band = band_by_parity[par]
-        mcx, mcy = centers[par]
-        strip = band_grays_cache[idx][0 if band == "top" else 1]
-        y_off = 0 if band == "top" else pt["bot_y0"]
-
-        if strip.size == 0:
-            continue
-
-        boxes: list[tuple[float, float, float, float]] = []
-        for box in pt[band]:
-            cx_mm = (box[0] + box[2]) / 2.0 / GUIDED_PX_PER_MM
-            cy_mm = (box[1] + box[3]) / 2.0 / GUIDED_PX_PER_MM
-            if abs(cx_mm - mcx) <= 14.0 and abs(cy_mm - mcy) <= 8.0:
-                boxes.append(box)
-        for tbox in _detect_thin_roman_tokens(strip, y_off, mcx, mcy):
-            tb = Box(*tbox)
-            if not any(_iou(tb, Box(*b)) > 0.55 for b in boxes):
-                boxes.append(tbox)
-        if not boxes:
-            continue
-
         page_cands = []
-        for box in boxes:
-            bx0, by0, bx1, by1 = box
-            th = max(1.0, by1 - by0)
-            pad_x = max(4, int(round(th * 0.45)))
-            pad_y = max(2, int(round(th * 0.35)))
-            cx0 = max(0, int(np.floor(bx0)) - pad_x)
-            cy0 = max(0, int(np.floor(by0 - y_off)) - pad_y)
-            cx1 = min(strip.shape[1], int(np.ceil(bx1)) + pad_x)
-            cy1 = min(strip.shape[0], int(np.ceil(by1 - y_off)) + pad_y)
-            crop = strip[cy0:cy1, cx0:cx1]
-            if crop.size == 0:
+        # Both slots: the parity of a back-matter run may differ from the body's.
+        for par in sorted(centers, key=lambda q: q != idx % 2):
+            band = band_by_parity[par]
+            mcx, mcy = centers[par]
+            strip = band_grays_cache[idx][0 if band == "top" else 1]
+            y_off = 0 if band == "top" else pt["bot_y0"]
+            if strip.size == 0:
                 continue
-            readings = [rec.predict(crop, meth) for meth in (None, "otsu", "sauvola")]
-            cx_mm = (bx0 + bx1) / 2.0 / GUIDED_PX_PER_MM
-            cy_mm = (by0 + by1) / 2.0 / GUIDED_PX_PER_MM
-            page_cands.append((abs(cx_mm - mcx), abs(cy_mm - mcy), box, readings))
+            boxes: list[tuple[float, float, float, float]] = []
+            for box in pt[band]:
+                cx_mm = (box[0] + box[2]) / 2.0 / px_per_mm
+                cy_mm = (box[1] + box[3]) / 2.0 / px_per_mm
+                if abs(cx_mm - mcx) <= 14.0 and abs(cy_mm - mcy) <= 8.0:
+                    boxes.append(box)
+            for tbox in _detect_thin_roman_tokens(strip, y_off, mcx, mcy, px_per_mm):
+                tb = Box(*tbox)
+                if not any(_iou(tb, Box(*b)) > 0.55 for b in boxes):
+                    boxes.append(tbox)
+            for box in boxes:
+                bx0, by0, bx1, by1 = box
+                th = max(1.0, by1 - by0)
+                pad_x = max(4, int(round(th * 0.45)))
+                pad_y = max(2, int(round(th * 0.35)))
+                cx0 = max(0, int(np.floor(bx0)) - pad_x)
+                cy0 = max(0, int(np.floor(by0 - y_off)) - pad_y)
+                cx1 = min(strip.shape[1], int(np.ceil(bx1)) + pad_x)
+                cy1 = min(strip.shape[0], int(np.ceil(by1 - y_off)) + pad_y)
+                crop = strip[cy0:cy1, cx0:cx1]
+                if crop.size == 0:
+                    continue
+                methods = [None, "otsu", "sauvola"]
+                if _badge_interior(crop) is not None:
+                    methods.append("badge")
+                readings = [rec.predict(crop, meth) for meth in methods]
+                cx_mm = (bx0 + bx1) / 2.0 / px_per_mm
+                cy_mm = (by0 + by1) / 2.0 / px_per_mm
+                page_cands.append((abs(cx_mm - mcx), abs(cy_mm - mcy), box, readings, band))
         if page_cands:
             cands_by_idx[idx] = page_cands
 
     if not cands_by_idx:
         return 0
 
-    votes: dict[int, dict[int, tuple[float, bool]]] = defaultdict(dict)
+    votes: dict[tuple[int, int], dict[int, tuple[float, bool]]] = defaultdict(dict)
     for idx, page_cands in cands_by_idx.items():
-        for dx, dy, _, readings in page_cands:
+        for dx, dy, _, readings, _ in page_cands:
             if dx > 10.0 or dy > 6.0:
                 continue
             for txt, conf in readings:
@@ -1244,80 +1322,132 @@ def _read_roman_front_matter(
                 val, _, is_canon, has_rom = parsed
                 if not is_canon:
                     continue
-                off = val - idx
-                d = dx + dy
-                prev = votes[off].get(idx)
-                if prev is None or d < prev[0] or (d == prev[0] and has_rom and not prev[1]):
-                    votes[off][idx] = (d, prev[1] or has_rom if prev else has_rom)
+                for sign in (1, -1):
+                    key = (sign, val - sign * idx)
+                    d = dx + dy
+                    prev = votes[key].get(idx)
+                    if prev is None or d < prev[0] or (d == prev[0] and has_rom and not prev[1]):
+                        votes[key][idx] = (d, (prev[1] if prev else False) or has_rom)
 
-    valid_runs = [
-        (len(pg_map), sum(1 for _, hr in pg_map.values() if hr), off, pg_map)
-        for off, pg_map in votes.items()
-        if len(pg_map) >= 3 and sum(1 for _, hr in pg_map.values() if hr) >= 2
-    ]
-    if not valid_runs:
+    runs = []
+    for (sign, off), pg_map in votes.items():
+        n_rom = sum(1 for _, hr in pg_map.values() if hr)
+        if len(pg_map) < 3 or n_rom < 2:
+            continue
+        # A single numeral read twice does not tell the direction.
+        vals = {sign * i + off for i in pg_map}
+        if len(vals) < 3:
+            continue
+        runs.append((len(pg_map), n_rom, sign, off, pg_map))
+    if not runs:
         return 0
-    valid_runs.sort(key=lambda t: (t[0], t[1]), reverse=True)
-    best_cnt, _, roman_off, best_pg_map = valid_runs[0]
-    if len(valid_runs) > 1 and best_cnt == valid_runs[1][0]:
-        return 0
+    runs.sort(key=lambda t: (t[0], t[1]), reverse=True)
 
-    sup_idxs = sorted(best_pg_map.keys())
-    lo_idx = max(0, sup_idxs[0] - 2)
-    hi_idx = min(body_first_idx - 1, sup_idxs[-1] + 2)
+    def segment(idxs):
+        lo, hi = min(idxs), max(idxs)
+        return lo, hi
+
+    accepted = []
+    for i, (cnt, nr, sign, off, pg_map) in enumerate(runs):
+        lo, hi = segment(pg_map)
+        if any(not (hi < alo or lo > ahi) for _, _, alo, ahi, _ in accepted):
+            continue
+        rival = any(
+            j != i and c2 == cnt and not (hi < min(m2) or lo > max(m2))
+            for j, (c2, _, _, _, m2) in enumerate(runs)
+        )
+        if rival:
+            continue
+        accepted.append((sign, off, lo, hi, pg_map))
 
     added = 0
-    for idx in range(lo_idx, hi_idx + 1):
-        expected_v = idx + roman_off
-        if expected_v <= 0 or expected_v > 50 or idx not in cands_by_idx:
-            continue
-        exp_str = _to_roman(expected_v)
-        p, pt = pages_by_idx[idx]
-
-        exact_hits = []
-        fuzzy_hits = []
-        for dx, dy, box, readings in cands_by_idx[idx]:
-            if dx > 12.0 or dy > 6.0:
+    taken: set[int] = set()
+    for sign, off, lo, hi, _ in accepted:
+        if hi < first_arabic:
+            lo_idx, hi_idx = max(0, lo - 2), min(first_arabic - 1, hi + 2)
+        else:
+            lo_idx, hi_idx = max(last_arabic + 1, lo - 2), hi + 2
+        # Inner pages first, then outward from each end. Outside the run a
+        # page lost from the scan leaves a gap, so a clear numeral that keeps
+        # the order is taken there even if it is not the next value.
+        order = [(i, None) for i in range(max(lo_idx, lo), min(hi_idx, hi) + 1)]
+        order += [(i, "before") for i in range(lo - 1, lo_idx - 1, -1)]
+        order += [(i, "after") for i in range(hi + 1, hi_idx + 1)]
+        bound = {"before": sign * lo + off, "after": sign * hi + off}
+        for idx, side in order:
+            expected_v = sign * idx + off
+            if idx in taken or idx not in cands_by_idx:
                 continue
-            for txt, conf in readings:
-                s = "".join(txt.split()).lower().replace("1", "i")
-                parsed = _parse_roman_token(txt)
-                if parsed is not None and parsed[2] and parsed[0] == expected_v and conf >= 0.45:
-                    exact_hits.append((dx + dy, -conf, box))
-                elif dx <= 5.0 and dy <= 3.0 and s and all(c in "ivx" for c in s):
-                    sim = difflib.SequenceMatcher(None, exp_str, s).ratio()
-                    if (sim >= 0.66 and conf >= 0.45) or (expected_v == 1 and s == "i" and conf >= 0.35):
-                        fuzzy_hits.append((dx + dy, -sim, -conf, box))
+            p, pt = pages_by_idx[idx]
+            if side is not None and not (0 < expected_v <= 50):
+                expected_v = 0
+            elif not (0 < expected_v <= 50):
+                continue
+            if side is not None:
+                gap = []
+                for dx, dy, box, readings, band in cands_by_idx[idx]:
+                    if dx > 5.0 or dy > 3.0:
+                        continue
+                    for txt, conf in readings:
+                        parsed = _parse_roman_token(txt)
+                        if parsed is None or not parsed[2] or not parsed[3] or conf < 0.9:
+                            continue
+                        v = parsed[0]
+                        smaller = (side == "before") == (sign > 0)
+                        if (v < bound[side]) if smaller else (v > bound[side]):
+                            gap.append((abs(v - expected_v), dx + dy, -conf, v))
+                if gap and not any(
+                    _parse_roman_token(t) is not None and _parse_roman_token(t)[0] == expected_v
+                    for _, _, _, rd, _ in cands_by_idx[idx] for t, _ in rd
+                ):
+                    expected_v = min(gap)[3]
+                if expected_v <= 0:
+                    continue
+                bound[side] = expected_v
+            exp_str = _to_roman(expected_v)
 
-        chosen_box = None
-        if exact_hits:
-            exact_hits.sort()
-            chosen_box = exact_hits[0][2]
-        elif fuzzy_hits:
-            fuzzy_hits.sort()
-            chosen_box = fuzzy_hits[0][3]
+            exact_hits = []
+            fuzzy_hits = []
+            for dx, dy, box, readings, band in cands_by_idx[idx]:
+                if dx > 12.0 or dy > 6.0:
+                    continue
+                for txt, conf in readings:
+                    s = "".join(txt.split()).lower().replace("1", "i")
+                    parsed = _parse_roman_token(txt)
+                    if parsed is not None and parsed[2] and parsed[0] == expected_v and conf >= 0.45:
+                        exact_hits.append((dx + dy, -conf, box, band))
+                    elif dx <= 5.0 and dy <= 3.0 and s and all(c in "ivx" for c in s):
+                        sim = difflib.SequenceMatcher(None, exp_str, s).ratio()
+                        if (sim >= 0.66 and conf >= 0.45) or (expected_v == 1 and s == "i" and conf >= 0.35):
+                            fuzzy_hits.append((dx + dy, -sim, -conf, box, band))
 
-        if chosen_box is None:
-            continue
-        band = band_by_parity[idx % 2]
-        strip = band_grays_cache[idx][0 if band == "top" else 1]
-        y_off = 0 if band == "top" else pt["bot_y0"]
-        chosen_box = _expand_to_word(strip, y_off, chosen_box)
+            if exact_hits:
+                exact_hits.sort(key=lambda t: t[:2])
+                chosen_box, band = exact_hits[0][2], exact_hits[0][3]
+            elif fuzzy_hits:
+                fuzzy_hits.sort(key=lambda t: t[:3])
+                chosen_box, band = fuzzy_hits[0][3], fuzzy_hits[0][4]
+            else:
+                continue
+            strip = band_grays_cache[idx][0 if band == "top" else 1]
+            y_off = 0 if band == "top" else pt["bot_y0"]
+            chosen_box = _expand_to_word(strip, y_off, chosen_box)
 
-        A = pt["box_M"]
-        sx, tx = float(A[0, 0]), float(A[0, 2])
-        sy, ty = float(A[1, 1]), float(A[1, 2])
-        p.margin.nombre_box = Box(
-            (chosen_box[0] - tx) / sx,
-            (chosen_box[1] - ty) / sy,
-            (chosen_box[2] - tx) / sx,
-            (chosen_box[3] - ty) / sy,
-        )
-        p.margin.nombre_source = "folio"
-        p.page_number = expected_v
-        p.nombre_text = exp_str
-        p.page_number_source = "folio_roman"
-        added += 1
+            A = pt["box_M"]
+            sx, tx = float(A[0, 0]), float(A[0, 2])
+            sy, ty = float(A[1, 1]), float(A[1, 2])
+            p.margin.nombre_box = Box(
+                (chosen_box[0] - tx) / sx,
+                (chosen_box[1] - ty) / sy,
+                (chosen_box[2] - tx) / sx,
+                (chosen_box[3] - ty) / sy,
+            )
+            p.margin.nombre_source = "folio"
+            p.page_number = expected_v
+            p.nombre_text = exp_str
+            p.page_number_source = "folio_roman"
+            taken.add(idx)
+            added += 1
 
     return added
 
@@ -1359,7 +1489,13 @@ GUIDED_MAX_SHIFT = 300
 # The missing-observation model lets an unprinted or unreadable page pass
 # through the sequence without rewarding a wholly unsupported shift.
 GUIDED_MISSING_LOGP = -13.8
-GUIDED_MATCH_PROBABILITY = 0.002
+# On the eleven-book ledger a token in the folio slot of a page without a
+# folio never scored its expected number above 2e-5, while faint true folios
+# scored 0.02 and up; the floor sits between with a wide margin.
+GUIDED_MATCH_PROBABILITY = 0.01
+# The reread searches a wider window outside the primary tokens, so it asks
+# for the expected number to outweigh every other reading of the token.
+GUIDED_REREAD_PROBABILITY = 0.5
 
 
 def _best_folio_shifts(scores: np.ndarray, shifts: np.ndarray) -> tuple[np.ndarray, int]:
@@ -1518,13 +1654,39 @@ def _number_targets(
     # target width when its numbering reaches four or more digits.
     width = max(3, len(str(high)))
     for i, number in enumerate(numbers):
-        widths = (glyph_count,) if glyph_count else range(len(number), width + 1)
+        # A clean glyph count picks the padding, but a faint glyph can hide
+        # from the count: the number as usually printed is always scored.
+        widths = sorted({glyph_count, len(number)}) if glyph_count else range(len(number), width + 1)
         for digits in widths:
             if digits < len(number):
                 continue
             texts.append(number.zfill(digits))
             owners.append(i)
     return _ctc_targets(tuple(texts)), np.array(owners, dtype=np.intp)
+
+
+def _number_probabilities(
+    rec: "_Recognizer", crop: np.ndarray, low: int, high: int, glyph_count: int,
+    methods: tuple[str | None, ...], *, page_label: str = "",
+) -> np.ndarray:
+    """P(number | crop) for each number in [low, high], best over methods."""
+    targets, owners = _number_targets(low, high, glyph_count if glyph_count >= len(str(low)) else 0)
+    probs = np.zeros(high - low + 1)
+    if _badge_interior(crop) is not None:
+        methods += ("badge",)
+    for method in methods:
+        frame_probs = rec.probabilities(crop, method, page_label=page_label)
+        if glyph_count >= 2:
+            # Old-style 1 and a serif i look alike. In a separated digit
+            # run, marginalize that label ambiguity; the general CTC scorer
+            # stays literal.
+            one = CHARSET.index("1") + 1
+            roman_i = CHARSET.index("i") + 1
+            frame_probs[:, one] += frame_probs[:, roman_i]
+            frame_probs[:, roman_i] = 0
+        variant_probs = _ctc_forward(frame_probs, targets)
+        probs = np.maximum(probs, np.bincount(owners, weights=variant_probs, minlength=len(probs)))
+    return probs
 
 
 def _visible_glyph_count(strip: np.ndarray, y_off: int, box: tuple) -> int:
@@ -1575,13 +1737,57 @@ def _roman_outside_body(p, limits: dict[int, tuple[float, float]]) -> bool:
     return box.y1 <= height * top or box.y0 >= height * bottom > 0
 
 
-def localize_folios_guided(
+def _stands_alone(candidate, candidates) -> bool:
+    """False when same-height glyphs sit beside the token on its line.
+
+    Outside the folio slot a lone number is needed: one digit of a
+    letter-spaced year or code ("1 8 8 4") is not a folio.
+    """
+    b = candidate.box
+    h = max(1.0, b.y1 - b.y0)
+    for other in candidates:
+        o = other.box
+        if other is candidate or o == b:
+            continue
+        oh = max(1.0, o.y1 - o.y0)
+        overlap = min(b.y1, o.y1) - max(b.y0, o.y0)
+        gap = max(o.x0 - b.x1, b.x0 - o.x1)
+        if overlap >= 0.5 * min(h, oh) and 0.5 <= oh / h <= 2.0 and gap < 2.5 * h:
+            return False
+    return True
+
+
+def localize_folios_guided(pages: list, **kwargs) -> dict:
+    """Read folios outside the type area and fit numbered runs across the book.
+
+    Boxes are searched on the original paper, in the same deskewed frame as
+    the type area. The accepted result includes the shift at each verified
+    Arabic folio and the two bounding observations of each shift change.
+    A book whose run finds too little support is read once more at
+    GUIDED_FALLBACK_DPI with halftone screens removed.
+    """
+    res = _localize_folios_guided_at(pages, **kwargs)
+    if res.get("reason") != "insufficient_sequence_support":
+        return res
+    retry = _localize_folios_guided_at(pages, work_dpi=GUIDED_FALLBACK_DPI,
+                                       screen_open_mm=GUIDED_SCREEN_OPEN_MM, **kwargs)
+    retry["fallback_dpi"] = GUIDED_FALLBACK_DPI
+    retry["elapsed_s"] = round(res.get("elapsed_s", 0.0) + retry.get("elapsed_s", 0.0), 3)
+    if retry.get("applied"):
+        return retry
+    res["elapsed_s"] = retry["elapsed_s"]
+    return res
+
+
+def _localize_folios_guided_at(
     pages: list,
     *,
     originals: list[np.ndarray] | None = None,
     source_path: str | None = None,
     model_path: str | os.PathLike[str] | None = None,
     max_workers: int = 1,
+    work_dpi: float = GUIDED_WORK_DPI,
+    screen_open_mm: float = 0.0,
 ) -> dict:
     """Read folios outside the type area and fit numbered runs across the book.
 
@@ -1597,6 +1803,7 @@ def localize_folios_guided(
     from .geometry.margin import type_area_bodies
 
     t0 = time.perf_counter()
+    work_px_per_mm = work_dpi / 25.4
 
     def result(**fields):
         return {**fields, "elapsed_s": round(time.perf_counter() - t0, 3)}
@@ -1650,7 +1857,7 @@ def localize_folios_guided(
         try:
             gray = page_gray(i, p)
             h, w = gray.shape
-            scale = GUIDED_WORK_DPI / (p.dpi or GUIDED_WORK_DPI)
+            scale = work_dpi / (p.dpi or work_dpi)
             ow, oh = max(1, round(w * scale)), max(1, round(h * scale))
             box_M = np.array([[scale, 0, 0], [0, scale, 0]])
             matrix = cv2.getRotationMatrix2D((w / 2, h / 2), p.deskew.angle_deg, scale)
@@ -1674,26 +1881,38 @@ def localize_folios_guided(
                 strip = cv2.warpAffine(gray, M, (ow, y1 - y0), flags=cv2.INTER_LINEAR,
                                        borderValue=255)
                 strips.append(strip)
-                boxes = _detect_band_tokens(strip, y0, page_label=page_label)
+                plain = (_suppress_screen(strip, work_px_per_mm, screen_open_mm)
+                         if screen_open_mm > 0 else None)
+                boxes = _detect_band_tokens(strip, y0, work_px_per_mm, page_label=page_label,
+                                            screen_open_mm=screen_open_mm)
                 page_info[band] = boxes
+                # Boxes are found at the work resolution, but thin figures
+                # lose their shape there. Read each one from the scan itself.
+                fy0 = int(np.floor(y0 / scale))
+                fy1 = min(h, int(np.ceil(y1 / scale)) + 1)
+                full = None
+                if boxes and scale < 1:
+                    F = cv2.getRotationMatrix2D((w / 2, h / 2), p.deskew.angle_deg, 1)
+                    F[1, 2] -= fy0
+                    full = cv2.warpAffine(gray, F, (w, fy1 - fy0), flags=cv2.INTER_LINEAR,
+                                          borderValue=255)
                 for box in boxes:
-                    crop = _token_crop(strip, y0, box)
+                    if full is not None:
+                        full_box = tuple(v / scale for v in box)
+                        if not _solid_glyph(full, fy0, full_box):
+                            continue
+                        crop = _token_crop(full, fy0, full_box)
+                    else:
+                        if not _solid_glyph(strip, y0, box):
+                            continue
+                        crop = _token_crop(strip, y0, box)
                     count = _visible_glyph_count(strip, y0, box)
-                    targets, owners = _number_targets(low, high, count if count >= len(str(low)) else 0)
-                    probs = np.zeros(high - low + 1)
-                    for method in (None, "otsu"):
-                        frame_probs = rec.probabilities(crop, method, page_label=page_label)
-                        if count >= 2:
-                            # Old-style 1 and a serif i look alike. In a
-                            # separated digit run, marginalize that label
-                            # ambiguity; the general CTC scorer stays literal.
-                            one = CHARSET.index("1") + 1
-                            roman_i = CHARSET.index("i") + 1
-                            frame_probs[:, one] += frame_probs[:, roman_i]
-                            frame_probs[:, roman_i] = 0
-                        variant_probs = _ctc_forward(frame_probs, targets)
-                        probs = np.maximum(probs, np.bincount(
-                            owners, weights=variant_probs, minlength=len(probs)))
+                    probs = _number_probabilities(rec, crop, low, high, count, (None, "otsu"),
+                                                  page_label=page_label)
+                    if plain is not None:
+                        probs = np.maximum(probs, _number_probabilities(
+                            rec, _token_crop(plain, y0, box), low, high, count, (None, "otsu"),
+                            page_label=page_label))
                     b = Box(*box)
                     point = ((b.x0 + b.x1) / (2 * ow), (b.y0 + b.y1) / (2 * oh))
                     candidates.append(_SequenceCandidate(b, probs, point))
@@ -1751,8 +1970,15 @@ def localize_folios_guided(
             _, _, candidate = max(exact, key=lambda item: np.log(item[1]) - item[0])
             selected.append((candidate, True))
         elif within:
-            _, _, candidate = min(within, key=lambda item: item[0])
-            selected.append((candidate, False))
+            # Position alone may land on a heading glyph or a gradient; keep
+            # only a token the recognizer takes for some number in the window.
+            numeric = [(d, prob, c) for d, prob, c in within
+                       if float(np.max(c.probabilities, initial=0.0)) >= 0.2]
+            if numeric:
+                _, _, candidate = min(numeric, key=lambda item: item[0])
+                selected.append((candidate, False))
+            else:
+                selected.append((None, False))
         else:
             selected.append((None, False))
 
@@ -1810,11 +2036,36 @@ def localize_folios_guided(
             (probability(c, number, low), c)
             for c in candidates
             if (c.region_point[1] < 0.5) == (region.center[1] < 0.5)
+            and _stands_alone(c, candidates)
         ]
         if in_band:
             prob, candidate = max(in_band, key=lambda hit: hit[0])
             if prob >= floor:
                 selected[i] = (candidate, True)
+
+    # A page lost from the scan (or a duplicated one) shifts the run by one or
+    # two. Near the ends the decoded path cannot pay for that change, so a
+    # clear reading of a nearby number is accepted when it sits in that
+    # number's slot and keeps the confirmed folios increasing.
+    ok_rows = [i for i, (_, ok) in enumerate(selected) if ok]
+    for i, (number, (_, _, candidates, low), (_, ok)) in enumerate(zip(numbers, extracted, selected)):
+        if ok or not candidates:
+            continue
+        before = max((numbers[j] for j in ok_rows if j < i), default=-np.inf)
+        after = min((numbers[j] for j in ok_rows if j > i), default=np.inf)
+        hits = []
+        for n in range(int(number) - 2, int(number) + 3):
+            if n == number or n <= 0 or not before < n < after or regions[n % 2] is None:
+                continue
+            for c in candidates:
+                prob = probability(c, n, low)
+                if prob >= 0.98 and np.isfinite(regions[n % 2].distance(c.region_point)):
+                    hits.append((prob, n, c))
+        if len({n for _, n, _ in hits}) == 1:
+            _, n, candidate = max(hits, key=lambda h: h[0])
+            path[i] += int(number) - n
+            numbers[i] = n
+            selected[i] = (candidate, True)
 
     def reread(row):
         i, p = items[row]
@@ -1842,7 +2093,8 @@ def localize_folios_guided(
         matrix[:, 2] -= (x0, y0)
         crop = cv2.warpAffine(gray, matrix, (x1 - x0, y1 - y0), borderValue=255)
         px_per_mm = (p.dpi or GUIDED_WORK_DPI) / 25.4
-        boxes = _detect_band_tokens(crop, 0 if top else y0, px_per_mm)
+        boxes = _detect_band_tokens(crop, 0 if top else y0, px_per_mm,
+                                     screen_open_mm=screen_open_mm)
         edge = 0 if top else y0
         saved = _previous_arabic_folio(p, number)
         if (saved is not None and x0 <= saved.x0 < saved.x1 <= x1
@@ -1856,12 +2108,21 @@ def localize_folios_guided(
             b = Box(box[0] + x0, box[1] + y0 - edge, box[2] + x0, box[3] + y0 - edge)
             point = ((b.x0 + b.x1) / (2 * w), (b.y0 + b.y1) / (2 * h))
             distance = region.distance(point)
-            if not np.isfinite(distance):
+            if not np.isfinite(distance) or not _solid_glyph(crop, edge, box):
                 continue
             # A tight reread must independently agree with the decoded run.
             # This stricter gate is for candidates outside the primary search.
-            _, _, confidence, match = _read_token_crop(rec, crop, edge, box, number, expected_v=number)
-            if not match or confidence < .85:
+            # Score the expected number itself rather than the greedy decode:
+            # a badge or thin face may spread mass across frames while the
+            # expected string still dominates.
+            token = _token_crop(crop, edge, box)
+            if token.size == 0:
+                continue
+            # The glyph count is tuned to the work resolution; this crop is
+            # the scan itself, so every padding width is scored instead.
+            confidence = float(_number_probabilities(
+                rec, token, number, number, 0, (None, "otsu", "sauvola"))[0])
+            if confidence < GUIDED_REREAD_PROBABILITY:
                 continue
             score = np.log(confidence) - distance
             if score <= best_score:
@@ -1926,7 +2187,7 @@ def localize_folios_guided(
             in_top = b.y1 <= strips[0].shape[0]
             strip = strips[0] if in_top else strips[1]
             y_off = 0 if in_top else int(pt.get("bot_y0", 0))
-            p.margin.nombre_in_frame = _is_folio_in_frame(strip, y_off, b, GUIDED_PX_PER_MM)
+            p.margin.nombre_in_frame = _is_folio_in_frame(strip, y_off, b, work_px_per_mm)
         else:
             p.margin.nombre_in_frame = False
         if ok:
@@ -1961,10 +2222,10 @@ def localize_folios_guided(
         cx, cy = regions[p.page_number % 2].center
         ow = strips[0].shape[1]
         oh = pt["bot_y0"] + strips[1].shape[0]
-        centers[parity] = (cx * ow / GUIDED_PX_PER_MM, cy * oh / GUIDED_PX_PER_MM)
+        centers[parity] = (cx * ow / work_px_per_mm, cy * oh / work_px_per_mm)
         band_by_parity[parity] = "top" if candidate.box.y1 <= strips[0].shape[0] else "bottom"
     roman_added = _read_roman_front_matter(
-        ordered, page_tokens, strips_by_idx, band_by_parity, centers, rec,
+        ordered, page_tokens, strips_by_idx, band_by_parity, centers, rec, work_px_per_mm,
     )
     return result(
         applied=True, dom_off=1 - dominant, constant_shift=constant,
