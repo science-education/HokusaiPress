@@ -9,10 +9,9 @@ Both produce parameters in ORIGINAL-image pixels:
    lies outside, so this box must be inclusive.
 
 2. normalize_margins(): one page size for the book, with the type area
-   (版面) registered at one position. The anchor is the corner where the text
-   starts (top-right in tategaki, top-left in yokogaki), taken from the long
-   OCR text lines and accepted only where it agrees with the book's
-   consensus; other pages keep their proportional position on the paper.
+   (版面) registered by writing direction and page parity. Long OCR lines
+   estimate the type area. Trusted folios refine its position, while
+   front and back matter can retain their proportional position on paper.
 
 Shadow handling (remove_edge_shadows, region and cross-page bands) runs
 before both. Earlier versions built the content box from OCR regions only
@@ -23,9 +22,10 @@ edge) -- see docs/OCR_CONSOLIDATION_PLAN.md.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Optional, Sequence
 
 import cv2
 import numpy as np
@@ -341,6 +341,12 @@ SHADOW_ASPECT_MIN = 6        # height / width >= this to count as a "line"
 # halo leaves the wobble's far excursions as their own short, separate "line"-
 # shaped slivers just outside the cleaned band (same physical line, missed).
 SHADOW_COL_HALO_PX = 8       # whiten this many px around the detected line
+# A shadow line lies on blank paper (or in a smooth gradient shadow); a chain
+# of screen-tint dots lies in a gray, grainy field of like dots.
+SHADOW_TINT_DROP = 12        # field median this far below the paper level ...
+SHADOW_TINT_GRAIN = 6.0      # ... and this mean step between neighbouring pixels
+#                              (screens 15-22; paper and gradient shadows < 1)
+SHADOW_TINT_FLOOR = 80       # a side darker than paper - this is scan surround
 
 
 def _text_bbox(regions):
@@ -362,6 +368,17 @@ def _has_compact_glyphs(ink: np.ndarray, width: int) -> bool:
     compact = ((widths >= max(8, width * 0.35)) &
                (heights >= 8) & (heights <= 3 * widths))
     return np.count_nonzero(compact) >= 3
+
+
+def _is_tint_field(field: np.ndarray, paper: float) -> bool:
+    """Gray, grainy surroundings: a halftone screen, not paper or a smooth shadow."""
+    f = field.astype(np.float32)
+    if f.shape[1] < 2:
+        return False
+    med = float(np.median(f))
+    grain = float(np.abs(np.diff(f, axis=1)).mean())
+    return bool(paper - SHADOW_TINT_FLOOR <= med <= paper - SHADOW_TINT_DROP
+                and grain >= SHADOW_TINT_GRAIN)
 
 
 def region_shadow_mask(gray: np.ndarray, regions) -> np.ndarray:
@@ -390,6 +407,7 @@ def region_shadow_mask(gray: np.ndarray, regions) -> np.ndarray:
     # smaller than the spacing between genuinely separate marginal marks (e.g.
     # sparse text dots, tens of px apart), so it never merges unrelated content.
     gap_kernel = np.ones((10, 1), np.uint8)
+    paper = float(np.percentile(gray, 90))
     for a, b in bands:
         if b - a < 1:
             continue
@@ -420,12 +438,23 @@ def region_shadow_mask(gray: np.ndarray, regions) -> np.ndarray:
         # Vertical dilation can join a whole column of unrecognized type.
         # Inspect the original ink before accepting an elongated component.
         shadows = []
+        bw = eb - ea
         for i in line_labels:
             x, y, cw, ch, _ = stats[i]
             member = lbl[y:y + ch, x:x + cw] == i
             ink = dark[y:y + ch, ea + x:ea + x + cw] * member
-            if not _has_compact_glyphs(ink, cw):
-                shadows.append(i)
+            if _has_compact_glyphs(ink, cw):
+                continue
+            # The dilated chain of a screen tint's dots is just as tall and
+            # thin as a shadow line; whitening it cut white blocks out of
+            # shaded bands. Look at the ink on either side of the candidate.
+            # Each side alone: a tint strip may meet the paper edge.
+            rows = gray[y:y + ch]
+            left = rows[:, ea + max(0, x - 2 * halo):ea + x]
+            right = rows[:, ea + x + cw:ea + min(bw, x + cw + 2 * halo)]
+            if any(side.size and _is_tint_field(side, paper) for side in (left, right)):
+                continue
+            shadows.append(i)
         if not shadows:
             continue
         comp = np.isin(lbl, shadows)
@@ -567,10 +596,18 @@ LINE_ASPECT_MAX = 15.0        # longer/shorter side above this = a rule/edge lin
 LINE_THIN_FRAC = 0.004        # ... when also thinner than this (x page side)
 
 
-def find_content_box(img_bgr: np.ndarray, deskew: Deskew, *, remove_shadows: bool = True) -> Margin:
-    binary = _deskewed_binary(img_bgr, deskew, remove_shadows=remove_shadows)
+def find_content_box(img_bgr: np.ndarray, deskew: Deskew, *, remove_shadows: bool = True,
+                     binary: np.ndarray | None = None, components=None) -> Margin:
+    """`binary` may pass in _deskewed_binary(img_bgr, deskew) already made
+    for content_ink_box, and `components` its 8-connected
+    cv2.connectedComponentsWithStats, so a page is cleaned, thresholded and
+    labelled once."""
+    if binary is None:
+        binary = _deskewed_binary(img_bgr, deskew, remove_shadows=remove_shadows)
+    if components is None:
+        components = cv2.connectedComponentsWithStats(binary, connectivity=8)
     h, w = binary.shape
-    n, _, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    n, _, stats, _ = components
     min_area = SPECKLE_AREA_FRAC * h * w
     xs0, ys0, xs1, ys1 = [], [], [], []
     for i in range(1, n):
@@ -588,7 +625,7 @@ def find_content_box(img_bgr: np.ndarray, deskew: Deskew, *, remove_shadows: boo
     # large, central fraction; tiny or full-bleed boxes are suspicious)
     fill = (content.width * content.height) / (w * h)
     confidence = float(np.clip(fill * 1.5, 0.0, 1.0))
-    nombre = _detect_nombre(binary, content)
+    nombre = _detect_nombre(binary, content, components)
     return Margin(
         content=content,
         confidence=confidence,
@@ -605,20 +642,86 @@ EDGE_ZONE_FRAC = 0.03         # outer band where specks and rule fragments are d
 EDGE_LINE_ZONE_FRAC = 0.06    # outer band where a long thin line is a scan edge line
 TINY_AREA_FRAC = 3e-5         # a component this small is a dot ...
 ISOLATED_FRAC = 0.02          # ... and garbage when nothing else is within this
+HALFTONE_WIN_FRAC = 0.04      # window for counting dot centres (fraction of side)
+HALFTONE_MIN_DOTS = 8         # a window this full of dots is a screen tint, not dust
+HALFTONE_MIN_FRAC = 0.10      # ... when the dense field is at least this wide and tall
+HALFTONE_FIELD_DOTS = 100     # ... and holds at least this many dots
+HALFTONE_DOT_SPECKS = 0.25    # screen dots are at least this x a speck (median); paper
+                              #   grain and scan noise are 3-5 px specks
 
 
-def _marginal_text_rows(stats: np.ndarray, w: int, h: int, top: float, bottom: float) -> list[Box]:
+def _halftone_boxes(stats: np.ndarray, centroids: np.ndarray, h: int, w: int) -> list[Box]:
+    """Fields of evenly packed small dots: a printed screen tint.
+
+    Each dot of a coarse halftone strip is smaller than a scan speck, so the
+    speck and dust rules dropped it one by one and the renderer whitened the
+    strip (02c776 chapter openers). Dust is scattered; a screen is a dense,
+    wide field of dots of one size. Returns the bounding box of each field.
+    """
+    side = float(min(h, w))
+    area = stats[1:, cv2.CC_STAT_AREA]
+    small = (area >= 3) & (area < TINY_AREA_FRAC * h * w)
+    if np.count_nonzero(small) < HALFTONE_MIN_DOTS * 4:
+        return []
+    pts = centroids[1:][small]
+    a = area[small]
+    cell = max(2, int(HALFTONE_WIN_FRAC * side / 4))
+    gh, gw = h // cell + 1, w // cell + 1
+    grid = np.zeros((gh, gw), np.float32)
+    gx = np.clip((pts[:, 0] / cell).astype(int), 0, gw - 1)
+    gy = np.clip((pts[:, 1] / cell).astype(int), 0, gh - 1)
+    np.add.at(grid, (gy, gx), 1.0)
+    count = cv2.boxFilter(grid, -1, (4, 4), normalize=False, borderType=cv2.BORDER_CONSTANT)
+    dense = (count >= HALFTONE_MIN_DOTS).astype(np.uint8)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(dense, connectivity=8)
+    out = []
+    min_cells = HALFTONE_MIN_FRAC * side / cell
+    for i in range(1, n):
+        if st[i, cv2.CC_STAT_WIDTH] < min_cells or st[i, cv2.CC_STAT_HEIGHT] < min_cells:
+            continue
+        sel = lab[gy, gx] == i
+        if np.count_nonzero(sel) < HALFTONE_MIN_DOTS * 4:
+            continue
+        sa = a[sel]
+        if (np.count_nonzero(sel) < HALFTONE_FIELD_DOTS
+                or np.median(sa) < HALFTONE_DOT_SPECKS * SPECKLE_AREA_FRAC * h * w):
+            continue                       # too few, or paper grain
+        if np.percentile(sa, 75) > 2.0 * np.percentile(sa, 25):
+            continue                       # mixed sizes: noise, not a screen
+        xs, ys = pts[sel, 0], pts[sel, 1]
+        out.append(Box(float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max())))
+    return out
+
+
+def _body_glyph_size(stats: np.ndarray, box: Box, h: int) -> float:
+    """Median height of character-sized components inside the body box."""
+    x, y, cw, ch, area = stats[1:].T
+    inside = ((x >= box.x0) & (x + cw <= box.x1) & (y >= box.y0) & (y + ch <= box.y1)
+              & (ch >= 0.007 * h) & (ch <= 0.045 * h)
+              & (cw >= 0.4 * ch) & (cw <= 2.2 * ch) & (area >= 0.14 * cw * ch))
+    if np.count_nonzero(inside) < 20:
+        return 0.0
+    return float(np.median(ch[inside]))
+
+
+def _marginal_text_rows(
+    stats: np.ndarray, w: int, h: int, top: float, bottom: float, body_h: float = 0.0,
+) -> list[Box]:
     """Find short horizontal runs of glyphs in the outer top or bottom band."""
     x, y, cw, ch, area = stats[1:].T
-    edges = ((y + ch <= top) & (y < 0.06 * h)) | ((y >= bottom) & (y + ch > 0.94 * h))
+    edges = ((y + ch <= top) & (y < 0.12 * h)) | ((y >= bottom) & (y + ch > 0.88 * h))
     valid = ((x > 0) & (x + cw < w) & (y > 0) & (y + ch < h)
-             & (ch >= 0.003 * h) & (ch <= 0.025 * h)
-             & (cw >= 0.18 * ch) & (cw <= 2.4 * ch) & (area >= 0.14 * cw * ch) & edges)
+             & (ch >= 0.003 * h) & (ch <= 0.035 * h)
+             & (cw >= 0.18 * ch) & (cw <= 4.5 * ch) & (area >= 0.14 * cw * ch) & edges)
     glyphs = [tuple(map(int, row)) for row in np.column_stack((x, y, x + cw, y + ch))[valid]]
+    min_anchor_h = max(0.0075 * h, 0.55 * body_h)
+    min_short_h = max(0.010 * h, 0.65 * body_h)
     rows = []
     while glyphs:
         anchor = max(glyphs, key=lambda g: g[3] - g[1])
         height = anchor[3] - anchor[1]
+        if height < min_anchor_h:
+            break
         line = sorted(g for g in glyphs if abs(g[3] - anchor[3]) <= 0.35 * height
                       and g[3] - g[1] >= 0.55 * height)
         line_set = set(line)
@@ -626,22 +729,38 @@ def _marginal_text_rows(stats: np.ndarray, w: int, h: int, top: float, bottom: f
         breaks = [i for i in range(1, len(line)) if line[i][0] - line[i - 1][2] > 4 * height]
         starts, ends = [0, *breaks], [*breaks, len(line)]
         for start, end in zip(starts, ends):
-            if end - start >= 5:
-                run = line[start:end]
-                rows.append(Box(run[0][0], min(t[1] for t in run),
-                                max(t[2] for t in run), max(t[3] for t in run)))
+            n = end - start
+            if n < 3:
+                continue
+            run = line[start:end]
+            hs = sorted(t[3] - t[1] for t in run)
+            med_h = hs[n // 2]
+            if med_h < min_anchor_h:
+                continue
+            if n < 5:
+                if med_h < min_short_h:
+                    continue
+                if any((t[2] - t[0]) > 3.5 * height for t in run):
+                    continue
+                if any(run[i][0] - run[i - 1][2] > 2.5 * height for i in range(1, n)):
+                    continue
+            rows.append(Box(run[0][0], min(t[1] for t in run),
+                            max(t[2] for t in run), max(t[3] for t in run)))
     return rows
 
 
 def marginal_text_lines(stats: np.ndarray, w: int, h: int, box: Box) -> list[Box]:
     """Find isolated horizontal and vertical text just outside a content boundary."""
-    lines = _marginal_text_rows(stats, w, h, box.y0, box.y1)
-    columns = _marginal_text_rows(stats[:, [1, 0, 3, 2, 4]], h, w, box.x0, box.x1)
+    bh = _body_glyph_size(stats, box, h)
+    bw = _body_glyph_size(stats[:, [1, 0, 3, 2, 4]], Box(box.y0, box.x0, box.y1, box.x1), w)
+    lines = _marginal_text_rows(stats, w, h, box.y0, box.y1, bh)
+    columns = _marginal_text_rows(stats[:, [1, 0, 3, 2, 4]], h, w, box.x0, box.x1, bw)
     lines.extend(Box(row.y0, row.x0, row.y1, row.x1) for row in columns)
     return lines
 
 
-def content_ink_box(img_bgr: np.ndarray, deskew: Deskew, regions=(), *, remove_shadows: bool = True) -> "Box | None":
+def content_ink_box(img_bgr: np.ndarray, deskew: Deskew, regions=(), *, remove_shadows: bool = True,
+                    binary: np.ndarray | None = None, components=None) -> "Box | None":
     """Bounding box (deskewed frame) of every printed mark on the page.
 
     Inclusive by design, like ScanTailor's content box: all ink counts unless
@@ -650,11 +769,15 @@ def content_ink_box(img_bgr: np.ndarray, deskew: Deskew, regions=(), *, remove_s
     regions are added on top. What lies outside this box is whitened by the
     renderer, so a page number on a black tab, a rule, an ornament or a
     running head that OCR did not report as text is kept (the old region-only
-    box whitened them: img20261121_0012 p7)."""
-    binary = _deskewed_binary(img_bgr, deskew, remove_shadows=remove_shadows)
+    box whitened them: img20261121_0012 p7). `binary`, `components`: see
+    find_content_box."""
+    if binary is None:
+        binary = _deskewed_binary(img_bgr, deskew, remove_shadows=remove_shadows)
+    if components is None:
+        components = cv2.connectedComponentsWithStats(binary, connectivity=8)
     h, w = binary.shape
     side = float(min(h, w))
-    n, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    n, labels, stats, centroids = components
     speck = SPECKLE_AREA_FRAC * h * w
     tiny = TINY_AREA_FRAC * h * w
     ez_x, ez_y = EDGE_ZONE_FRAC * w, EDGE_ZONE_FRAC * h
@@ -705,6 +828,7 @@ def content_ink_box(img_bgr: np.ndarray, deskew: Deskew, regions=(), *, remove_s
             if near[b:d, a:c].any():
                 boxes.append(Box(float(a), float(b), float(c), float(d)))
     boxes += [_clip_box(r.box, w, h) for r in regions]
+    boxes += _halftone_boxes(stats, centroids, h, w)
     # A small running head can be made entirely of components normally treated
     # as edge specks. A row of aligned glyphs is evidence of print.
     boxes += marginal_text_lines(stats, w, h, Box(ez_x, ez_y, w - ez_x, h - ez_y))
@@ -726,12 +850,14 @@ def _region_on_ink(b: Box, ink: np.ndarray) -> bool:
     return x1 > x0 and y1 > y0 and bool(ink[y0:y1, x0:x1].any())
 
 
-def _detect_nombre(binary: np.ndarray, content: Box) -> Box | None:
+def _detect_nombre(binary: np.ndarray, content: Box, components=None) -> Box | None:
     """Small isolated text component in the top or bottom margin band."""
     h, w = binary.shape
     band = int(h * NOMBRE_BAND_FRAC)
     max_h = int(h * NOMBRE_MAX_HEIGHT_FRAC)
-    n, _, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    if components is None:
+        components = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    n, _, stats, _ = components
     best = None
     for i in range(1, n):
         x, y, cw, ch, area = stats[i]
@@ -807,6 +933,23 @@ def _start_corner(d: str, b: Box) -> tuple:
     return (b.x1, b.y0) if d == "v" else (b.x0, b.y0)
 
 
+def _type_frame(boxes: list[Box]) -> Box:
+    """Estimate each edge independently so short lines do not set the frame."""
+    edges = np.array([(b.x0, b.y0, b.x1, b.y1) for b in boxes])
+    q1, q3 = np.percentile(edges, (25, 75), axis=0)
+    spread = 1.5 * (q3 - q1)  # Tukey's inner fences
+    return Box(*(float(np.median(values[(lo <= values) & (values <= hi)]))
+                 for values, lo, hi in zip(edges.T, q1 - spread, q3 + spread)))
+
+
+def _merge_parity_y(ys: dict[int, float], paper_h: float) -> dict[int, float]:
+    # The reference uses twice its 2.5% paper-height matching margin:
+    # offsets within that tolerance describe one shared baseline.
+    if len(ys) == 2 and abs(ys[0] - ys[1]) < 0.05 * paper_h:
+        return dict.fromkeys(ys, (ys[0] + ys[1]) / 2)
+    return ys
+
+
 FULL_BLEED_FILL = 0.96     # content over this much of the sheet = the sheet is the page
 FULL_BLEED_MAX_CUT = 0.10  # ... trimmed to the page only within this much per axis
 
@@ -818,16 +961,24 @@ TINTED_DARK_DELTA = 10.0
 TINTED_DARK_FRAC_MIN = 0.90
 TINTED_FLAT_TOL = 12.0
 TINTED_FLAT_SD_MAX = 10.0
+# A tinted sheet is tinted out to its edges; a shaded panel inside the type
+# area leaves white margins. The band between these fractions of each side
+# (inside the sheet, clear of the very edge) must be dark on most sides.
+TINTED_EDGE_BAND_FRAC = (0.02, 0.06)
+TINTED_EDGE_DARK_SIDES = 3
 
 
-def compute_page_tint_stats(image_bgr: np.ndarray) -> tuple[float, float, np.ndarray]:
-    """Return (median_level, flatness_sd, tile_medians) inside the sheet margins.
+def compute_page_tint_stats(image_bgr: np.ndarray) -> tuple[float, float, np.ndarray, tuple[float, ...]]:
+    """Return (median_level, flatness_sd, tile_medians, edge_levels) of the sheet.
 
     Blurs with a 15px box filter to average out halftone dots, then takes
     medians over 32x32 non-overlapping tiles inside the outer 6% trim.
+    edge_levels are the blurred medians of the left, right, top and bottom
+    bands at TINTED_EDGE_BAND_FRAC of the sheet.
     """
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY) if image_bgr.ndim == 3 else image_bgr
     h, w = gray.shape[:2]
+    edge = _edge_band_levels(gray)
     y0, y1 = int(h * TINTED_EDGE_TRIM_FRAC), int(h * (1.0 - TINTED_EDGE_TRIM_FRAC))
     x0, x1 = int(w * TINTED_EDGE_TRIM_FRAC), int(w * (1.0 - TINTED_EDGE_TRIM_FRAC))
     core = gray[y0:y1, x0:x1] if (y1 > y0 and x1 > x0) else gray
@@ -837,7 +988,7 @@ def compute_page_tint_stats(image_bgr: np.ndarray) -> tuple[float, float, np.nda
     nx = blurred.shape[1] // t
     if ny <= 0 or nx <= 0:
         lvl = float(np.median(blurred)) if blurred.size else 255.0
-        return lvl, 0.0, np.empty(0, dtype=np.float32)
+        return lvl, 0.0, np.empty(0, dtype=np.float32), edge
     tiles = (
         blurred[:ny * t, :nx * t]
         .reshape(ny, t, nx, t)
@@ -848,7 +999,17 @@ def compute_page_tint_stats(image_bgr: np.ndarray) -> tuple[float, float, np.nda
     lvl = float(np.median(tm))
     near = tm[np.abs(tm - lvl) <= TINTED_FLAT_TOL]
     flat_sd = float(np.std(near)) if near.size else 0.0
-    return lvl, flat_sd, tm
+    return lvl, flat_sd, tm, edge
+
+
+def _edge_band_levels(gray: np.ndarray) -> tuple[float, ...]:
+    """Blurred median levels of the left, right, top and bottom edge bands."""
+    h, w = gray.shape[:2]
+    a, b = TINTED_EDGE_BAND_FRAC
+    xa, xb, ya, yb = int(w * a), max(int(w * a) + 1, int(w * b)), int(h * a), max(int(h * a) + 1, int(h * b))
+    blurred = cv2.blur(gray, (TINTED_BLUR_PX, TINTED_BLUR_PX))
+    bands = (blurred[:, xa:xb], blurred[:, w - xb:w - xa], blurred[ya:yb, :], blurred[h - yb:h - ya, :])
+    return tuple(float(np.median(band)) if band.size else 255.0 for band in bands)
 
 
 def detect_tinted_pages(
@@ -859,8 +1020,8 @@ def detect_tinted_pages(
     from collections import Counter
 
     non_blank_lvls = [
-        lvl for p, (lvl, _, tm) in zip(pages, tile_stats)
-        if not p.blank and tm.size > 0
+        st[0] for p, st in zip(pages, tile_stats)
+        if not p.blank and st[2].size > 0
     ]
     book_lvl = float(np.median(non_blank_lvls)) if non_blank_lvls else 255.0
 
@@ -877,15 +1038,21 @@ def detect_tinted_pages(
     )
 
     out: list[bool] = []
-    for p, (lvl, flat_sd, tm) in zip(pages, tile_stats):
+    for p, stats in zip(pages, tile_stats):
+        lvl, flat_sd, tm = stats[:3]
         if p.blank or tm.size == 0:
             out.append(False)
             continue
         dark_frac = float((tm < book_lvl - TINTED_DARK_DELTA).mean())
+        edge_dark = (
+            sum(e <= book_lvl - TINTED_DARK_DELTA for e in stats[3]) >= TINTED_EDGE_DARK_SIDES
+            if len(stats) > 3 else True
+        )
         is_tinted = (
             lvl <= book_lvl - TINTED_DARK_DELTA
             and dark_frac >= TINTED_DARK_FRAC_MIN
             and flat_sd <= TINTED_FLAT_SD_MAX
+            and edge_dark
         )
         if not is_tinted and getattr(p, "source", None) and p.source.spread_side:
             s_idx = p.source.source_page_index
@@ -898,22 +1065,15 @@ def detect_tinted_pages(
 # --- Pass 2 / Pass 3 nombre alignment constants (physical units: mm) ---
 NOMBRE_MIN_GROUP_PAGES = 6           # min consistent pages per parity
 NOMBRE_MIN_SEQ_SUPPORT_FRAC = 0.15   # sequential support >= max(8, 15% of pages)
-NOMBRE_MAX_GROUP_MAD_X_MM = 3.5      # max Pass-1 MAD_x for geometric-only fallback
-NOMBRE_MAX_GROUP_MAD_Y_MM = 2.5      # max Pass-1 MAD_y for geometric-only fallback
+NOMBRE_MAX_GROUP_MAD_X_MM = 3.5      # max original-position MAD_x for geometry
+NOMBRE_MAX_GROUP_MAD_Y_MM = 2.5      # max original-position MAD_y for geometry
 NOMBRE_MIRROR_TOL_FRAC = 0.12        # |fx_0 + fx_1 - 1.0| <= 0.12 for outer-corner mirror
-NOMBRE_Y_PARITY_DIFF_MM = 5.0        # |y_0 - y_1| <= 5 mm across parities
 NOMBRE_INLIER_MIN_FRAC = 0.75        # min fraction within +-10mm x +-8mm of consensus
 NOMBRE_CENTER_P90_MAX_MM = 8.0       # max P90 x deviation for centered folios
 
-NOMBRE_ACCEPT_SEQ_X_MM = 18.0        # seq-verified folio acceptance window
 NOMBRE_ACCEPT_SEQ_Y_MM = 14.0
-NOMBRE_ACCEPT_POS_X_MM = 10.0        # position-only folio tighter acceptance window
+NOMBRE_ACCEPT_X_MM = 10.0            # same original-position window as the book inlier check
 NOMBRE_ACCEPT_POS_Y_MM = 7.0
-NOMBRE_REL_BODY_GATE_MM = 12.0       # max deviation from consensus (nb - body) on anchored unverified pages
-NOMBRE_MAX_SHIFT_ANC_X_MM = 12.0     # max Pass-1 -> Pass-2 correction on an anchored page
-NOMBRE_MAX_SHIFT_ANC_Y_MM = 10.0
-NOMBRE_MAX_SHIFT_UNANC_X_MM = 20.0   # unanchored pages (dropped by ANCHOR_TOL) allow larger rescue
-NOMBRE_MAX_SHIFT_UNANC_Y_MM = 15.0
 NOMBRE_SIZE_MAX_RATIO = 2.5          # reject boxes >2.5x median folio height (running-head fusion)
 
 
@@ -928,14 +1088,15 @@ class NombreAlignReport:
     side_by_parity: dict[int, str] = field(default_factory=dict)
     target_x_mm: dict[int, float] = field(default_factory=dict)
     target_y_mm: Optional[float] = None
+    target_y_by_parity_mm: dict[int, float] = field(default_factory=dict)
     n_adjusted: int = 0
     n_adjusted_seq: int = 0
     n_adjusted_pos: int = 0
     n_rejected_outlier: int = 0
-    n_rejected_rel_body: int = 0
     n_rejected_size: int = 0
     n_clamped_x: int = 0
     n_clamped_y: int = 0
+    mapped_body_ids: set[int] = field(default_factory=set)
 
 
 def _page_dpi(p, use_dpi: bool, fallback_dpi: float = 600.0) -> float:
@@ -1029,7 +1190,7 @@ def _outer_folio_frame(pages, bodies, anchored) -> dict:
 
 
 def normalize_margins_pass1(pages, output_margin_mm: float = 5.0) -> dict:
-    """Pass 1: Uniform page size with the type area (版面) at one position.
+    """Pass 1: Uniform page size with a type-area reference per parity.
 
     Sets margin.crop, margin.target_w/h, margin.fill, and Flag.CONTENT_SCALED_DOWN.
     Returns Pass-1 metadata for Pass 2/3 folio refinement (empty dict if no pages).
@@ -1057,8 +1218,39 @@ def normalize_margins_pass1(pages, output_margin_mm: float = 5.0) -> dict:
     # -- which pages are registered: start corner near the group consensus --
     groups: dict = {}
     for p in sized:
-        d, b, _ = bodies[id(p)]
+        d = bodies[id(p)][0]
         groups.setdefault((d, p.source.page_index % 2), []).append(p)
+    frames = {}
+    column_width = {}
+    for key, ps in groups.items():
+        samples = [bodies[id(p)][1] for p in ps]
+        frames[key] = _type_frame([
+            Box(b.x0 / unit(p), b.y0 / unit(p), b.x1 / unit(p), b.y1 / unit(p))
+            for p, b in zip(ps, samples)
+        ])
+        if key[0] == "v":
+            widths = [r.box.width / unit(p) for p in ps for r in p.regions or ()
+                      if r.kind == RegionKind.TEXT and _line_dir(r.box) == "v"]
+            column_width[key] = float(np.median(widths)) if widths else 0.0
+
+    def body_point(p, d, frame):
+        b = bodies[id(p)][1]
+        if d == "v":
+            u = unit(p)
+            dl, dr = b.x0 / u - frame.x0, b.x1 / u - frame.x1
+            # A missing first column moves the right edge inward by a
+            # column pitch. Half a typical glyph width distinguishes that
+            # displacement from variations in the ends of OCR boxes.
+            width = column_width[d, p.source.page_index % 2]
+            if abs(dr) - abs(dl) > width / 2:
+                return (frame.x1 + dl) * u, b.y0
+        return _start_corner(d, b)
+
+    def anchor_tolerance(p):
+        if use_dpi:
+            return ANCHOR_TOL_IN
+        return ANCHOR_TOL_FRAC * max(p.margin.page_w or 0, p.margin.page_h or 0)
+
     anchored: dict = {}
     per_dir = {d: sum(len(ps) for k, ps in groups.items() if k[0] == d) for d in ("v", "h")}
     main_dir = max(per_dir, key=per_dir.get)
@@ -1069,13 +1261,13 @@ def normalize_margins_pass1(pages, output_margin_mm: float = 5.0) -> dict:
             # into a corner (img20261121_0015 p1). Only a short book's own
             # direction is trusted without a consensus.
             continue
-        pos = [(_start_corner(key[0], bodies[id(p)][1]), p) for p in ps]
+        pos = [(body_point(p, key[0], frames[key]), p) for p in ps]
         if len(ps) >= ANCHOR_MIN_GROUP:
             mx = float(np.median([c[0] / unit(p) for c, p in pos]))
             my = float(np.median([c[1] / unit(p) for c, p in pos]))
         for (cx, cy), p in pos:
             if len(ps) >= ANCHOR_MIN_GROUP:
-                tol = ANCHOR_TOL_IN if use_dpi else ANCHOR_TOL_FRAC * max(p.margin.page_w, p.margin.page_h)
+                tol = anchor_tolerance(p)
                 if abs(cx / unit(p) - mx) > tol or abs(cy / unit(p) - my) > tol:
                     continue
             anchored[id(p)] = key[0]
@@ -1095,17 +1287,42 @@ def normalize_margins_pass1(pages, output_margin_mm: float = 5.0) -> dict:
         return float(np.median(fw)), float(np.median(fh)), ps, full
 
     tdims = {d: dims(d) for d in ("v", "h")}
+    vertical_widths = []
+    for key, ps in groups.items():
+        if key[0] != "v":
+            continue
+        # Measure the frame width after removing the observed scan translation.
+        # Otherwise its two edge medians can inherit different scan shifts.
+        aligned_boxes = []
+        for p in ps:
+            b = bodies[id(p)][1]
+            cx, cy = body_point(p, "v", frames[key])
+            u = unit(p)
+            aligned_boxes.append(Box((b.x0 - cx) / u, (b.y0 - cy) / u,
+                                     (b.x1 - cx) / u, (b.y1 - cy) / u))
+        vertical_widths.append(_type_frame(aligned_boxes).width)
     dom = max((d for d in tdims if tdims[d]), key=lambda d: len(tdims[d][2]), default=None)
     outer_frame = _outer_folio_frame(sized, bodies, anchored) if use_dpi and dom == "h" else {}
     outer_frame_ids: set = set()
     if dom is not None:
-        tw, th, _, full = tdims[dom]
+        tw, _, _, full = tdims[dom]
         side = float(np.median([(bodies[id(p)][1].x0 + p.margin.page_w - bodies[id(p)][1].x1)
                                 / 2 / unit(p) for p in full]))
-        top = float(np.median([bodies[id(p)][1].y0 / unit(p) for p in full]))
-        bottom = float(np.median([(p.margin.page_h - bodies[id(p)][1].y1) / unit(p) for p in full]))
-        side, top, bottom = (max(v, default_margin) for v in (side, top, bottom))
-        W, H = tw + 2 * side, th + top + bottom
+        W = tw + 2 * max(side, default_margin)
+        # Keep each sheet's measurements paired. The sum equals page_h in
+        # these paper-relative, deskewed coordinates.
+        paper_h = float(np.median([p.margin.page_h / unit(p) for p in full]))
+        heights = []
+        for p in full:
+            b = bodies[id(p)][1]
+            u = unit(p)
+            top, bottom = b.y0 / u, (p.margin.page_h - b.y1) / u
+            if not use_dpi:
+                # Without physical paper dimensions, keep the requested
+                # margin under the renderer's fallback DPI.
+                top, bottom = max(top, default_margin), max(bottom, default_margin)
+            heights.append(top + b.height / u + bottom)
+        H = max(paper_h, float(np.median(heights)))
     else:
         W, H = uni_w + 2 * default_margin, uni_h + 2 * default_margin
     if outer_frame and dom is not None:
@@ -1123,15 +1340,31 @@ def normalize_margins_pass1(pages, output_margin_mm: float = 5.0) -> dict:
         W = max(W, frame_w + 2 * default_margin)
         outer_clearance = (W - frame_w) / 2
 
-    def anchor_out(d):  # output position of direction d's start corner
-        tw_d, th_d = (tdims[d][0], tdims[d][1]) if tdims.get(d) else (W, H)
-        left = (W - tw_d) / 2.0
-        ax = left + tw_d if d == "v" else left
-        if dom is not None and top + bottom > 0:
-            ay = (H - th_d) * top / (top + bottom)
-        else:
-            ay = (H - th_d) / 2.0
-        return ax, ay
+    anchors = {}
+    for d in ("v", "h"):
+        if tdims[d] is None:
+            continue
+        tw_d = float(np.median(vertical_widths)) if d == "v" else tdims[d][0]
+        ys = {}
+        for par in (0, 1):
+            key = (d, par)
+            if key not in frames:
+                continue
+            frame = frames[key]
+            ps = [p for p in groups[key] if id(p) in anchored]
+            if not ps:
+                continue
+            x = (W + tw_d) / 2 if d == "v" else (W - tw_d) / 2
+            top = max(frame.y0, 0.0 if use_dpi else default_margin)
+            bottom = max(float(np.median([p.margin.page_h / unit(p) for p in ps]))
+                         - frame.y1, 0.0 if use_dpi else default_margin)
+            height = frame.height
+            ys[par] = (H - height) * top / (top + bottom) if top + bottom else (H - height) / 2
+            anchors[key] = (x, ys[par])
+        for par, y in _merge_parity_y(ys, H).items():
+            anchors[d, par] = (anchors[d, par][0], y)
+
+    points = {}
 
     matter: set = set()
     _nums = [p.source.page_index for p in have if p.page_number is not None]
@@ -1169,11 +1402,25 @@ def normalize_margins_pass1(pages, output_margin_mm: float = 5.0) -> dict:
         # and back matter outside it (cover, title, colophon, advertisements)
         # fall to (3)
         numbered = num_lo is None or num_lo <= p.source.page_index <= num_hi
-        if d is not None and (frame_ok(p, d) or numbered):
+        par = p.source.page_index % 2
+        body = bodies.get(id(p))
+        if body and body[0] == main_dir and (body[0], par) in anchors and (id(p) in anchored or frame_ok(p, body[0])):
+            direction = body[0]
             # (1) the virtual type area (版面, as if every line were full)
             # sits centred left-right at the book's top/bottom ratio
-            ax, ay = anchor_out(d)
-            cx, cy = _start_corner(d, bodies[id(p)][1])
+            ax, ay = anchors[direction, par]
+            frame = frames[direction, par]
+            cx, cy = body_point(p, direction, frame)
+            gx, gy = _start_corner(direction, frame)
+            tol = anchor_tolerance(p)
+            # Transfer each edge with the same rule on every page. An edge
+            # outside the registration tolerance uses the original group
+            # position even when the other edge is well observed.
+            if abs(cx / u - gx) > tol:
+                cx = gx * u
+            if abs(cy / u - gy) > tol:
+                cy = gy * u
+            points[id(p)] = (direction, cx, cy)
             x0, y0 = cx - ax * u, cy - ay * u
             floor = 0.0
         else:
@@ -1255,6 +1502,17 @@ def normalize_margins_pass1(pages, output_margin_mm: float = 5.0) -> dict:
             fy_ = min(floor, max(0.0, (crop_h - c.height) / 2.0))
             x0 = max(min(x0, c.x0 - fx_), c.x1 + fx_ - crop_w)
             y0 = max(min(y0, c.y0 - fy_), c.y1 + fy_ - crop_h)
+            n = p.margin.nombre_box
+            if n is not None and p.margin.nombre_source in ("folio", "ocr", "manual"):
+                # A supplied folio can be outside the ink box even when
+                # Pass 2 cannot use it for alignment. Keep it in the crop
+                # on each axis where it fits together with the content.
+                left, right = min(c.x0, n.x0), max(c.x1, n.x1)
+                top, bottom = min(c.y0, n.y0), max(c.y1, n.y1)
+                if right - left <= crop_w:
+                    x0 = max(min(x0, left), right - crop_w)
+                if bottom - top <= crop_h:
+                    y0 = max(min(y0, top), bottom - crop_h)
         p.margin.crop = Box(x0, y0, x0 + crop_w, y0 + crop_h)
         p.margin.target_w, p.margin.target_h = tw_px, th_px
         # recomputed every time (remargin re-runs this on stored params)
@@ -1268,6 +1526,7 @@ def normalize_margins_pass1(pages, output_margin_mm: float = 5.0) -> dict:
         "outer_frame_ids": outer_frame_ids,
         "matter_ids": matter,
         "bodies": bodies,
+        "body_points": points,
         "main_dir": main_dir,
         "use_dpi": use_dpi,
         "fallback_dpi": fallback_dpi,
@@ -1275,6 +1534,12 @@ def normalize_margins_pass1(pages, output_margin_mm: float = 5.0) -> dict:
 
 
 NOMBRE_BLEED_MM = 3.0   # regions this close to the page image edge are bleed decoration
+# Ink printed off the paper edge (tint bands, chapter-opener art, edge rules)
+# may lose this much to keep the page aligned; text never does. Ink counts
+# as printed off the edge when it comes within BLEED_EDGE_MM of it -- the
+# same edge band the no-clip clamp keeps clear; a mark further in is content.
+BLEED_TRIM_MM = 3.0
+BLEED_EDGE_MM = 1.2
 
 
 def glyph_components(image: np.ndarray, deskew: Deskew, dpi: float) -> list[Box]:
@@ -1347,6 +1612,24 @@ def glyph_components(image: np.ndarray, deskew: Deskew, dpi: float) -> list[Box]
             for x, y, bw, bh in glyph_px + ornament_px]
 
 
+def _component_labels(n: int, i: np.ndarray, j: np.ndarray) -> np.ndarray:
+    """Connected-component label of each of n nodes joined by edges (i, j)."""
+    label = np.arange(n)
+    if len(i) == 0:
+        return label
+    while True:
+        before = label.copy()
+        np.minimum.at(label, i, label[j])
+        np.minimum.at(label, j, label[i])
+        while True:                      # pointer jumping to the root label
+            nxt = label[label]
+            if np.array_equal(nxt, label):
+                break
+            label = nxt
+        if np.array_equal(label, before):
+            return label
+
+
 def _ornament_boxes(
     gray: np.ndarray, sw: int, sh: int, unit: float,
     glyph_px: list[tuple[int, int, int, int]],
@@ -1370,72 +1653,57 @@ def _ornament_boxes(
     if len(cands) < 3:
         return []
 
+    # Every pair of marks is compared, so this runs on whole arrays: a text
+    # page has thousands of marks and a Python double loop over them was the
+    # slowest step of margin detection. The tests are the same as one by one.
+    box = np.asarray(cands, dtype=np.float64)
+    bx, by, bw, bh = box.T
+    bx1, by1 = bx + bw, by + bh
+    reach = 4.5 * unit
+    g = np.asarray(glyph_px, dtype=np.float64)
+    gx, gy, gw, gh = g.T
+    gx1, gy1 = gx + gw, gy + gh
+    n = len(cands)
+    order = np.arange(n)
+    rows = 512
     accepted: set[int] = set()
     for vertical in (False, True):
-        n = len(cands)
-        adj: list[list[int]] = [[] for _ in range(n)]
-        for i in range(n):
-            xi, yi, wi, hi = cands[i]
-            cxi, cyi = xi + wi / 2, yi + hi / 2
-            for j in range(i + 1, n):
-                xj, yj, wj, hj = cands[j]
-                cxj, cyj = xj + wj / 2, yj + hj / 2
-                if not vertical:
-                    t_max = max(hi, hj)
-                    gap = max(0.0, max(xi, xj) - min(xi + wi, xj + wj))
-                    aligned = abs(cyi - cyj) <= 0.65 * t_max and gap <= max(4.5 * unit, 2.2 * t_max)
-                else:
-                    t_max = max(wi, wj)
-                    gap = max(0.0, max(yi, yj) - min(yi + hi, yj + hj))
-                    aligned = abs(cxi - cxj) <= 0.65 * t_max and gap <= max(4.5 * unit, 2.2 * t_max)
-                if aligned:
-                    adj[i].append(j)
-                    adj[j].append(i)
-
-        seen = [False] * n
-        for start in range(n):
-            if seen[start]:
-                continue
-            comp = []
-            stack = [start]
-            seen[start] = True
-            while stack:
-                u = stack.pop()
-                comp.append(u)
-                for v in adj[u]:
-                    if not seen[v]:
-                        seen[v] = True
-                        stack.append(v)
+        if not vertical:
+            centre, along0, along1, thick = by + bh / 2, bx, bx1, bh
+        else:
+            centre, along0, along1, thick = bx + bw / 2, by, by1, bw
+        pairs_i, pairs_j = [], []
+        for s0 in range(0, n, rows):
+            s1 = min(n, s0 + rows)
+            t_max = np.maximum(thick[s0:s1, None], thick[None, :])
+            gap = np.maximum(0.0, np.maximum(along0[s0:s1, None], along0[None, :])
+                             - np.minimum(along1[s0:s1, None], along1[None, :]))
+            aligned = ((np.abs(centre[s0:s1, None] - centre[None, :]) <= 0.65 * t_max)
+                       & (gap <= np.maximum(reach, 2.2 * t_max))
+                       & (order[None, :] > order[s0:s1, None]))
+            ii, jj = np.nonzero(aligned)
+            pairs_i.append(ii + s0)
+            pairs_j.append(jj)
+        label = _component_labels(n, np.concatenate(pairs_i), np.concatenate(pairs_j))
+        for lab in np.unique(label):
+            comp = np.flatnonzero(label == lab)
             if len(comp) < 3:
                 continue
-            bx0 = min(cands[k][0] for k in comp)
-            by0 = min(cands[k][1] for k in comp)
-            bx1 = max(cands[k][0] + cands[k][2] for k in comp)
-            by1 = max(cands[k][1] + cands[k][3] for k in comp)
-            bw_band, bh_band = bx1 - bx0, by1 - by0
+            x0, y0 = bx[comp].min(), by[comp].min()
+            x1, y1 = bx1[comp].max(), by1[comp].max()
+            bw_band, bh_band = x1 - x0, y1 - y0
             if (not vertical and bw_band <= bh_band) or (vertical and bh_band <= bw_band):
                 continue
-
-            near_glyphs = 0
-            for gx, gy, gw, gh in glyph_px:
-                gx1, gy1 = gx + gw, gy + gh
-                if not vertical:
-                    if bh_band > 1.45 * gh:
-                        continue
-                    x_overlap = min(bx1, gx1) - max(bx0, gx)
-                    dy = max(0.0, max(by0, gy) - min(by1, gy1))
-                    if x_overlap >= -2.5 * gh and dy <= 1.8 * gh:
-                        near_glyphs += 1
-                else:
-                    if bw_band > 1.45 * gw:
-                        continue
-                    y_overlap = min(by1, gy1) - max(by0, gy)
-                    dx = max(0.0, max(bx0, gx) - min(bx1, gx1))
-                    if y_overlap >= -2.5 * gw and dx <= 1.8 * gw:
-                        near_glyphs += 1
-                if near_glyphs >= 2:
-                    accepted.update(comp)
-                    break
+            if not vertical:
+                near = ((bh_band <= 1.45 * gh)
+                        & (np.minimum(x1, gx1) - np.maximum(x0, gx) >= -2.5 * gh)
+                        & (np.maximum(0.0, np.maximum(y0, gy) - np.minimum(y1, gy1)) <= 1.8 * gh))
+            else:
+                near = ((bw_band <= 1.45 * gw)
+                        & (np.minimum(y1, gy1) - np.maximum(y0, gy) >= -2.5 * gw)
+                        & (np.maximum(0.0, np.maximum(x0, gx) - np.minimum(x1, gx1)) <= 1.8 * gw))
+            if np.count_nonzero(near) >= 2:
+                accepted.update(comp.tolist())
 
     return [cands[i] for i in sorted(accepted)]
 
@@ -1694,13 +1962,11 @@ def protect_edge_folio(p, ef: Box) -> bool:
 
 
 def _clips_interior_ocr_text(p, crop: Box, dpi: float) -> bool:
-    """True if crop clips any OCR text region outside the NOMBRE_BLEED_MM edge band."""
+    """True if crop clips any interior region or bleed-safe content edge."""
     m = p.margin
     bleed = _mm_to_px(NOMBRE_BLEED_MM, dpi)
     pw, ph = m.page_w, m.page_h
     for r in p.regions or []:
-        if not r.ocr_text:
-            continue
         b = r.box
         if pw and ph and (
             b.x0 < bleed or b.y0 < bleed or b.x1 > pw - bleed or b.y1 > ph - bleed
@@ -1709,10 +1975,20 @@ def _clips_interior_ocr_text(p, crop: Box, dpi: float) -> bool:
         if (b.x0 < crop.x0 - 0.5 or b.x1 > crop.x1 + 0.5
                 or b.y0 < crop.y0 - 0.5 or b.y1 > crop.y1 + 0.5):
             return True
+    if m.content is not None:
+        c = m.content
+        if (not pw or c.x0 >= bleed) and c.x0 < crop.x0 - 0.5:
+            return True
+        if (not ph or c.y0 >= bleed) and c.y0 < crop.y0 - 0.5:
+            return True
+        if (not pw or c.x1 <= pw - bleed) and c.x1 > crop.x1 + 0.5:
+            return True
+        if (not ph or c.y1 <= ph - bleed) and c.y1 > crop.y1 + 0.5:
+            return True
     return False
 
 
-def _protected_box(p, dpi: float) -> Box:
+def _protected_box(p, dpi: float, type_box: Box | None = None) -> Box:
     """Box the Pass-3 translation must never clip: interior OCR regions, glyphs and the folio.
 
     Plain ink (tint panels, page-edge rules, chapter tabs) may be trimmed --
@@ -1736,12 +2012,57 @@ def _protected_box(p, dpi: float) -> Box:
         boxes.append(m.nombre_box)
     if not boxes:
         boxes.append(m.content)
+    if type_box is not None:
+        # The type area can contain a line printed in the nominal bleed band.
+        boxes.append(type_box)
+    if m.edge_folio_box is not None:
+        boxes.append(m.edge_folio_box)
     if m.glyph_box is not None:
         boxes.append(m.glyph_box)
     return Box(
         min(b.x0 for b in boxes), min(b.y0 for b in boxes),
         max(b.x1 for b in boxes), max(b.y1 for b in boxes),
     )
+
+
+def _text_core_box(p, dpi: float) -> Box | None:
+    """Interior OCR regions and the folio: what trimming may never reach."""
+    m = p.margin
+    bleed = _mm_to_px(NOMBRE_BLEED_MM, dpi)
+    pw, ph = m.page_w, m.page_h
+    boxes = [r.box for r in p.regions or []
+             if not (pw and ph and (r.box.x0 < bleed or r.box.y0 < bleed
+                                    or r.box.x1 > pw - bleed or r.box.y1 > ph - bleed))]
+    boxes += [b for b in (m.nombre_box, m.edge_folio_box) if b is not None]
+    if not boxes:
+        return None
+    return Box(min(b.x0 for b in boxes), min(b.y0 for b in boxes),
+               max(b.x1 for b in boxes), max(b.y1 for b in boxes))
+
+
+def _trim_bleed(p, dpi: float, box: Box) -> Box:
+    """Let a protected box give up to BLEED_TRIM_MM on each side that reaches
+    the paper edge (ink printed to bleed), never past the text core.
+
+    A side that stops inside the margin -- a framed figure or table -- is kept
+    whole: that is real content, not bleed.
+    """
+    m = p.margin
+    core = _text_core_box(p, dpi)
+    if core is None or not (m.page_w and m.page_h):
+        return box
+    edge = _mm_to_px(BLEED_EDGE_MM, dpi)
+    trim = _mm_to_px(BLEED_TRIM_MM, dpi)
+    x0, y0, x1, y1 = box.x0, box.y0, box.x1, box.y1
+    if x0 < edge:
+        x0 = max(x0, min(core.x0, x0 + trim))
+    if y0 < edge:
+        y0 = max(y0, min(core.y0, y0 + trim))
+    if x1 > m.page_w - edge:
+        x1 = min(x1, max(core.x1, x1 - trim))
+    if y1 > m.page_h - edge:
+        y1 = min(y1, max(core.y1, y1 - trim))
+    return Box(x0, y0, x1, y1)
 
 
 def _refine_margins_with_nombre(pages, pass1: dict) -> NombreAlignReport:
@@ -1751,7 +2072,8 @@ def _refine_margins_with_nombre(pages, pass1: dict) -> NombreAlignReport:
     Only trusts folios whose provenance is not shape-only ("geom"). Legacy pages
     with nombre_source=None are only eligible when they participate in a valid
     sequential page-number run. Full-bleed fill pages, blank pages, scaled-down
-    pages, and pages without a trusted folio stay at their Pass-1 crop.
+    pages stay at their Pass-1 crop. Ordinary pages without a trusted folio
+    use the same parity's body placement measured on the aligned pages.
     """
     report = NombreAlignReport()
     have = [
@@ -1766,8 +2088,7 @@ def _refine_margins_with_nombre(pages, pass1: dict) -> NombreAlignReport:
     use_dpi = pass1["use_dpi"]
     fallback_dpi = pass1["fallback_dpi"]
     bodies = pass1["bodies"]
-    main_dir = pass1["main_dir"]
-    anchored_ids = pass1["anchored_ids"]
+    body_points = pass1.get("body_points", {})
 
     # Determine dominant sequential offset among trusted folios (never "geom")
     offs: Counter = Counter()
@@ -1798,7 +2119,7 @@ def _refine_margins_with_nombre(pages, pass1: dict) -> NombreAlignReport:
     obs_by_par: dict[int, list[dict]] = {0: [], 1: []}
     for p in have:
         m = p.margin
-        if m.nombre_box is None or p.blank or m.fill or Flag.CONTENT_SCALED_DOWN in p.flags:
+        if m.nombre_box is None or p.blank or m.fill or m.tinted or Flag.CONTENT_SCALED_DOWN in p.flags:
             continue
         src = getattr(m, "nombre_source", None)
         if src == "geom":
@@ -1811,35 +2132,25 @@ def _refine_margins_with_nombre(pages, pass1: dict) -> NombreAlignReport:
         tw_mm = _px_to_mm(m.target_w, dpi)
         th_mm = _px_to_mm(m.target_h, dpi)
         x0, y0, x1, y1 = _crop_to_out_mm(m.nombre_box, crop, dpi)
-        cx = (x0 + x1) / 2.0
-        cy = (y0 + y1) / 2.0
-        fx = cx / tw_mm if tw_mm > 0 else 0.5
-        fy = cy / th_mm if th_mm > 0 else 0.5
+        rx0, ry0, rx1, ry1 = (_px_to_mm(v, dpi) for v in (
+            m.nombre_box.x0, m.nombre_box.y0, m.nombre_box.x1, m.nombre_box.y1))
+        raw_y = (ry0 + ry1) / 2
+        fx = (rx0 + rx1) / 2 / (_px_to_mm(m.page_w, dpi) if m.page_w else tw_mm)
+        fy = raw_y / (_px_to_mm(m.page_h, dpi) if m.page_h else th_mm)
         w_mm = x1 - x0
         h_mm = y1 - y0
         if w_mm <= 0.2 or h_mm <= 0.5 or w_mm > 30.0 or h_mm > 15.0:
             continue
 
-        rel_bx = rel_by = None
-        if id(p) in bodies and bodies[id(p)][0] == main_dir:
-            bd, bb, _ = bodies[id(p)]
-            bsx, bsy = _start_corner(bd, bb)
-            nb_cx_px = (m.nombre_box.x0 + m.nombre_box.x1) / 2.0
-            nb_cy_px = (m.nombre_box.y0 + m.nombre_box.y1) / 2.0
-            rel_bx = _px_to_mm(nb_cx_px - bsx, dpi)
-            rel_by = _px_to_mm(nb_cy_px - bsy, dpi)
-
         par = p.source.page_index % 2
         obs_by_par[par].append({
             "page": p,
-            "idx": p.source.page_index,
             "source": src,
             "is_seq": p.source.page_index in seq_ok_idx,
-            "is_anc": id(p) in anchored_ids,
-            "x0": x0, "y0": y0, "x1": x1, "y1": y1,
-            "cx": cx, "cy": cy, "fx": fx, "fy": fy,
+            "x0": x0, "x1": x1,
+            "cy": (y0 + y1) / 2, "fx": fx, "fy": fy,
+            "raw_x0": rx0, "raw_x1": rx1, "raw_y": raw_y,
             "w": w_mm, "h": h_mm,
-            "rel_bx": rel_bx, "rel_by": rel_by,
         })
 
     min_seq_needed = max(8, int(len(have) * NOMBRE_MIN_SEQ_SUPPORT_FRAC))
@@ -1850,30 +2161,26 @@ def _refine_margins_with_nombre(pages, pass1: dict) -> NombreAlignReport:
         and len(seq_by_par[1]) >= NOMBRE_MIN_GROUP_PAGES
     )
 
-    body_y0s, body_y1s = [], []
+    body_bounds = {0: [], 1: []}
     for p in have:
-        if id(p) in anchored_ids and id(p) in bodies and bodies[id(p)][0] == main_dir:
+        if id(p) in body_points and bodies[id(p)][0] == pass1["main_dir"]:
             dpi = _page_dpi(p, use_dpi, fallback_dpi)
-            _, by0, _, by1 = _crop_to_out_mm(bodies[id(p)][1], p.margin.crop, dpi)
-            body_y0s.append(by0)
-            body_y1s.append(by1)
-    cons_body_y0 = float(np.median(body_y0s)) if body_y0s else None
-    cons_body_y1 = float(np.median(body_y1s)) if body_y1s else None
+            b = bodies[id(p)][1]
+            body_bounds[p.source.page_index % 2].append((_px_to_mm(b.y0, dpi), _px_to_mm(b.y1, dpi)))
 
     def _consensus_check(pool_by_par: dict[int, list[dict]], strict_geom: bool) -> Optional[dict]:
         if len(pool_by_par[0]) < NOMBRE_MIN_GROUP_PAGES or len(pool_by_par[1]) < NOMBRE_MIN_GROUP_PAGES:
             return None
-        mcy = {par: float(np.median([o["cy"] for o in pool_by_par[par]])) for par in (0, 1)}
+        mcy = {par: float(np.median([o["raw_y"] for o in pool_by_par[par]])) for par in (0, 1)}
         mfx = {par: float(np.median([o["fx"] for o in pool_by_par[par]])) for par in (0, 1)}
         mfy = {par: float(np.median([o["fy"] for o in pool_by_par[par]])) for par in (0, 1)}
         if not ((mfy[0] < 0.16 and mfy[1] < 0.16) or (mfy[0] > 0.84 and mfy[1] > 0.84)):
             return None
-        if abs(mcy[0] - mcy[1]) > NOMBRE_Y_PARITY_DIFF_MM:
-            return None
-        if cons_body_y0 is not None and cons_body_y1 is not None:
-            shared_mcy = 0.5 * (mcy[0] + mcy[1])
-            if (cons_body_y0 - 0.5) <= shared_mcy <= (cons_body_y1 + 0.5):
-                return None
+        for par, bounds in body_bounds.items():
+            if bounds:
+                y0, y1 = np.median(bounds, axis=0)
+                if y0 - 0.5 <= mcy[par] <= y1 + 0.5:
+                    return None
 
         is_mirror = abs((mfx[0] + mfx[1]) - 1.0) <= NOMBRE_MIRROR_TOL_FRAC and abs(mfx[0] - mfx[1]) >= 0.25
         is_center = abs(mfx[0] - 0.5) <= 0.10 and abs(mfx[1] - 0.5) <= 0.10
@@ -1894,34 +2201,27 @@ def _refine_margins_with_nombre(pages, pass1: dict) -> NombreAlignReport:
         inlier_frac = {}
         med_w = {}
         med_h = {}
-        rel_med = {}
-        anc_ys = []
+        raw_x = {}
+        target_y = {}
         for par in (0, 1):
             sub = pool_by_par[par]
-            anc_sub = [o for o in sub if o["is_anc"]]
-            ref = anc_sub if len(anc_sub) >= NOMBRE_MIN_GROUP_PAGES else sub
-            xs = [_x_anchor(o["x0"], o["x1"], sides[par]) for o in ref]
-            ys = [o["cy"] for o in ref]
-            all_xs = [_x_anchor(o["x0"], o["x1"], sides[par]) for o in sub]
-            all_ys = [o["cy"] for o in sub]
-            tx = float(np.median(xs))
-            ty = float(np.median(ys))
-            target_x[par] = tx
-            dxs = [abs(v - tx) for v in all_xs]
-            dys = [abs(v - ty) for v in all_ys]
+            side = sides[par]
+            xs = [_x_anchor(o["raw_x0"], o["raw_x1"], side) for o in sub]
+            raw_x[par] = float(np.median(xs))
+            target_x[par] = float(np.median([_x_anchor(o["x0"], o["x1"], side) for o in sub]))
+            target_y[par] = float(np.median([o["cy"] for o in sub]))
+            dxs = [abs(v - raw_x[par]) for v in xs]
+            dys = [abs(o["raw_y"] - mcy[par]) for o in sub]
             mad_x[par] = float(np.median(dxs))
             mad_y[par] = float(np.median(dys))
             p80_x[par] = float(np.percentile(dxs, 80))
             p90_x_val = float(np.percentile(dxs, 90))
-            inlier_frac[par] = sum(1 for dx, dy in zip(dxs, dys) if dx <= 10.0 and dy <= 8.0) / len(sub)
+            inlier_frac[par] = sum(1 for dx, dy in zip(dxs, dys)
+                                   if dx <= NOMBRE_ACCEPT_X_MM and dy <= 8.0) / len(sub)
             if is_center and p90_x_val > NOMBRE_CENTER_P90_MAX_MM:
                 return None
-            med_w[par] = float(np.median([o["w"] for o in ref]))
-            med_h[par] = float(np.median([o["h"] for o in ref]))
-            anc_ys.extend(ys)
-            rxs = [o["rel_bx"] for o in ref if o["rel_bx"] is not None]
-            rys = [o["rel_by"] for o in ref if o["rel_by"] is not None]
-            rel_med[par] = (float(np.median(rxs)), float(np.median(rys))) if len(rxs) >= 5 else None
+            med_w[par] = float(np.median([o["w"] for o in sub]))
+            med_h[par] = float(np.median([o["h"] for o in sub]))
 
         max_mad_x = NOMBRE_MAX_GROUP_MAD_X_MM if strict_geom else 6.0
         max_mad_y = NOMBRE_MAX_GROUP_MAD_Y_MM if strict_geom else 5.0
@@ -1950,15 +2250,20 @@ def _refine_margins_with_nombre(pages, pass1: dict) -> NombreAlignReport:
             for par in (0, 1):
                 target_x[par] = d if sides[par] == "left" else tw - d
 
-        target_y = float(np.median(anc_ys))
+        paper_h = float(np.median([
+            _px_to_mm(o["page"].margin.page_h or o["page"].margin.target_h,
+                      _page_dpi(o["page"], use_dpi, fallback_dpi))
+            for sub in pool_by_par.values() for o in sub
+        ]))
         return {
             "mode_x": "outer" if is_mirror else "center",
             "sides": sides,
             "target_x": target_x,
-            "target_y": target_y,
+            "target_y": _merge_parity_y(target_y, paper_h),
             "med_w": med_w,
             "med_h": med_h,
-            "rel_med": rel_med,
+            "raw_x": raw_x,
+            "raw_y": mcy,
         }
 
     consensus = None
@@ -1988,17 +2293,19 @@ def _refine_margins_with_nombre(pages, pass1: dict) -> NombreAlignReport:
     report.nb_mode_x = consensus["mode_x"]
     report.side_by_parity = dict(consensus["sides"])
     report.target_x_mm = {k: round(v, 3) for k, v in consensus["target_x"].items()}
-    report.target_y_mm = round(consensus["target_y"], 3)
+    report.target_y_by_parity_mm = {k: round(v, 3) for k, v in consensus["target_y"].items()}
+    if consensus["target_y"][0] == consensus["target_y"][1]:
+        report.target_y_mm = report.target_y_by_parity_mm[0]
 
     geom_only_mode = (report.activation_mode == "geometry")
 
+    transfers = defaultdict(list)
     for par in (0, 1):
         side = consensus["sides"][par]
         tx_mm = consensus["target_x"][par]
-        ty_mm = consensus["target_y"]
+        ty_mm = consensus["target_y"][par]
         mw = consensus["med_w"][par]
         mh = consensus["med_h"][par]
-        rmed = consensus["rel_med"][par]
 
         for o in obs_by_par[par]:
             if geom_only_mode and o["source"] not in ("folio", "manual"):
@@ -2019,25 +2326,12 @@ def _refine_margins_with_nombre(pages, pass1: dict) -> NombreAlignReport:
             dx_mm = cur_x_mm - tx_mm
             dy_mm = cur_y_mm - ty_mm
 
-            # Gate 2: Acceptance window (tighter for non-sequence-verified folios)
-            acc_x = NOMBRE_ACCEPT_SEQ_X_MM if o["is_seq"] else NOMBRE_ACCEPT_POS_X_MM
+            # Gate 2: Acceptance in the scan, with tighter vertical
+            # agreement for candidates without a matching page number.
             acc_y = NOMBRE_ACCEPT_SEQ_Y_MM if o["is_seq"] else NOMBRE_ACCEPT_POS_Y_MM
-            if abs(dx_mm) > acc_x or abs(dy_mm) > acc_y:
-                report.n_rejected_outlier += 1
-                continue
-
-            # Gate 3: Body-relative consistency on anchored unverified pages
-            if not o["is_seq"] and o["is_anc"] and rmed is not None and o["rel_bx"] is not None:
-                drx = abs(o["rel_bx"] - rmed[0])
-                dry = abs(o["rel_by"] - rmed[1])
-                if drx > NOMBRE_REL_BODY_GATE_MM or dry > NOMBRE_REL_BODY_GATE_MM:
-                    report.n_rejected_rel_body += 1
-                    continue
-
-            # Pass 3: Max shift cap from Pass 1
-            max_sx = NOMBRE_MAX_SHIFT_ANC_X_MM if o["is_anc"] else NOMBRE_MAX_SHIFT_UNANC_X_MM
-            max_sy = NOMBRE_MAX_SHIFT_ANC_Y_MM if o["is_anc"] else NOMBRE_MAX_SHIFT_UNANC_Y_MM
-            if abs(dx_mm) > max_sx or abs(dy_mm) > max_sy:
+            raw_x = _x_anchor(o["raw_x0"], o["raw_x1"], side)
+            if (abs(raw_x - consensus["raw_x"][par]) > NOMBRE_ACCEPT_X_MM
+                    or abs(o["raw_y"] - consensus["raw_y"][par]) > acc_y):
                 report.n_rejected_outlier += 1
                 continue
 
@@ -2090,32 +2384,979 @@ def _refine_margins_with_nombre(pages, pass1: dict) -> NombreAlignReport:
             m.crop = Box(new_x0, new_y0, new_x0 + crop_w, new_y0 + crop_h)
             if m.edge_folio_box is not None:
                 protect_edge_folio(p, m.edge_folio_box)
+            if id(p) in body_points:
+                d, x, y = body_points[id(p)]
+                transfers[d, par].append((_px_to_mm(x - m.crop.x0, dpi),
+                                           _px_to_mm(y - m.crop.y0, dpi)))
             report.n_adjusted += 1
             if o["is_seq"]:
                 report.n_adjusted_seq += 1
             else:
                 report.n_adjusted_pos += 1
 
+    targets = {key: np.median(samples, axis=0) for key, samples in transfers.items()
+               if len(samples) >= NOMBRE_MIN_GROUP_PAGES}
+    indices = [p.source.page_index for p in have if p.page_number is not None]
+    first, last = (min(indices), max(indices)) if indices else (-float("inf"), float("inf"))
+    for p in have:
+        m = p.margin
+        if (m.nombre_box is not None or id(p) not in body_points
+                or not first <= p.source.page_index <= last):
+            continue
+        if p.blank or m.fill or m.tinted or Flag.CONTENT_SCALED_DOWN in p.flags:
+            continue
+        d, x, y = body_points[id(p)]
+        target = targets.get((d, p.source.page_index % 2))
+        if target is None:
+            continue
+        dpi = _page_dpi(p, use_dpi, fallback_dpi)
+        cw, ch = m.crop.width, m.crop.height
+        x0, y0 = x - _mm_to_px(target[0], dpi), y - _mm_to_px(target[1], dpi)
+        protected = _protected_box(p, dpi, bodies[id(p)][1])
+        if protected.width <= cw:
+            x0 = max(min(x0, protected.x0), protected.x1 - cw)
+        else:
+            x0 = m.crop.x0
+        if protected.height <= ch:
+            y0 = max(min(y0, protected.y0), protected.y1 - ch)
+        else:
+            y0 = m.crop.y0
+        m.crop = Box(x0, y0, x0 + cw, y0 + ch)
+        report.mapped_body_ids.add(id(p))
     return report
 
 
-def normalize_margins(pages, output_margin_mm: float = 5.0) -> None:
+def _logical_parities(
+    pages,
+    insert_before: Optional[Sequence[int]] = None,
+) -> dict[int, int]:
+    """Assign logical printed-page parity (page_number % 2) with piecewise shift propagation.
+
+    When ``insert_before`` is provided, each page's logical slot
+    (``page_index + bisect_right(boundaries, page_index)``) is used so that
+    detected blank-page gaps shift subsequent pages' parity consistently even
+    when their folio digits are unreadable.
+    """
+    boundaries = sorted(set(insert_before)) if insert_before else []
+    slot_of = {
+        p.source.page_index: p.source.page_index + bisect_right(boundaries, p.source.page_index)
+        for p in pages
+    }
+    arabic = [
+        p for p in pages
+        if p.page_number is not None and p.page_number_source in ("folio", "inverted_folio")
+    ]
+    left_votes = Counter()
+    for p in arabic:
+        m = p.margin
+        if m and m.nombre_box and m.page_w:
+            fx = 0.5 * (m.nombre_box.x0 + m.nombre_box.x1) / m.page_w
+            if abs(fx - 0.5) >= 0.15:
+                left_votes[(fx < 0.5, p.page_number % 2)] += 1
+    par_for_left: Optional[int] = None
+    if left_votes:
+        # Check consistent mirror assignment (left->0/1, right->1/0)
+        l0 = left_votes[(True, 0)] + left_votes[(False, 1)]
+        l1 = left_votes[(True, 1)] + left_votes[(False, 0)]
+        if max(l0, l1) >= 6 and max(l0, l1) >= 3 * min(l0, l1):
+            par_for_left = 0 if l0 >= l1 else 1
+
+    known_map: dict[int, int] = {}
+    for p in pages:
+        idx = p.source.page_index
+        if p.page_number is not None and p.page_number_source in ("folio", "inverted_folio"):
+            known_map[idx] = p.page_number % 2
+        elif par_for_left is not None and p.margin and p.margin.nombre_box and p.margin.page_w:
+            if getattr(p.margin, "nombre_source", None) in ("folio", "manual"):
+                fx = 0.5 * (p.margin.nombre_box.x0 + p.margin.nombre_box.x1) / p.margin.page_w
+                if abs(fx - 0.5) >= 0.15:
+                    known_map[idx] = par_for_left if fx < 0.5 else (1 - par_for_left)
+
+    known_shifts = sorted((slot_of[idx], (par - slot_of[idx]) % 2) for idx, par in known_map.items())
+    out: dict[int, int] = {}
+    for p in pages:
+        idx = p.source.page_index
+        if idx in known_map:
+            out[idx] = known_map[idx]
+        elif known_shifts:
+            slot = slot_of[idx]
+            prev = [sh for s0, sh in known_shifts if s0 <= slot]
+            sh = prev[-1] if prev else known_shifts[0][1]
+            out[idx] = (slot + sh) % 2
+        else:
+            out[idx] = slot_of[idx] % 2
+    return out
+
+
+def _virtual_frame_for_parity(ps_par, bodies, bf: Box) -> tuple[float, float]:
+    """Virtual type-area horizontal bounds [vx0, vx1] in mm including repeated sidebars/notes/wide figures."""
+    vx0s: list[float] = []
+    vx1s: list[float] = []
+    for p in ps_par:
+        k = 25.4 / p.dpi
+        pw = p.margin.page_w * k
+        b = bodies[id(p)][1]
+        by0, by1 = b.y0 * k, b.y1 * k
+        xs0 = [b.x0 * k]
+        xs1 = [b.x1 * k]
+        nb = p.margin.nombre_box
+        ef = p.margin.edge_folio_box
+        for r in (p.regions or ()):
+            if r.layout_label in ("page_number", "running_head"):
+                continue
+            rx0, ry0, rx1, ry1 = r.box.x0 * k, r.box.y0 * k, r.box.x1 * k, r.box.y1 * k
+            if nb and abs(ry0 - nb.y0 * k) < 2.0 and abs(ry1 - nb.y1 * k) < 2.0:
+                continue
+            if ef and abs(ry0 - ef.y0 * k) < 2.0 and abs(ry1 - ef.y1 * k) < 2.0:
+                continue
+            if min(ry1, by1) > max(ry0, by0) and rx0 >= 1.5 and rx1 <= pw - 1.5:
+                xs0.append(rx0)
+                xs1.append(rx1)
+        vx0s.append(min(xs0))
+        vx1s.append(max(xs1))
+    min_count = max(5, int(np.ceil(0.15 * len(ps_par))))
+    protrude_l = [x for x in vx0s if x < bf.x0 - 3.0]
+    protrude_r = [x for x in vx1s if x > bf.x1 + 3.0]
+    vx0 = float(np.median(protrude_l)) if len(protrude_l) >= min_count else bf.x0
+    vx1 = float(np.median(protrude_r)) if len(protrude_r) >= min_count else bf.x1
+    return vx0, vx1
+
+
+def _normalize_margins_unified(
+    pages,
+    have,
+    output_margin_mm: float = 5.0,
+    *,
+    insert_before: Optional[Sequence[int]] = None,
+) -> set[int]:
+    """Unified placement solver: shared type area, virtual-frame centering (S <= 8mm)
+    vs mirror preservation (S > 8mm), logical parity, outlier gates relative to S,
+    hard |u|,|v| <= 10mm (16mm spread), and strict no-clip projection."""
+    is_spread = any(getattr(p.source, "spread_side", None) for p in have)
+    logical_par = _logical_parities(have, insert_before=insert_before)
+
+    pws = [p.margin.page_w * 25.4 / p.dpi for p in have if p.margin.page_w]
+    phs = [p.margin.page_h * 25.4 / p.dpi for p in have if p.margin.page_h]
+    if not pws or not phs:
+        return set()
+    W = float(np.median(pws))
+    H = float(np.median(phs))
+
+    def is_sheet_anomaly(pw: float, ph: float, has_trusted_folio: bool) -> bool:
+        if has_trusted_folio or is_spread:
+            return False
+        tol_w = max(10.0, 0.08 * W)
+        tol_h = max(10.0, 0.08 * H)
+        return abs(pw - W) > tol_w or abs(ph - H) > tol_h
+
+    bodies = type_area_bodies(have)
+    sized = [
+        p for p in have
+        if id(p) in bodies and p.margin.confidence >= 0.2
+        and not is_sheet_anomaly(p.margin.page_w * 25.4 / p.dpi, p.margin.page_h * 25.4 / p.dpi, False)
+    ]
+    per_dir = {d: sum(1 for p in sized if bodies[id(p)][0] == d) for d in ("v", "h")}
+    main_dir = max(per_dir, key=per_dir.get) if sized else "h"
+    main_pages = [p for p in sized if bodies[id(p)][0] == main_dir]
+
+    if main_pages:
+        bws = [bodies[id(p)][1].width * 25.4 / p.dpi for p in main_pages]
+        bhs = [bodies[id(p)][1].height * 25.4 / p.dpi for p in main_pages]
+        wp90 = float(np.percentile(bws, 90))
+        hp90 = float(np.percentile(bhs, 90))
+        W_type = float(np.median([w for w in bws if w >= 0.80 * wp90]))
+        H_type = float(np.median([h for h in bhs if h >= 0.80 * hp90]))
+    else:
+        W_type, H_type = 0.8 * W, 0.8 * H
+
+    # --- Folio consensus & minimum-dispersion anchor selection ---
+    folio_obs: dict[int, list] = {0: [], 1: []}
+    for p in have:
+        m = p.margin
+        nb = m.nombre_box
+        if getattr(m, "tinted", False) or getattr(m, "fill", False) or Flag.CONTENT_SCALED_DOWN in p.flags:
+            continue
+        if p.page_number_source == "folio_roman":
+            continue
+        trusted_num = (p.page_number is not None and p.page_number_source not in (None, "inferred"))
+        nb_src = getattr(m, "nombre_source", None)
+        trusted_src = (nb_src == "manual") or (
+            nb_src == "folio" and p.page_number_source != "inferred"
+        )
+        if nb and (trusted_num or trusted_src):
+            k = 25.4 / p.dpi
+            pw, ph = m.page_w * k, m.page_h * k
+            w_mm, h_mm = nb.width * k, nb.height * k
+            if 0.2 < w_mm <= 30.0 and 0.5 < h_mm <= 15.0:
+                par = logical_par[p.source.page_index]
+                folio_obs[par].append((nb.x0 * k, nb.x1 * k, 0.5 * (nb.y0 + nb.y1) * k, pw, ph, p))
+
+    has_folio_consensus = len(folio_obs[0]) >= 6 and len(folio_obs[1]) >= 6
+    is_mirror_folio = False
+    is_center_folio = False
+    is_single_side_folio = False
+    folio_side = {0: "center", 1: "center"}
+    anchor_mode = {0: "center", 1: "center"}
+    folio_tx: dict[int, float] = {}
+    folio_ty: dict[int, float] = {}
+    raw_ref_x: dict[int, float] = {}
+    raw_ref_y: dict[int, float] = {}
+    med_nb_w: dict[int, float] = {}
+    med_nb_h: dict[int, float] = {}
+    d_fore = 0.0
+
+    iqr_outer_sum = 0.0
+    iqr_center_sum = 0.0
+    has_frame_badge = False
+    frame_frac = 0.0
+    digit_advs: list[dict] = []
+    use_center_anchor = False
+
+    if has_folio_consensus:
+        mfx0 = float(np.median([0.5 * (x0 + x1) / pw for x0, x1, _, pw, _, _ in folio_obs[0]]))
+        mfx1 = float(np.median([0.5 * (x0 + x1) / pw for x0, x1, _, pw, _, _ in folio_obs[1]]))
+        mfy0 = float(np.median([cy / ph for _, _, cy, _, ph, _ in folio_obs[0]]))
+        mfy1 = float(np.median([cy / ph for _, _, cy, _, ph, _ in folio_obs[1]]))
+        same_band = (mfy0 < 0.16 and mfy1 < 0.16) or (mfy0 > 0.84 and mfy1 > 0.84)
+
+        all_obs = folio_obs[0] + folio_obs[1]
+        frame_count = sum(1 for *_, p in all_obs if getattr(p.margin, "nombre_in_frame", False))
+        frame_frac = frame_count / len(all_obs) if all_obs else 0.0
+        has_frame_badge = (frame_count >= 6 and frame_frac >= 0.40)
+
+        if same_band and abs((mfx0 + mfx1) - 1.0) <= 0.14 and abs(mfx0 - mfx1) >= 0.25:
+            is_mirror_folio = True
+            folio_side[0] = "left" if mfx0 < 0.5 else "right"
+            folio_side[1] = "right" if folio_side[0] == "left" else "left"
+
+            for par in (0, 1):
+                sub = folio_obs[par]
+                if is_spread:
+                    out_vals = [(pw - x0) if folio_side[par] == "left" else x1 for x0, x1, _, pw, _, _ in sub]
+                    cen_vals = [(pw - 0.5 * (x0 + x1)) if folio_side[par] == "left" else 0.5 * (x0 + x1)
+                                for x0, x1, _, pw, _, _ in sub]
+                else:
+                    out_vals = [x0 if folio_side[par] == "left" else (pw - x1) for x0, x1, _, pw, _, _ in sub]
+                    cen_vals = [0.5 * (x0 + x1) if folio_side[par] == "left" else (pw - 0.5 * (x0 + x1))
+                                for x0, x1, _, pw, _, _ in sub]
+                iqr_outer_sum += float(np.subtract(*np.percentile(out_vals, [75, 25])))
+                iqr_center_sum += float(np.subtract(*np.percentile(cen_vals, [75, 25])))
+
+                by_digits: dict[int, list[int]] = {}
+                for i, item in enumerate(sub):
+                    pn = item[5].page_number
+                    if pn is not None and pn >= 1:
+                        by_digits.setdefault(len(str(pn)), []).append(i)
+                eligible = sorted(d for d, idxs in by_digits.items() if len(idxs) >= 4)
+                for a_idx in range(len(eligible)):
+                    for b_idx in range(a_idx + 1, len(eligible)):
+                        da, db = eligible[a_idx], eligible[b_idx]
+                        ia, ib = by_digits[da], by_digits[db]
+                        d_out = abs(float(np.median([out_vals[i] for i in ia])) - float(np.median([out_vals[i] for i in ib])))
+                        d_cen = abs(float(np.median([cen_vals[i] for i in ia])) - float(np.median([cen_vals[i] for i in ib])))
+                        digit_advs.append({
+                            "par": par, "digits": [da, db],
+                            "d_out_mm": round(d_out, 4),
+                            "d_cen_mm": round(d_cen, 4),
+                            "adv_mm": round(d_out - d_cen, 4),
+                        })
+
+            adv_vals = [d["adv_mm"] for d in digit_advs]
+            digit_center_better = bool(adv_vals) and max(adv_vals) >= 0.50 and min(adv_vals) >= -0.25
+            use_center_anchor = has_frame_badge and digit_center_better
+            for par in (0, 1):
+                anchor_mode[par] = "center" if use_center_anchor else folio_side[par]
+
+            dists = {}
+            for par in (0, 1):
+                sub = folio_obs[par]
+                am = anchor_mode[par]
+                if is_spread:
+                    g_dists = [
+                        (pw - (0.5 * (x0 + x1) if am == "center" else x0)) if folio_side[par] == "left"
+                        else (0.5 * (x0 + x1) if am == "center" else x1)
+                        for x0, x1, _, pw, _, _ in sub
+                    ]
+                    dists[par] = W - float(np.median(g_dists))
+                else:
+                    f_dists = [
+                        (0.5 * (x0 + x1) if am == "center" else x0) if folio_side[par] == "left"
+                        else (pw - (0.5 * (x0 + x1) if am == "center" else x1))
+                        for x0, x1, _, pw, _, _ in sub
+                    ]
+                    dists[par] = float(np.median(f_dists))
+            d_fore = max(4.0, 0.5 * (dists[0] + dists[1]))
+            for par in (0, 1):
+                folio_tx[par] = d_fore if folio_side[par] == "left" else (W - d_fore)
+        elif same_band and abs(mfx0 - 0.5) <= 0.10 and abs(mfx1 - 0.5) <= 0.10:
+            is_center_folio = True
+            anchor_mode = {0: "center", 1: "center"}
+            cx0_med = float(np.median([0.5 * (x0 + x1) - 0.5 * (pw - W) for x0, x1, _, pw, _, _ in folio_obs[0]]))
+            cx1_med = float(np.median([0.5 * (x0 + x1) - 0.5 * (pw - W) for x0, x1, _, pw, _, _ in folio_obs[1]]))
+            if abs(cx0_med - cx1_med) <= 0.015 * W:
+                c_shared = 0.5 * (cx0_med + cx1_med)
+                folio_tx = {0: c_shared, 1: c_shared}
+            else:
+                folio_tx = {0: cx0_med, 1: cx1_med}
+        elif same_band and abs(mfx0 - mfx1) <= 0.10 and abs(0.5 * (mfx0 + mfx1) - 0.5) >= 0.15:
+            is_single_side_folio = True
+            side = "left" if 0.5 * (mfx0 + mfx1) < 0.5 else "right"
+            folio_side = {0: side, 1: side}
+            anchor_mode = {0: side, 1: side}
+            s_dists = {}
+            for par in (0, 1):
+                sub = folio_obs[par]
+                vals = [x0 if side == "left" else (pw - x1) for x0, x1, _, pw, _, _ in sub]
+                s_dists[par] = max(4.0, float(np.median(vals)))
+            if abs(s_dists[0] - s_dists[1]) < 0.05 * W:
+                d_s = 0.5 * (s_dists[0] + s_dists[1])
+                folio_tx = {0: d_s if side == "left" else (W - d_s), 1: d_s if side == "left" else (W - d_s)}
+            else:
+                folio_tx = {par: (s_dists[par] if side == "left" else (W - s_dists[par])) for par in (0, 1)}
+        else:
+            has_folio_consensus = False
+
+        if has_folio_consensus:
+            is_top_band = (mfy0 < 0.5)
+            tys = {}
+            for par in (0, 1):
+                sub = folio_obs[par]
+                if is_top_band:
+                    tys[par] = float(np.median([cy for _, _, cy, _, _, _ in sub]))
+                else:
+                    tys[par] = H - float(np.median([ph - cy for _, _, cy, _, ph, _ in sub]))
+                med_nb_w[par] = float(np.median([x1 - x0 for x0, x1, *_ in sub]))
+                med_nb_h[par] = float(np.median([p.margin.nombre_box.height * 25.4 / p.dpi for *_, p in sub]))
+                am = anchor_mode[par]
+                rxs = [0.5 * (x0 + x1) if am == "center" else (x0 if am == "left" else x1) for x0, x1, *_ in sub]
+                raw_ref_x[par] = float(np.median(rxs))
+                raw_ref_y[par] = float(np.median([cy for _, _, cy, *_ in sub]))
+
+            if abs(tys[0] - tys[1]) < 0.05 * H:
+                y_sh = 0.5 * (tys[0] + tys[1])
+                folio_ty = {0: y_sh, 1: y_sh}
+            else:
+                folio_ty = tys
+
+    if not has_folio_consensus:
+        return set()
+    # --- Virtual type area & book-level S <= 8mm (center) vs S > 8mm (mirror) ---
+    arabic_folios = [
+        p for p in have
+        if p.page_number is not None and p.page_number_source in ("folio", "inverted_folio")
+    ]
+    if is_mirror_folio:
+        par0_fore_left = (folio_side[0] == "left")
+    elif arabic_folios:
+        par0_fore_left = (main_dir == "h")
+    else:
+        par0_fore_left = (main_dir == "v")
+
+    frames_par: dict[int, Box] = {}
+    vbounds_par: dict[int, tuple[float, float]] = {}
+    for par in (0, 1):
+        ps_par = [p for p in main_pages if logical_par[p.source.page_index] == par]
+        if len(ps_par) >= 3:
+            bxs = [
+                Box(
+                    bodies[id(p)][1].x0 * 25.4 / p.dpi,
+                    bodies[id(p)][1].y0 * 25.4 / p.dpi,
+                    bodies[id(p)][1].x1 * 25.4 / p.dpi,
+                    bodies[id(p)][1].y1 * 25.4 / p.dpi,
+                )
+                for p in ps_par
+            ]
+            bf = _type_frame(bxs)
+            frames_par[par] = bf
+            vbounds_par[par] = _virtual_frame_for_parity(ps_par, bodies, bf)
+
+    if not has_folio_consensus and (0 not in frames_par or 1 not in frames_par):
+        return set()
+
+    use_mirror = False
+    delta_center = 0.0
+    f_star = 0.0
+    g_star = 0.0
+    W_virt = W_type
+    S_book: Optional[float] = None
+    if 0 in vbounds_par and 1 in vbounds_par:
+        vx0_0, vx1_0 = vbounds_par[0]
+        vx0_1, vx1_1 = vbounds_par[1]
+        W_virt = 0.5 * ((vx1_0 - vx0_0) + (vx1_1 - vx0_1))
+        f0 = vx0_0 if par0_fore_left else (W - vx1_0)
+        g0 = (W - vx1_0) if par0_fore_left else vx0_0
+        f1 = (W - vx1_1) if par0_fore_left else vx0_1
+        g1 = vx0_1 if par0_fore_left else (W - vx1_1)
+        S_book = 0.5 * (abs(g0 - f0) / 2.0 + abs(g1 - f1) / 2.0)
+
+        if abs(g0 - g1) < abs(f0 - f1) and abs(f0 - f1) > 5.0:
+            g_orig = 0.5 * (g0 + g1)
+            f_orig = W - W_virt - g_orig
+        else:
+            f_orig = 0.5 * (f0 + f1)
+            g_orig = W - W_virt - f_orig
+
+        if is_spread or S_book <= 8.0:
+            use_mirror = False
+            f_star = 0.5 * (W - W_virt)
+            g_star = f_star
+            delta_center = f_star - f_orig
+        else:
+            use_mirror = True
+            f_star = f_orig
+            g_star = g_orig
+            delta_center = 0.0
+
+    # Clamp centering shift so that at least 75% of folio pages stay within
+    # full-content no-clip bounds and don't split between clamped and unclamped.
+    if not use_mirror and has_folio_consensus and is_mirror_folio and abs(delta_center) > 1e-6:
+        dc_mins: list[float] = []
+        dc_maxs: list[float] = []
+        for par in (0, 1):
+            am = anchor_mode[par]
+            tx_orig = folio_tx[par]
+            is_left = folio_side[par] == "left"
+            for x0, x1, _, pw, ph, p in folio_obs[par]:
+                k = 25.4 / p.dpi
+                c_full = _protected_box(p, p.dpi)
+                if p.margin.content is not None:
+                    c_full = Box(
+                        min(c_full.x0, p.margin.content.x0),
+                        min(c_full.y0, p.margin.content.y0),
+                        max(c_full.x1, p.margin.content.x1),
+                        max(c_full.y1, p.margin.content.y1),
+                    )
+                c_full = _trim_bleed(p, p.dpi, c_full)
+                px0 = c_full.x0 * k
+                px1 = c_full.x1 * k
+                px0_pad = max(0.0, px0 - min(1.2, max(0.0, px0)))
+                px1_pad = min(pw, px1 + min(1.2, max(0.0, pw - px1)))
+                tw_p = max(W, px1_pad - px0_pad)
+                u_min_nc = 0.5 * pw - 0.5 * tw_p - px0_pad
+                u_max_nc = 0.5 * pw + 0.5 * tw_p - px1_pad
+                cur_x = 0.5 * (x0 + x1) if am == "center" else (x0 if am == "left" else x1)
+                u_base = 0.5 * pw - (cur_x - tx_orig + 0.5 * W)
+                if is_left:
+                    dc_mins.append(u_min_nc - u_base)
+                    dc_maxs.append(u_max_nc - u_base)
+                else:
+                    dc_mins.append(u_base - u_max_nc)
+                    dc_maxs.append(u_base - u_min_nc)
+        if dc_mins:
+            if delta_center < 0.0:
+                delta_center = min(0.0, max(delta_center, float(np.percentile(dc_mins, 75))))
+            else:
+                delta_center = max(0.0, min(delta_center, float(np.percentile(dc_maxs, 25))))
+
+    # Shift folio target by delta_center when centering (S <= 8mm)
+    if not use_mirror and has_folio_consensus and is_mirror_folio and abs(delta_center) > 1e-6:
+        d_fore_eff = max(4.0, d_fore + delta_center)
+        for par in (0, 1):
+            folio_tx[par] = d_fore_eff if folio_side[par] == "left" else (W - d_fore_eff)
+
+    # A centred folio is centred on the type area, not on the paper: the
+    # original keeps the type area toward the gutter, so its offset from the
+    # paper centre swaps sign between the two faces of a sheet. When the
+    # virtual frame is centred, place the folio by its offset from that frame.
+    if (not use_mirror and has_folio_consensus and is_center_folio
+            and 0 in vbounds_par and 1 in vbounds_par):
+        offs = {}
+        for par in (0, 1):
+            vc = 0.5 * (vbounds_par[par][0] + vbounds_par[par][1])
+            offs[par] = float(np.median([0.5 * (x0 + x1) - vc for x0, x1, *_ in folio_obs[par]]))
+        if abs(offs[0] - offs[1]) <= 0.015 * W:
+            offs = {0: 0.5 * (offs[0] + offs[1]), 1: 0.5 * (offs[0] + offs[1])}
+        folio_tx = {par: 0.5 * W + offs[par] for par in (0, 1)}
+
+    # Minimal canvas widening for outer-protruding folios/headers (only when centering, not S > 8mm)
+    if has_folio_consensus and not is_spread and not use_mirror:
+        req_ws = []
+        for par in (0, 1):
+            am = anchor_mode[par]
+            tx = folio_tx[par]
+            for x0, x1, _, _, _, p in folio_obs[par]:
+                k = 25.4 / p.dpi
+                c = p.margin.content
+                cur_x = 0.5 * (x0 + x1) if am == "center" else (x0 if am == "left" else x1)
+                cx0_want = cur_x - tx
+                if cx0_want <= c.x0 * k:
+                    req_ws.append(c.x1 * k - cx0_want)
+        if req_ws:
+            w_p85 = float(np.percentile(req_ws, 85))
+            if W < w_p85 <= W + 6.0:
+                delta_w = w_p85 - W
+                W = w_p85
+                if is_mirror_folio:
+                    for par in (0, 1):
+                        if folio_side[par] == "right":
+                            folio_tx[par] += delta_w
+                elif is_center_folio:
+                    for par in (0, 1):
+                        folio_tx[par] += 0.5 * delta_w
+                elif is_single_side_folio and folio_side[0] == "right":
+                    for par in (0, 1):
+                        folio_tx[par] += delta_w
+
+    body_tx: dict[int, float] = {}
+    body_ty: dict[int, float] = {}
+    body_use_x1: dict[int, bool] = {0: (main_dir == "v"), 1: (main_dir == "v")}
+    use_bottom_y = False
+    if 0 in frames_par and 1 in frames_par:
+        for par in (0, 1):
+            ps_par_full = [
+                p for p in main_pages
+                if logical_par[p.source.page_index] == par
+                and (bodies[id(p)][1].width if main_dir == "h" else bodies[id(p)][1].height) * 25.4 / p.dpi
+                >= 0.85 * (W_type if main_dir == "h" else H_type)
+            ]
+            if len(ps_par_full) >= 4:
+                x0s = np.array([bodies[id(p)][1].x0 * 25.4 / p.dpi for p in ps_par_full])
+                x1s = np.array([bodies[id(p)][1].x1 * 25.4 / p.dpi for p in ps_par_full])
+                mad0 = float(np.median(np.abs(x0s - np.median(x0s))))
+                mad1 = float(np.median(np.abs(x1s - np.median(x1s))))
+                if mad1 + 0.3 < mad0:
+                    body_use_x1[par] = True
+                elif mad0 + 0.3 < mad1:
+                    body_use_x1[par] = False
+            fore_left = par0_fore_left if par == 0 else (not par0_fore_left)
+            vx0_target = (0.5 * (W - W_virt)) if not use_mirror else (f_star if fore_left else g_star)
+            x0_target = vx0_target + (frames_par[par].x0 - vbounds_par[par][0])
+            x1_target = x0_target + W_type
+            body_tx[par] = x1_target if body_use_x1[par] else x0_target
+
+        dy0 = abs(frames_par[0].y0 - frames_par[1].y0)
+        dy1 = abs(frames_par[0].y1 - frames_par[1].y1)
+        if dy1 < 3.0 and dy0 > 5.0:
+            use_bottom_y = True
+            y1_star = 0.5 * (frames_par[0].y1 + frames_par[1].y1)
+            body_ty = {0: y1_star, 1: y1_star}
+        else:
+            y0_0, y0_1 = frames_par[0].y0, frames_par[1].y0
+            if abs(y0_0 - y0_1) < 0.05 * H:
+                y_sh = 0.5 * (y0_0 + y0_1)
+                body_ty = {0: y_sh, 1: y_sh}
+            else:
+                body_ty = {0: y0_0, 1: y0_1}
+
+    # --- Per-page systematic reference, outlier gate G_anchor, and constrained placement ---
+    def is_trusted_folio(p) -> bool:
+        m = p.margin
+        nb_src = getattr(m, "nombre_source", None)
+        if nb_src == "manual":
+            return True
+        if p.page_number is None:
+            return False
+        if p.page_number_source in ("inferred", "folio_roman"):
+            return False
+        return p.page_number_source is not None or nb_src in ("folio", "ocr")
+
+    trusted_ref_x: dict[int, float] = {}
+    trusted_ref_y: dict[int, float] = {}
+    trusted_mad_x: dict[int, float] = {}
+    trusted_mad_y: dict[int, float] = {}
+    trusted_nb_w: dict[int, float] = {}
+    trusted_nb_h: dict[int, float] = {}
+    has_trusted_stats: dict[int, bool] = {0: False, 1: False}
+    for par in (0, 1):
+        am = anchor_mode[par]
+        t_obs = [item for item in folio_obs[par] if is_trusted_folio(item[5])]
+        if len(t_obs) >= 4:
+            txs = np.array([
+                0.5 * (x0 + x1) if am == "center" else (x0 if am == "left" else x1)
+                for x0, x1, *_ in t_obs
+            ])
+            tys_obs = np.array([cy for _, _, cy, *_ in t_obs])
+            tws = np.array([x1 - x0 for x0, x1, *_ in t_obs])
+            ths = np.array([p.margin.nombre_box.height * 25.4 / p.dpi for *_, p in t_obs])
+            rx = float(np.median(txs))
+            ry = float(np.median(tys_obs))
+            trusted_ref_x[par] = rx
+            trusted_ref_y[par] = ry
+            trusted_mad_x[par] = float(np.median(np.abs(txs - rx)))
+            trusted_mad_y[par] = float(np.median(np.abs(tys_obs - ry)))
+            trusted_nb_w[par] = float(np.median(tws))
+            trusted_nb_h[par] = float(np.median(ths))
+            has_trusted_stats[par] = True
+
+    def raw_folio_desire(p, *, check_body: bool = True):
+        m = p.margin
+        nb = m.nombre_box
+        if not (has_folio_consensus and nb):
+            return None
+        if getattr(m, "nombre_source", None) == "geom":
+            return None
+        if getattr(m, "tinted", False) or getattr(m, "fill", False) or Flag.CONTENT_SCALED_DOWN in p.flags:
+            return None
+        k = 25.4 / p.dpi
+        pw, ph = m.page_w * k, m.page_h * k
+        par = logical_par[p.source.page_index]
+        nw, nh = nb.width * k, nb.height * k
+        am = anchor_mode[par]
+        cur_x = 0.5 * (nb.x0 + nb.x1) * k if am == "center" else (nb.x0 * k if am == "left" else nb.x1 * k)
+        cur_y = 0.5 * (nb.y0 + nb.y1) * k
+        u = 0.5 * pw - (cur_x - folio_tx[par] + 0.5 * W)
+        v = 0.5 * ph - (cur_y - folio_ty[par] + 0.5 * H)
+        # A roman front-matter folio is read as part of a verified sequence, so
+        # it is a real folio, not a stray mark: it stays out of the consensus
+        # (front matter may be set apart) but, once in the same band and side,
+        # it anchors its page like a trusted folio. Front-matter text is set
+        # differently from the body, so the body is no fallback for it.
+        if not is_trusted_folio(p) and p.page_number_source != "folio_roman":
+            if not has_trusted_stats[par]:
+                return None
+            tw_med = trusted_nb_w[par]
+            th_med = trusted_nb_h[par]
+            if not (min(0.35 * tw_med, 0.5) <= nw <= max(1.8 * tw_med, tw_med + 2.5)):
+                return None
+            if not (0.60 * th_med <= nh <= max(1.5 * th_med, th_med + 1.2)):
+                return None
+            if not is_spread and (abs(cur_x - trusted_ref_x[par]) > 8.0 or abs(cur_y - trusted_ref_y[par]) > 10.0):
+                return None
+            if is_spread and abs(cur_y - trusted_ref_y[par]) > 14.0:
+                return None
+            tol_x = max(1.5, 4.0 * trusted_mad_x[par])
+            tol_y = max(1.5, 4.0 * trusted_mad_y[par])
+            if abs(cur_x - trusted_ref_x[par]) > tol_x or abs(cur_y - trusted_ref_y[par]) > tol_y:
+                if not check_body:
+                    return None
+                bd = _raw_body_desire(p)
+                if bd is None or abs(u - bd[0]) > 2.5 or (bd[1] is not None and abs(v - bd[1]) > 2.5):
+                    return None
+        else:
+            if nh > max(med_nb_h[par] * 2.2, med_nb_h[par] + 3.5) or nw > max(med_nb_w[par] * 3.5, med_nb_w[par] + 8.0):
+                return None
+            if not is_spread and (abs(cur_x - raw_ref_x[par]) > 8.0 or abs(cur_y - raw_ref_y[par]) > 10.0):
+                return None
+            if is_spread and abs(cur_y - raw_ref_y[par]) > 14.0:
+                return None
+        return u, v
+
+    folio_desires_by_par: dict[int, list[tuple[float, float]]] = {0: [], 1: []}
+    folio_body_x_out: dict[int, list[float]] = {0: [], 1: []}
+    folio_body_y_out: dict[int, list[float]] = {0: [], 1: []}
+    for p in have:
+        if not is_trusted_folio(p):
+            continue
+        fd = raw_folio_desire(p)
+        if fd is not None:
+            par = logical_par[p.source.page_index]
+            folio_desires_by_par[par].append(fd)
+            if id(p) in bodies and bodies[id(p)][0] == main_dir:
+                b = bodies[id(p)][1]
+                k = 25.4 / p.dpi
+                long_span = (b.width if main_dir == "h" else b.height) * k
+                ref_span = W_type if main_dir == "h" else H_type
+                if long_span >= 0.85 * ref_span and (not use_bottom_y or b.height * k >= 0.85 * H_type):
+                    pw, ph = p.margin.page_w * k, p.margin.page_h * k
+                    bx = (b.x1 if body_use_x1[par] else b.x0) * k
+                    by = (b.y1 if use_bottom_y else b.y0) * k
+                    folio_body_x_out[par].append(bx - (0.5 * pw - 0.5 * W - fd[0]))
+                    folio_body_y_out[par].append(by - (0.5 * ph - 0.5 * H - fd[1]))
+
+    # Calibrate body targets to match folio-aligned pages so un-folioed body pages
+    # (e.g. page_number_source='inferred') never jump relative to folio-aligned pages.
+    for par in (0, 1):
+        if len(folio_body_x_out[par]) >= 4:
+            body_tx[par] = float(np.median(folio_body_x_out[par]))
+        if len(folio_body_y_out[par]) >= 4:
+            body_ty[par] = float(np.median(folio_body_y_out[par]))
+
+    def _raw_body_desire(p) -> Optional[tuple[float, float]]:
+        par = logical_par[p.source.page_index]
+        if id(p) not in bodies or bodies[id(p)][0] != main_dir or par not in body_tx:
+            return None
+        b = bodies[id(p)][1]
+        k = 25.4 / p.dpi
+        long_span = (b.width if main_dir == "h" else b.height) * k
+        ref_span = W_type if main_dir == "h" else H_type
+        if long_span < 0.85 * ref_span:
+            return None
+        pw, ph = p.margin.page_w * k, p.margin.page_h * k
+        bx = (b.x1 if body_use_x1[par] else b.x0) * k
+        by = (b.y1 if use_bottom_y else b.y0) * k
+        bu = 0.5 * pw - (bx - body_tx[par] + 0.5 * W)
+        if use_bottom_y and b.height * k < 0.85 * H_type:
+            bv = None
+        else:
+            bv = 0.5 * ph - (by - body_ty[par] + 0.5 * H)
+        return bu, bv
+
+    body_desires_by_par: dict[int, list[tuple[float, float]]] = {0: [], 1: []}
+    for p in have:
+        if getattr(p.margin, "tinted", False) or getattr(p.margin, "fill", False):
+            continue
+        bd = _raw_body_desire(p)
+        if bd is not None and bd[1] is not None:
+            body_desires_by_par[logical_par[p.source.page_index]].append((bd[0], bd[1]))
+
+    # For books/parities with too few OCR-confirmed folios, allow consistent
+    # nombre_source=='folio' detections if their offset relative to the body is tight.
+    for par in (0, 1):
+        if has_trusted_stats[par]:
+            continue
+        am = anchor_mode[par]
+        f_obs = [
+            item for item in folio_obs[par]
+            if getattr(item[5].margin, "nombre_source", None) == "folio"
+        ]
+        if len(f_obs) < 6:
+            continue
+        dxs: list[float] = []
+        dys: list[float] = []
+        for x0, x1, cy, pw, ph, p in f_obs:
+            bd = _raw_body_desire(p)
+            if bd is None or bd[1] is None:
+                continue
+            cur_x = 0.5 * (x0 + x1) if am == "center" else (x0 if am == "left" else x1)
+            u_f = 0.5 * pw - (cur_x - folio_tx[par] + 0.5 * W)
+            v_f = 0.5 * ph - (cy - folio_ty[par] + 0.5 * H)
+            dxs.append(u_f - bd[0])
+            dys.append(v_f - bd[1])
+        if len(dxs) >= 6:
+            dx_arr = np.asarray(dxs)
+            dy_arr = np.asarray(dys)
+            dx_med = float(np.median(dx_arr))
+            dy_med = float(np.median(dy_arr))
+            mad_dx = float(np.median(np.abs(dx_arr - dx_med)))
+            mad_dy = float(np.median(np.abs(dy_arr - dy_med)))
+            iqr_dx = float(np.percentile(dx_arr, 75) - np.percentile(dx_arr, 25))
+            iqr_dy = float(np.percentile(dy_arr, 75) - np.percentile(dy_arr, 25))
+            p90_dx = float(np.percentile(np.abs(dx_arr - dx_med), 90))
+            p90_dy = float(np.percentile(np.abs(dy_arr - dy_med), 90))
+            tws_arr = np.array([x1 - x0 for x0, x1, *_ in f_obs])
+            tw_med = float(np.median(tws_arr))
+            tw_iqr = float(np.percentile(tws_arr, 75) - np.percentile(tws_arr, 25))
+            if (mad_dx <= 1.2 and mad_dy <= 1.2
+                    and iqr_dx <= 1.5 and iqr_dy <= 1.5
+                    and p90_dx <= 1.8 and p90_dy <= 1.8
+                    and tw_iqr <= max(0.5, 0.5 * tw_med)):
+                txs = np.array([
+                    0.5 * (x0 + x1) if am == "center" else (x0 if am == "left" else x1)
+                    for x0, x1, *_ in f_obs
+                ])
+                tys_obs = np.array([cy for _, _, cy, *_ in f_obs])
+                tws = np.array([x1 - x0 for x0, x1, *_ in f_obs])
+                ths = np.array([p.margin.nombre_box.height * 25.4 / p.dpi for *_, p in f_obs])
+                rx = float(np.median(txs))
+                ry = float(np.median(tys_obs))
+                trusted_ref_x[par] = rx
+                trusted_ref_y[par] = ry
+                trusted_mad_x[par] = float(np.median(np.abs(txs - rx)))
+                trusted_mad_y[par] = float(np.median(np.abs(tys_obs - ry)))
+                trusted_nb_w[par] = float(np.median(tws))
+                trusted_nb_h[par] = float(np.median(ths))
+                has_trusted_stats[par] = True
+                for *_, p in f_obs:
+                    fd = raw_folio_desire(p, check_body=True)
+                    if fd is not None:
+                        folio_desires_by_par[par].append(fd)
+
+    u_sys: dict[int, float] = {}
+    v_sys: dict[int, float] = {}
+    g_anchor_x: dict[int, float] = {}
+    for par in (0, 1):
+        fore_left = par0_fore_left if par == 0 else (not par0_fore_left)
+        ref_desires = (
+            folio_desires_by_par[par]
+            if len(folio_desires_by_par[par]) >= 4
+            else body_desires_by_par[par]
+        )
+        if len(ref_desires) >= 4:
+            u_sys[par] = float(np.median([x[0] for x in ref_desires]))
+            v_sys[par] = float(np.median([x[1] for x in ref_desires]))
+            res_u = [x[0] - u_sys[par] for x in ref_desires]
+            mad = float(np.median(np.abs(np.asarray(res_u) - np.median(res_u))))
+            g_anchor_x[par] = float(np.clip(6.0 * mad + 3.0, 5.0, 12.0 if is_spread else 10.0))
+        else:
+            # Systematic horizontal shift relative to original mirror position:
+            # delta_center > 0 means move inward from fore-edge (+x if fore_left else -x).
+            u_sys[par] = 0.0 if use_mirror else (delta_center if fore_left else -delta_center)
+            v_sys[par] = 0.0
+            g_anchor_x[par] = 10.0
+
+    M_lim = 16.0 if is_spread else 10.0
+    aligned_ids: set[int] = set()
+    anchored_uv: dict[int, list[tuple[float, float]]] = {0: [], 1: []}
+    unanchored_pages: list = []
+
+    def _place_with_shift(
+        p, u_des: float, v_des: float, *, has_tf: bool = False,
+    ) -> tuple[float, float]:
+        m = p.margin
+        k = 25.4 / p.dpi
+        px_per_mm = p.dpi / 25.4
+        pw, ph = m.page_w * k, m.page_h * k
+        c_full = _protected_box(p, p.dpi)
+        if not has_tf and m.content is not None:
+            c_full = Box(
+                min(c_full.x0, m.content.x0),
+                min(c_full.y0, m.content.y0),
+                max(c_full.x1, m.content.x1),
+                max(c_full.y1, m.content.y1),
+            )
+        c_full = _trim_bleed(p, p.dpi, c_full)
+        c_prot = c_full
+        nb = m.nombre_box
+        par = logical_par[p.source.page_index]
+        if nb is not None and has_tf and has_folio_consensus:
+            side = folio_side[par]
+            cx0, cy0, cx1, cy1 = c_full.x0, c_full.y0, c_full.x1, c_full.y1
+            if side == "left":
+                cx0 = max(cx0, nb.x0)
+            elif side == "right":
+                cx1 = min(cx1, nb.x1)
+            if folio_ty[par] > 0.5 * H:
+                cy1 = min(cy1, nb.y1)
+            else:
+                cy0 = max(cy0, nb.y0)
+            c_prot = Box(cx0, cy0, cx1, cy1)
+
+        def _compute_crop(prot_box: Box) -> tuple[float, float, float, float, float, float]:
+            px0, py0, px1, py1 = prot_box.x0 * k, prot_box.y0 * k, prot_box.x1 * k, prot_box.y1 * k
+            # Keep at least 1.2mm edge clearance when the original page had >= 1.2mm,
+            # preventing no-clip clamping from pushing marks into the 1.0mm edge band.
+            px0_pad = max(0.0, px0 - min(1.2, max(0.0, px0)))
+            py0_pad = max(0.0, py0 - min(1.2, max(0.0, py0)))
+            px1_pad = min(pw, px1 + min(1.2, max(0.0, pw - px1)))
+            py1_pad = min(ph, py1 + min(1.2, max(0.0, ph - py1)))
+
+            tw = max(W, px1_pad - px0_pad)
+            th = max(H, py1_pad - py0_pad)
+            u_min_nc = 0.5 * pw - 0.5 * tw - px0_pad
+            u_max_nc = 0.5 * pw + 0.5 * tw - px1_pad
+            v_min_nc = 0.5 * ph - 0.5 * th - py0_pad
+            v_max_nc = 0.5 * ph + 0.5 * th - py1_pad
+
+            u = float(np.clip(u_des, -M_lim, M_lim))
+            v = float(np.clip(v_des, -M_lim, M_lim))
+            u = float(np.clip(u, u_min_nc, u_max_nc))
+            v = float(np.clip(v, v_min_nc, v_max_nc))
+
+            cx0 = (0.5 * pw - 0.5 * tw - u) * px_per_mm
+            cy0 = (0.5 * ph - 0.5 * th - v) * px_per_mm
+            return u, v, cx0, cy0, tw, th
+
+        u, v, cx0, cy0, tw, th = _compute_crop(c_prot)
+        tw_px = tw * px_per_mm
+        th_px = th * px_per_mm
+        if c_prot is not c_full and _clips_interior_ocr_text(p, Box(cx0, cy0, cx0 + tw_px, cy0 + th_px), p.dpi):
+            u, v, cx0, cy0, tw, th = _compute_crop(c_full)
+            tw_px = tw * px_per_mm
+            th_px = th * px_per_mm
+
+        m.target_w = int(round(W * px_per_mm))
+        m.target_h = int(round(H * px_per_mm))
+        m.crop = Box(cx0, cy0, cx0 + tw_px, cy0 + th_px)
+        if tw > W + 0.05 or th > H + 0.05:
+            if Flag.CONTENT_SCALED_DOWN not in p.flags:
+                p.flags.append(Flag.CONTENT_SCALED_DOWN)
+        else:
+            p.flags = [f for f in p.flags if f != Flag.CONTENT_SCALED_DOWN]
+        return u, v
+
+    folio_layout = (
+        "mirror" if is_mirror_folio
+        else ("center" if is_center_folio else ("single_side" if is_single_side_folio else "none"))
+    )
+    adv_vals = [d["adv_mm"] for d in digit_advs]
+    debug_base = {
+        "folio_layout": folio_layout,
+        "has_frame_badge": has_frame_badge,
+        "frame_frac": round(frame_frac, 4),
+        "digit_advs": digit_advs,
+        "digit_max_adv_mm": round(max(adv_vals), 4) if adv_vals else None,
+        "iqr_outer_sum_mm": round(iqr_outer_sum, 4),
+        "iqr_center_sum_mm": round(iqr_center_sum, 4),
+        "use_mirror": use_mirror,
+        "s_book_mm": round(S_book, 4) if S_book is not None else None,
+    }
+
+    for p in have:
+        m = p.margin
+        if m.fill:
+            aligned_ids.add(id(p))
+            continue
+        k = 25.4 / p.dpi
+        pw, ph = m.page_w * k, m.page_h * k
+        par = logical_par[p.source.page_index]
+        p.placement_debug = {
+            **debug_base,
+            "logical_parity": par,
+            "anchor_mode": anchor_mode[par],
+        }
+        has_tf = bool(m.nombre_box and is_trusted_folio(p))
+
+        if is_sheet_anomaly(pw, ph, has_tf) or getattr(m, "tinted", False):
+            _place_with_shift(p, 0.0, 0.0, has_tf=has_tf)
+            continue
+
+        fd = raw_folio_desire(p)
+        if fd is not None and abs(fd[0] - u_sys[par]) <= g_anchor_x[par] and abs(fd[1] - v_sys[par]) <= (14.0 if is_spread else 10.0):
+            u, v = _place_with_shift(p, fd[0], fd[1], has_tf=has_tf)
+            anchored_uv[par].append((u, v))
+            aligned_ids.add(id(p))
+            continue
+
+        bd = _raw_body_desire(p)
+        if bd is not None:
+            bu = bd[0]
+            bv = v_sys[par] if bd[1] is None else bd[1]
+            if abs(bu - u_sys[par]) <= g_anchor_x[par] and abs(bv - v_sys[par]) <= (14.0 if is_spread else 10.0):
+                u, v = _place_with_shift(p, bu, bv, has_tf=has_tf)
+                anchored_uv[par].append((u, v))
+                aligned_ids.add(id(p))
+                continue
+
+        unanchored_pages.append(p)
+
+    # Pages without a folio or virtual-frame anchor move by the same-side median
+    # net shift (including centering systematic shift), projected to no-clip.
+    u_med: dict[int, float] = {}
+    v_med: dict[int, float] = {}
+    for par in (0, 1):
+        if anchored_uv[par]:
+            u_med[par] = float(np.median([uv[0] for uv in anchored_uv[par]]))
+            v_med[par] = float(np.median([uv[1] for uv in anchored_uv[par]]))
+        else:
+            u_med[par] = u_sys[par]
+            v_med[par] = v_sys[par]
+
+    for p in unanchored_pages:
+        par = logical_par[p.source.page_index]
+        _place_with_shift(p, u_med[par], v_med[par])
+
+    return aligned_ids
+
+
+def normalize_margins(
+    pages,
+    output_margin_mm: float = 5.0,
+    *,
+    insert_before: Optional[Sequence[int]] = None,
+) -> None:
     """Uniform page size with type-area registration (Pass 1) and robust
     folio-aligned refinement (Pass 2b/3) when trusted folios are present.
 
     Pass 1 registers pages on the type area's start corner (top-right in
     tategaki, top-left in yokogaki) and establishes uniform target_w/h.
-    Pass 2b/3 aligns trusted folios (outer edge per parity in X, shared height
-    in Y, or center in X for centered folios) via pure translation only, gated
-    by book-level consensus, per-page outlier/size/shift caps, and a strict
+    Pass 2b/3 aligns trusted folios (outer edge or center in X, and a
+    parity-specific baseline in Y) via pure translation only, gated
+    by book-level consensus, per-page outlier/size checks, and a strict
     no-clip clamp. Books without enough trusted folios stay at Pass 1.
     Idempotent: repeated calls produce identical crops."""
     pass1 = normalize_margins_pass1(pages, output_margin_mm=output_margin_mm)
     if pass1:
-        _refine_margins_with_nombre(pages, pass1)
+        have = [p for p in pages if not p.blank and p.margin and p.margin.content and p.dpi]
+        if pass1.get("use_dpi") and len(have) >= 6:
+            aligned_ids = _normalize_margins_unified(
+                pages, have, output_margin_mm=output_margin_mm, insert_before=insert_before,
+            )
+            if aligned_ids:
+                return
+        report = _refine_margins_with_nombre(pages, pass1)
         place_matter_pages(pages, pass1)
         from ..duplex import apply_duplex_translation_exceptions
-        apply_duplex_translation_exceptions(pages)
+        apply_duplex_translation_exceptions(pages, skip_ids=report.mapped_body_ids)
 
 
 MATTER_MIN_REF_PAGES = 6   # folio pages per parity needed to know the mean correction

@@ -93,6 +93,21 @@ def test_detect_tinted_pages_halftone_blank_body_partial():
     assert flags[7] is False           # partial tint box: not tinted
 
 
+def test_detect_tinted_pages_panel_with_white_margins():
+    """A shaded panel filling the type area is not a tinted sheet."""
+    body_imgs = [_make_body_img() for _ in range(5)]
+    panel = _make_body_img()
+    # Panel covers the whole inner 94% but stops ~7% short of every edge.
+    panel[56:744, 42:558] = 210
+    sheet = np.full((800, 600, 3), 210, dtype=np.uint8)
+    sheet[100:700:40, 80:520] = 20
+    imgs = body_imgs + [panel, sheet]
+    pages = [_page(i, Box(80, 100, 520, 700)) for i in range(len(imgs))]
+    flags = detect_tinted_pages(pages, [compute_page_tint_stats(im) for im in imgs])
+    assert flags[5] is False   # white margins all round: a panel
+    assert flags[6] is True    # tinted out to the edges: a tinted sheet
+
+
 def test_tinted_page_placement_fill_and_no_whiteout():
     # Body pages define target_w/h around 500x700; tinted sheet is 600x800
     # -> within FULL_BLEED_MAX_CUT? Wait: 600/500 = 1.2 > 1.1, so make body 580x780

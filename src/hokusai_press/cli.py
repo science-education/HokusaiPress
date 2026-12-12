@@ -173,6 +173,7 @@ def _run_one(payload: dict) -> dict:
         runtime=payload["runtime"], pages=payload["pages"],
         keep_orientation=payload.get("keep_orientation", False),
         align_nombre=payload.get("align_nombre", True),
+        show_through=payload.get("show_through", False),
         highlighter_stroke_adjust=payload.get("highlighter_stroke_adjust", 0.0),
         **({"stages": payload["stages"]} if "stages" in payload else {}),
         **({"spread": payload["spread"]} if "spread" in payload else {}),
@@ -391,6 +392,9 @@ def main(argv=None) -> int:
                             "(fast for debugging)")
     p_run.add_argument("--no-nombre-align", action="store_true",
                        help="ノンブル基準の追加整列を省略し、版面基準の調整を行う")
+    p_run.add_argument("--show-through", action="store_true",
+                       help="裏ページを鏡像で重ねて裏写りを測り、出力から差し引く"
+                            "（各ページを1回余分に読むため既定ではオフ）")
 
     p_ocr = sub.add_parser(
         "ocr", help="replace the text layer of finished PDFs (images kept as is)")
@@ -523,6 +527,10 @@ def main(argv=None) -> int:
     p_remargin.add_argument("--no-nombre-align", action="store_true",
                             help="disable 3-pass folio-aligned margin refinement "
                                  "(use Pass-1 type-area alignment only)")
+    p_remargin.add_argument("--show-through", action="store_true",
+                            help="re-measure the verso ghost of every page and "
+                                 "subtract it from the output (one more load per "
+                                 "page; without it stored measurements are kept)")
 
     p_cover = sub.add_parser(
         "cover",
@@ -713,6 +721,7 @@ def main(argv=None) -> int:
                 "pages": pages_sel,
                 "keep_orientation": args.keep_orientation,
                 "align_nombre": not args.no_nombre_align,
+                "show_through": args.show_through,
                 "highlighter_stroke_adjust": args.highlighter_stroke_adjust,
                 **({"spread": spread} if spread != SpreadOptions() else {}),
                 **({"stages": stages} if stages != StageOptions() else {}),
@@ -1045,7 +1054,8 @@ def main(argv=None) -> int:
                     n = recompute_shadows_and_margins(
                         store, doc_id, src, output_margin_mm=args.output_margin_mm,
                         max_workers=args.workers,
-                        align_nombre=not args.no_nombre_align)
+                        align_nombre=not args.no_nombre_align,
+                        show_through=args.show_through)
                     summary = rebuild(doc_id, src, out, db_path=args.db,
                                       max_workers=args.workers,
                                       use_processes=args.process_pool,

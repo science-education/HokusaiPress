@@ -397,7 +397,15 @@ setMode(localStorage.getItem('hp_mode') || 'gray');   // restore last mode
             ink_valley=_doc_ink_valley(doc_id),
             highlighter_stroke_adjust=store.get_doc_meta(doc_id).get("highlighter_stroke_adjust", 0.0),
         )
-        png = output_preview(_load_original(row.params), row.params, settings)
+        verso = None
+        show = row.params.show_through
+        other = store.get_page(doc_id, show.verso) if show is not None else None
+        if other is not None:
+            from ..source import load_single, orient
+
+            verso = orient(load_single(other.params.source.path,
+                                       other.params.source.raw_page_index)[0], other.params.source)
+        png = output_preview(_load_original(row.params), row.params, settings, verso)
         return Response(content=png, media_type="image/png",
                         headers={"Cache-Control": "no-store"})
 
@@ -590,6 +598,7 @@ setMode(localStorage.getItem('hp_mode') || 'gray');   // restore last mode
                if m.nombre_box else None)
         m.nombre_box = Box(edit.x0, edit.y0, edit.x1, edit.y1)
         m.nombre_source = "manual"
+        params.folio_sequence_shift = None
         store.log_decision(doc_id, page_index, edit.decided_by, "nombre",
                            old, [edit.x0, edit.y0, edit.x1, edit.y1],
                            page_features(params))
@@ -610,6 +619,7 @@ setMode(localStorage.getItem('hp_mode') || 'gray');   // restore last mode
             raise HTTPException(404, "no nombre to delete")
         params.margin.nombre_box = None    # normalize falls back to centering
         params.margin.nombre_source = None
+        params.folio_sequence_shift = None
         store.log_decision(doc_id, page_index, "human", "nombre_delete",
                            None, None, page_features(params))
         store.upsert_page(doc_id, page_index, params)

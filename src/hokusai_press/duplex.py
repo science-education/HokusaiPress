@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable, Collection, Optional
 
 import cv2
 import numpy as np
@@ -171,6 +171,8 @@ def determine_duplex_pairing(
 def apply_duplex_translation_exceptions(
     pages: list[PageParams],
     pairing: Optional[DuplexPairing] = None,
+    *,
+    skip_ids: Collection[int] = (),
 ) -> dict:
     """Part B: 3-stage translation exception for body pages with unreliable folio.
 
@@ -178,6 +180,8 @@ def apply_duplex_translation_exceptions(
       1. Copy partner's residual (negate X, keep Y) around same-parity median.
       2. If that clips interior OCR text, fall back to same-parity median.
       3. If that also clips, revert to base crop (uncorrected) and record warning.
+
+    Pages already placed from a folio-derived body position are skipped.
     """
     from .geometry.margin import _clips_interior_ocr_text, folio_not_found
 
@@ -210,6 +214,8 @@ def apply_duplex_translation_exceptions(
     for i in range(lo, hi + 1):
         p = pages[i]
         m = p.margin
+        if id(p) in skip_ids:
+            continue
         if p.blank or not (m and m.crop and m.page_w and m.page_h):
             continue
         if m.fill or getattr(m, "tinted", False) or Flag.CONTENT_SCALED_DOWN in p.flags:
@@ -232,8 +238,10 @@ def apply_duplex_translation_exceptions(
 
         rj_x = oj[0] - pairing.med[slots[j] % 2][0]
         rj_y = oj[1] - pairing.med[slots[j] % 2][1]
-        ox_p = pairing.med[slots[i] % 2][0] - rj_x
-        oy_p = pairing.med[slots[i] % 2][1] + rj_y
+        is_spread = any(getattr(q.source, "spread_side", None) for q in pages if not q.blank)
+        m_lim = 16.0 if is_spread else 10.0
+        ox_p = float(np.clip(pairing.med[slots[i] % 2][0] - rj_x, -m_lim, m_lim))
+        oy_p = float(np.clip(pairing.med[slots[i] % 2][1] + rj_y, -m_lim, m_lim))
         x0 = m.page_w / 2.0 + ox_p * px_per_mm - cw / 2.0
         y0 = m.page_h / 2.0 + oy_p * px_per_mm - ch / 2.0
         cand_partner = Box(x0, y0, x0 + cw, y0 + ch)
@@ -253,7 +261,8 @@ def apply_duplex_translation_exceptions(
             result["partner"].append(i)
             continue
 
-        ox_m, oy_m = pairing.med[slots[i] % 2]
+        ox_m = float(np.clip(pairing.med[slots[i] % 2][0], -m_lim, m_lim))
+        oy_m = float(np.clip(pairing.med[slots[i] % 2][1], -m_lim, m_lim))
         x0_m = m.page_w / 2.0 + ox_m * px_per_mm - cw / 2.0
         y0_m = m.page_h / 2.0 + oy_m * px_per_mm - ch / 2.0
         cand_median = Box(x0_m, y0_m, x0_m + cw, y0_m + ch)
@@ -918,87 +927,3 @@ def logical_page_indices(pages: list[PageParams], insert_before: list[int]) -> l
     """Map each scan to its output slot while retaining its source index."""
     boundaries = sorted(set(insert_before))
     return [p.source.page_index + bisect_right(boundaries, p.source.page_index) for p in pages]
-
-
-def align_after_blank_insertions(pages, result, load_image=None) -> list[int]:
-    """Use the established folio grid on sides whose scan parity was wrong."""
-    from collections import Counter
-
-    from .geometry.margin import _clips_interior_ocr_text, protect_edge_folio
-
-    if not result.get("gaps"):
-        return []
-    logical = logical_page_indices(pages, result["insert_before"])
-    trusted = [(i, p) for i, p in zip(logical, pages) if _is_trusted_folio(p)
-               and p.page_number_source in ARABIC_FOLIO_SOURCES]
-    if not trusted:
-        return []
-    phase, _ = Counter((p.page_number - i) % 2 for i, p in trusted).most_common(1)[0]
-    baseline, _ = Counter((p.page_number - p.source.page_index) % 2
-                          for _, p in trusted).most_common(1)[0]
-    grid = _folio_geometry(pages)
-    if grid is None:
-        return []
-    scan_sides, dividers = _scan_content_sides(pages, grid)
-    refs = [[], []]
-    for i, p in trusted:
-        if p.page_number % 2 != (i + phase) % 2:
-            continue
-        m = p.margin
-        b = m.nombre_box
-        c = m.crop
-        side = p.page_number % 2
-        left = grid[side, 0] < 0.5
-        edge = b.x0 - c.x0 if left else c.x1 - b.x1
-        refs[side].append((edge / c.width, ((b.y0 + b.y1) / 2 - c.y0) / c.height,
-                           (c.x0 + c.width / 2) / m.page_w,
-                           (c.y0 + c.height / 2) / m.page_h))
-    if min(map(len, refs)) < 6:
-        return []
-    targets = [np.median(group, axis=0) for group in refs]
-
-    changed = []
-    for i, p in zip(logical, pages):
-        idx = p.source.page_index
-        m = p.margin
-        side = (i + phase) % 2
-        if side == (idx + baseline) % 2 or p.blank or not (m and m.crop and m.content
-                and m.page_w and m.page_h) or m.tinted or m.fill or Flag.CONTENT_SCALED_DOWN in p.flags:
-            continue
-        left = grid[side, 0] < 0.5
-        tx, ty, cx, cy = targets[side]
-        c = m.crop
-        box = m.nombre_box if (
-            m.nombre_source == "manual" or (_is_trusted_folio(p) and p.page_number % 2 == side)
-        ) else None
-        old_edge = m.edge_folio_box
-        recovered = None
-        if box is None and load_image is not None:
-            recovered = _scan_folio_box(load_image(idx), p, grid, side)
-            box = recovered
-        if box is not None:
-            x = box.x0 - tx * c.width if left else box.x1 - (1 - tx) * c.width
-            y = (box.y0 + box.y1) / 2 - ty * c.height
-        elif idx in dividers or (scan_sides and scan_sides[idx] == side):
-            x = cx * m.page_w - c.width / 2
-            y = cy * m.page_h - c.height / 2
-        else:
-            # A shifted slot alone does not establish where an irregular,
-            # unnumbered page (e.g. an advertisement) should be positioned.
-            continue
-        dp = p.dpi or 300.0
-        cap = 12 * dp / 25.4
-        if max(abs(x - c.x0), abs(y - c.y0)) > cap:
-            continue
-        cand = Box(x, y, x + c.width, y + c.height)
-        if _clips_interior_ocr_text(p, cand, dp):
-            continue
-        m.crop = cand
-        if recovered is not None and (
-            recovered.x0 < m.content.x0 or recovered.y0 < m.content.y0
-            or recovered.x1 > m.content.x1 or recovered.y1 > m.content.y1
-        ):
-            protect_edge_folio(p, recovered)
-        if m.crop != c or m.edge_folio_box != old_edge:
-            changed.append(idx)
-    return changed

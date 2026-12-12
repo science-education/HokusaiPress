@@ -71,6 +71,15 @@ def _crop_scale_transform(
     else:
         cx0, cy0, crop_w, crop_h = 0, 0, w, h
 
+    # A verified folio can sit outside the Pass 1 crop even if tiny marks
+    # were filtered out of content and Pass 2b skipped this page. Extend the
+    # sampled area before scaling so neither the folio nor visible body clips.
+    if params.folio_sequence_shift is not None and params.margin and params.margin.nombre_box:
+        nb = params.margin.nombre_box
+        right, bottom = max(cx0 + crop_w, nb.x1), max(cy0 + crop_h, nb.y1)
+        cx0, cy0 = min(cx0, nb.x0), min(cy0, nb.y0)
+        crop_w, crop_h = right - cx0, bottom - cy0
+
     base_scale = settings.target_dpi / dpi if dpi else 1.0
     # Page-format uniformity is non-negotiable: every page in the book must
     # render at the SAME output size (target_w/target_h, set by
@@ -210,10 +219,35 @@ def _expand_fill_box_to_connected_ink(
     )
 
 
+def _warp_page(img: np.ndarray, M: np.ndarray, out_size: tuple[int, int]) -> np.ndarray:
+    """Warp the page by M into out_size without aliasing.
+
+    warpAffine has no area mode: INTER_AREA silently means bilinear, which on a
+    reduction (300 dpi scan -> 150 dpi output) samples every other source line
+    and drops thin strokes -- how many depends on the sub-pixel phase of the
+    crop, so a 1/3 px crop change could halve a page's ink. Warp at (an integer
+    multiple of) the output size instead, where the sub-pixel shift is tiny,
+    then reduce by area averaging.
+    """
+    scale = float(np.sqrt(abs(np.linalg.det(M[:, :2]))))
+    if scale >= 0.95:
+        return cv2.warpAffine(img, M, out_size, flags=cv2.INTER_LINEAR,
+                              borderValue=(255, 255, 255))
+    k = max(1, int(round(1.0 / scale)))
+    ow, oh = out_size
+    # big pixel f covers output pixel o = floor(f / k): f = k*o + (k-1)/2 at centres
+    T = np.array([[k, 0.0, (k - 1) / 2], [0.0, k, (k - 1) / 2], [0.0, 0.0, 1.0]])
+    Mb = (T @ np.vstack([M, [0.0, 0.0, 1.0]]))[:2]
+    big = cv2.warpAffine(img, Mb, (ow * k, oh * k), flags=cv2.INTER_LINEAR,
+                         borderValue=(255, 255, 255))
+    return cv2.resize(big, out_size, interpolation=cv2.INTER_AREA)
+
+
 def render_page_image(
     original_bgr: np.ndarray,
     params: PageParams,
     settings: RenderSettings,
+    verso_bgr: "np.ndarray | None" = None,
 ) -> tuple[np.ndarray, list[dict], str, list[tuple]]:
     """Return (output_bgr, text_lines, page_mode, photo_boxes_px).
 
@@ -222,6 +256,9 @@ def render_page_image(
     Each photo box is a 5-tuple (x0, y0, x1, y1, tone) where tone is None
     (auto gray/color), "gray", or "color" — the per-region override that lets a
     grayscale picture live inside an otherwise bilevel page.
+
+    verso_bgr is the original of the leaf's other side named by
+    params.show_through; when given, its ghost is removed first.
     """
     from .geometry.margin import remove_edge_shadows, remove_region_shadows
 
@@ -242,8 +279,14 @@ def render_page_image(
     # production run path the original is already region-cleaned (no-op here); on
     # the rebuild path the original is freshly loaded, so this is where it applies.
     stages = params.output_stages or OutputStages()
+    if params.show_through is not None and verso_bgr is not None and stages.remove_show_through:
+        from .show_through import remove_show_through
+
+        original_bgr = remove_show_through(original_bgr, verso_bgr, params.show_through,
+                                           params.dpi or 300.0)
     keep_page = settings.margin_mode == "none" or not stages.normalize_margins
     tinted = bool(params.margin and getattr(params.margin, "tinted", False))
+    raw = original_bgr
     if params.source.spread_side and stages.remove_shadows and settings.margin_mode != "none":
         # Analysis uses this pass even on tinted paper. Apply it to the saved
         # crop here so run and rebuild start with the same pixels.
@@ -259,12 +302,21 @@ def render_page_image(
             undo_deskew = cv2.getRotationMatrix2D((w / 2, h / 2), -params.deskew.angle_deg, 1.0)
             protected = _map_box(margin.nombre_box, undo_deskew)
         clean = remove_edge_shadows(clean, protected=protected) if protected else remove_edge_shadows(clean)
+    # Region-based and fragmented-line cleanup can run before the edge
+    # component protection. Restore the verified token itself from the scan.
+    if (clean is not raw and params.folio_sequence_shift is not None
+            and params.margin and params.margin.nombre_box):
+        h, w = raw.shape[:2]
+        undo_deskew = cv2.getRotationMatrix2D((w / 2, h / 2), -params.deskew.angle_deg, 1.0)
+        b = _map_box(params.margin.nombre_box, undo_deskew)
+        roi = np.s_[max(0, int(np.floor(b.y0))):max(0, int(np.ceil(b.y1))),
+                    max(0, int(np.floor(b.x0))):max(0, int(np.ceil(b.x1)))]
+        clean[roi] = raw[roi]
     if (stages.corrected_input and out_size == clean.shape[1::-1]
             and not params.deskew.angle_deg and not params.review_shift):
         out = clean.copy()
     else:
-        out = cv2.warpAffine(clean, M, out_size, flags=cv2.INTER_AREA,
-                             borderValue=(255, 255, 255))
+        out = _warp_page(clean, M, out_size)
 
     # Fill the margin (everything outside the content box) with white. The
     # content box already excludes edge lines/shadows, so this deterministically
@@ -291,6 +343,10 @@ def render_page_image(
             pad_ef = 0.6 * ef.height
             fb = Box(min(fb.x0, ef.x0 - pad_ef), min(fb.y0, ef.y0 - pad_ef),
                      max(fb.x1, ef.x1 + pad_ef), max(fb.y1, ef.y1 + pad_ef))
+        for r in params.regions:
+            if r.layout_label in ("running_head", "page_number"):
+                fb = Box(min(fb.x0, r.box.x0), min(fb.y0, r.box.y0),
+                         max(fb.x1, r.box.x1), max(fb.y1, r.box.y1))
         b = _map_box(fb, box_M)
         x0 = max(0, min(ow, int(round(b.x0))))
         y0 = max(0, min(oh, int(round(b.y0))))
@@ -599,6 +655,7 @@ def render_output_preview(
     original_bgr: np.ndarray,
     params: PageParams,
     settings: RenderSettings,
+    verso_bgr: "np.ndarray | None" = None,
 ) -> np.ndarray:
     """A BGR image that mirrors what the final PDF page will actually contain:
     deskewed + cropped + dpi-normalized, then encoded the way the MRC builder
@@ -606,7 +663,7 @@ def render_output_preview(
     whole-page gray/color image when page_kind forces it. This is what the
     review UI labels "output" (vs. the raw warped image, which hid binarization).
     """
-    out, lines, mode, photo_boxes = render_page_image(original_bgr, params, settings)
+    out, lines, mode, photo_boxes = render_page_image(original_bgr, params, settings, verso_bgr)
     if mode == "gray":
         g = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
         return cv2.cvtColor(g, cv2.COLOR_GRAY2BGR)
@@ -634,9 +691,10 @@ def _render_and_encode_page(args) -> dict:
     config) -- no shared state -- so build_pdf can run this on a thread pool.
     Measured ~80% of build_pdf's wall time (encode alone ~65%), making this
     the highest-value parallel target in the whole pipeline."""
-    params, original, settings, encoder = args
+    params, original, settings, encoder, *verso = args
     stages = params.output_stages or OutputStages()
-    out_bgr, lines, mode, photo_boxes = render_page_image(original, params, settings)
+    out_bgr, lines, mode, photo_boxes = render_page_image(original, params, settings,
+                                                          verso[0] if verso else None)
     page_settings = _page_render_settings(params, settings)
     if page_settings is not settings:
         from .mrc import MrcPageBuilder
@@ -665,8 +723,13 @@ def build_pdf(
     out_path: str,
     max_workers: int = 1,
     use_processes: bool = False,
+    versos: "dict[int, np.ndarray] | None" = None,
 ) -> str:
     """Assemble the searchable MRC PDF from per-page params + originals.
+
+    A page with ``show_through`` gets the original of its verso page from
+    ``originals`` or, when that page is not being rendered, from ``versos``
+    (keyed by page_index).
 
     max_workers > 1 runs render+encode for each page on a pool (see
     _render_and_encode_page): every page is otherwise-independent work, and
@@ -694,8 +757,12 @@ def build_pdf(
         jpeg_quality=document.render.jpeg_quality,
         ink_valley=getattr(document.render, "ink_valley", None),
     )
-    worker_args = [(params, original, document.render, builder)
-                  for params, original in zip(document.pages, originals)]
+    by_index = dict(versos or {})
+    by_index.update((params.source.page_index, original)
+                    for params, original in zip(document.pages, originals))
+    worker_args = [(params, original, document.render, builder,
+                    by_index.get(params.show_through.verso) if params.show_through else None)
+                   for params, original in zip(document.pages, originals)]
     if max_workers > 1 and len(worker_args) > 1:
         from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 

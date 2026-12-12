@@ -335,14 +335,19 @@ def _white_pad(gray: np.ndarray, axis: int) -> tuple[int, int]:
     """[lo, hi) along an axis inside the pure-white border padding: the run of
     flat 255 lines contiguous with each edge (white paper is never this flat),
     plus the few pixels over which the pad's inner edge fades."""
-    g = gray.astype(np.float32)
-    flat = (np.median(g, axis=axis) >= 254) & (g.std(axis=axis) < 2.0)
-    n = flat.size
+    # Test line by line from each edge: the pad is a few lines at most, so
+    # scoring every line of a full-resolution page was wasted work.
+    n = gray.shape[1 - axis]
+
+    def flat(i: int) -> bool:
+        line = (gray[:, i] if axis == 0 else gray[i, :]).astype(np.float32)
+        return bool(np.median(line) >= 254 and line.std() < 2.0)
+
     lo = 0
-    while lo < n and flat[lo]:
+    while lo < n and flat(lo):
         lo += 1
     hi = n
-    while hi > lo and flat[hi - 1]:
+    while hi > lo and flat(hi - 1):
         hi -= 1
     if lo == 0 and hi == n:
         return 0, n

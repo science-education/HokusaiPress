@@ -110,6 +110,26 @@ def test_rebuild_keeps_a_footer_band_containing_a_verified_folio():
     assert np.array_equal(out[766:784, 430:444], img[766:784, 430:444])
 
 
+def test_tiny_sequence_folio_outside_crop_is_rendered():
+    img = np.full((120, 100, 3), 255, dtype=np.uint8)
+    img[30:80, 20:70] = 0
+    img[113:115, 30:33] = 0
+    params = PageParams(
+        source=SourceRef(path="book.pdf", page_index=0),
+        dpi=150,
+        margin=Margin(content=Box(20, 30, 70, 80), confidence=1.0,
+                      crop=Box(0, 10, 100, 100), target_w=100, target_h=90,
+                      nombre_box=Box(30, 113, 33, 115), nombre_source="folio"),
+        page_number=1,
+        folio_sequence_shift=0,
+    )
+    settings = RenderSettings(target_dpi=150)
+    out, _, _, _ = render_page_image(img, params, settings)
+    assert out.shape == (90, 100, 3)
+    assert out[:70].min() == 0
+    assert out[-3:].min() < 128
+
+
 def test_remove_edge_shadows_whitens_band_keeps_content():
     img = np.full((400, 300, 3), 255, dtype=np.uint8)
     img[:, 294:300] = 0          # full-height dark bar at the right edge = shadow
@@ -432,4 +452,75 @@ def test_deskewed_6deg_photo_region_and_margin_fill_align(tmp_path, monkeypatch)
         assert int(np.sum(colored_mask)) >= 900
         _, photo_iou = _box_metrics(warped_photo_box, _bounds(colored_mask))
         assert photo_iou >= 0.8
+
+
+def test_margin_fill_keeps_short_heading_and_outer_running_head():
+    """Margin fill must not whiten short headings (< 5 glyphs, > 6% from edge)
+    or OCR-labeled running heads that lie outside m.content."""
+    h, w = 1400, 1000
+    img = np.full((h, w, 3), 255, dtype=np.uint8)
+    # Body inside content
+    img[220:1200, 180:820] = 20
+    # Short 3-glyph heading at y=115..139 (~8.2% from top edge, outside content)
+    for x in (700, 740, 780):
+        img[115:139, x:x + 20] = 20
+    # OCR-labeled running_head at y=55..75 (outside content)
+    img[55:75, 160:320] = 20
+
+    params = _params(Box(150.0, 200.0, 850.0, 1250.0), dpi=300)
+    params.margin.crop = Box(0.0, 0.0, float(w), float(h))
+    params.margin.target_w = w
+    params.margin.target_h = h
+    params.regions = [
+        Region(
+            kind=RegionKind.TEXT,
+            box=Box(160.0, 55.0, 320.0, 75.0),
+            layout_label="running_head",
+            ocr_text="学習評価のための資料",
+        )
+    ]
+    settings = RenderSettings(target_dpi=300, margin_mode="normalize")
+    out, _, _, _ = render_page_image(img, params, settings)
+    assert int((out[115:139, 700:800, 0] < 100).sum()) > 1000
+    assert int((out[55:75, 160:320, 0] < 100).sum()) > 1000
+
+
+def test_margin_fill_keeps_merged_glyph_running_head():
+    """Margin fill must preserve running heads even when adjacent glyphs merge
+    horizontally (e.g. at 150 DPI preview resolution)."""
+    h, w = 1233, 835
+    img = np.full((h, w, 3), 255, dtype=np.uint8)
+    img[180:1100, 120:720] = 20
+    # 3 horizontally wide merged glyph blocks (ch=14, cw=42 -> cw/ch=3.0)
+    for x in (110, 165, 220):
+        img[25:39, x:x + 42] = 20
+
+    params = _params(Box(100.0, 150.0, 750.0, 1150.0), dpi=150)
+    params.margin.crop = Box(0.0, 0.0, float(w), float(h))
+    params.margin.target_w = w
+    params.margin.target_h = h
+    settings = RenderSettings(target_dpi=150, margin_mode="normalize")
+    out, _, _, _ = render_page_image(img, params, settings)
+    assert int((out[25:39, 110:262, 0] < 100).sum()) > 1000
+
+
+def test_margin_fill_whitening_drops_thin_edge_scan_specks():
+    """Margin fill must not treat thin vertical scan-edge line fragments
+    as vertical marginal text."""
+    h, w = 1080, 750
+    img = np.full((h, w, 3), 255, dtype=np.uint8)
+    img[100:950, 100:650] = 20
+    # Thin 3px-wide broken vertical scan specks near the right edge (x=735..738)
+    for y in (200, 230, 260, 290, 320):
+        img[y:y + 12, 735:738] = 20
+
+    params = _params(Box(90.0, 90.0, 660.0, 960.0), dpi=150)
+    params.margin.crop = Box(0.0, 0.0, float(w), float(h))
+    params.margin.target_w = w
+    params.margin.target_h = h
+    settings = RenderSettings(target_dpi=150, margin_mode="normalize")
+    out, _, _, _ = render_page_image(img, params, settings)
+    assert (out[:, 730:] == 255).all()
+
+
 

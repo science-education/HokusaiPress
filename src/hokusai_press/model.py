@@ -167,6 +167,8 @@ class Margin:
     bg_tint_frac: float = 0.0
     # True when the whole sheet has a uniform tinted/halftone/solid background.
     tinted: bool = False
+    # True when the folio digits sit inside a surrounding frame, badge, or halftone box.
+    nombre_in_frame: bool = False
 
 
 @dataclass
@@ -199,6 +201,22 @@ class OutputStages:
     keep_text_layer: bool = False
     insert_blanks: bool = True
     remove_highlighter: bool = True
+    remove_show_through: bool = True
+
+
+@dataclass(frozen=True)
+class ShowThrough:
+    """The verso ghost to remove (show_through.py): which scan neighbour is the
+    other side of the leaf, how its mirror registers to this page (rotation about
+    the page centre, then a shift in this page's original pixels), and the
+    per-channel (B, G, R) fraction of its ink that shows through."""
+
+    verso: int                      # SourceRef.page_index of the other side
+    angle_deg: float = 0.0
+    dx: float = 0.0
+    dy: float = 0.0
+    k: tuple = (0.0, 0.0, 0.0)
+    response: float = 0.0           # registration strength (phase correlation)
 
 
 @dataclass
@@ -223,6 +241,11 @@ class PageParams:
     highlighter_stroke_adjust: Optional[float] = None
     review_shift: Optional[tuple[float, float]] = None  # deskewed source pixels
     review_binarize: Optional[str] = None
+    # Physical (one-based) minus printed page number, on CTC-verified pages.
+    folio_sequence_shift: Optional[int] = None
+    # Diagnostic summary of placement / anchor_mode selection for pixel verification.
+    placement_debug: Optional[dict] = None
+    show_through: Optional[ShowThrough] = None
 
     def needs_review(self) -> bool:
         return self.review_status == ReviewStatus.NEEDS_REVIEW
@@ -290,7 +313,8 @@ def _model_fields(fields):
     """Keep the serialized payload of an unsplit page backward-compatible."""
     return {key: value for key, value in fields
             if value is not None or key not in (
-                "source_page_index", "spread_side", "review_shift", "review_binarize")}
+                "source_page_index", "spread_side", "review_shift", "review_binarize",
+                "folio_sequence_shift", "placement_debug", "show_through")}
 
 
 def _enc(obj):
@@ -345,6 +369,7 @@ def _decode_page(d) -> PageParams:
             fill=margin.get("fill", False),
             bg_tint_frac=float(margin.get("bg_tint_frac", 0.0) or 0.0),
             tinted=bool(margin.get("tinted", False)),
+            nombre_in_frame=bool(margin.get("nombre_in_frame", False)),
         ),
         regions=[_decode_region(r) for r in d.get("regions", [])],
         page_kind=PageKind(d.get("page_kind", "auto")),
@@ -360,6 +385,10 @@ def _decode_page(d) -> PageParams:
         highlighter_stroke_adjust=d.get("highlighter_stroke_adjust"),
         review_shift=tuple(d["review_shift"]) if d.get("review_shift") else None,
         review_binarize=d.get("review_binarize"),
+        folio_sequence_shift=d.get("folio_sequence_shift"),
+        placement_debug=d.get("placement_debug"),
+        show_through=(ShowThrough(**{**d["show_through"], "k": tuple(d["show_through"]["k"])})
+                      if d.get("show_through") else None),
     )
 
 

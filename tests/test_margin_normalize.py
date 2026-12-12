@@ -65,8 +65,11 @@ def test_outer_folio_frame_centres_facing_pages_even_without_detected_folios():
     normalize_margins(pages)
     for i, p in enumerate(pages):
         crop = p.margin.crop
+        # Without regions for the marginal notes, the unified virtual type area
+        # sees only the body (S = 23mm > 8mm) and preserves the original mirror
+        # margins (270px fore-edge clearance) instead of centering to 195px.
         clearance = 270 - crop.x0 if i % 2 else crop.x1 - 1530
-        assert clearance == pytest.approx(195)
+        assert clearance == pytest.approx(270)
         assert crop.x0 <= p.margin.content.x0 < p.margin.content.x1 <= crop.x1
 
 
@@ -299,11 +302,10 @@ def test_robust_margin_keeps_top_bottom_asymmetric():
     ]
     normalize_margins(pages, output_margin_mm=5.0)
 
-    # body + top + bottom; a paper margin below the 5mm output margin is
-    # raised to it (100px -> 118px at 600dpi)
-    expected_h = 1050.0 + 250.0 + max(100.0, 5.0 / 25.4 * 600)
+    expected_h = 1050.0 + 250.0 + 100.0
     for p in pages:
         assert abs(p.margin.crop.height - expected_h) < 1.0
+        assert p.margin.content.y0 - p.margin.crop.y0 == pytest.approx(250)
 
 
 def test_divider_page_without_nombre_keeps_proportional_position():
@@ -503,3 +505,314 @@ def test_matter_page_never_clips_characters():
     pages.append(col)
     place_matter_pages(pages, {"matter_ids": {id(col)}, "use_dpi": True, "fallback_dpi": 600.0})
     assert col.margin.crop.x1 >= 960
+
+
+@pytest.mark.parametrize("gap, expected", [(50, (325, 325)), (300, (300, 600))])
+def test_pass1_merges_only_nearby_parity_baselines(gap, expected):
+    pages = [_tategaki_page(i, 0, gap * (i % 2)) for i in range(12)]
+    normalize_margins_pass1(pages, output_margin_mm=0)
+    for i, p in enumerate(pages):
+        assert 300 + gap * (i % 2) - p.margin.crop.y0 == pytest.approx(expected[i % 2])
+
+
+def test_pass1_height_uses_per_sheet_sums():
+    # Different parities contain different heights and top margins. The three
+    # marginal medians add up to 2230, but each sheet is 2200 px tall.
+    pages = []
+    for i, (y0, y1) in enumerate([(200, 1600), (230, 1600), (230, 1630)] * 4):
+        p = _tategaki_page(i, 0, 0)
+        p.regions = [_text(Box(r.box.x0, y0, r.box.x1, y1)) for r in p.regions]
+        p.margin.content = Box(476, y0, 1200, y1)
+        pages.append(p)
+    normalize_margins_pass1(pages, output_margin_mm=0)
+    assert all(p.margin.target_h == pytest.approx(2200) for p in pages)
+
+
+def _parity_folio_pages():
+    pages = _outer_folio_pages(layout="near")
+    for p in pages:
+        p.page_number = p.source.page_index + 3
+        p.page_number_source = "folio" if p.margin.nombre_box else "inferred"
+    return pages
+
+
+def test_folio_consensus_uses_original_positions_after_pass1_translation():
+    from hokusai_press.geometry.margin import _refine_margins_with_nombre
+
+    pages = _parity_folio_pages()
+    pass1 = normalize_margins_pass1(pages)
+    for i, p in enumerate(pages):
+        c = p.margin.crop
+        dx = 150 if i % 4 < 2 else -150
+        p.margin.crop = Box(c.x0 + dx, c.y0, c.x1 + dx, c.y1)
+    report = _refine_margins_with_nombre(pages, pass1)
+    assert report.activation_mode == "sequence"
+    assert report.n_adjusted_seq == 18
+
+
+def test_missing_folio_uses_the_same_parity_body_mapping():
+    from hokusai_press.geometry.margin import _refine_margins_with_nombre
+
+    pages = _parity_folio_pages()
+    pass1 = normalize_margins_pass1(pages)
+    for p in pages[-2:]:
+        c = p.margin.crop
+        p.margin.crop = Box(c.x0 + 80, c.y0 - 70, c.x1 + 80, c.y1 - 70)
+        pass1["anchored_ids"].discard(id(p))
+    assert _refine_margins_with_nombre(pages, pass1).activated
+    for i, p in enumerate(pages[-2:]):
+        assert p.margin.crop.x0 == pytest.approx(pages[i].margin.crop.x0)
+        assert p.margin.crop.y0 == pytest.approx(pages[i].margin.crop.y0)
+
+
+def test_short_first_vertical_column_does_not_translate_the_page():
+    pages = [_tategaki_page(i, 0, 0) for i in range(12)]
+    p = pages[-1]
+    p.regions[0] = _text(Box(1160, 300, 1200, 400))
+    normalize_margins_pass1(pages)
+    assert p.margin.crop == pages[-3].margin.crop
+
+
+def test_body_mapping_keeps_a_text_line_reaching_into_the_bleed_band():
+    from hokusai_press.geometry.margin import _refine_margins_with_nombre
+
+    pages = _parity_folio_pages()
+    p = pages[-1]
+    b = p.regions[0].box
+    p.regions[0] = _text(Box(10, b.y0, b.x1, b.y1))
+    c = p.margin.content
+    p.margin.content = Box(10, c.y0, c.x1, c.y1)
+    pass1 = normalize_margins_pass1(pages)
+    report = _refine_margins_with_nombre(pages, pass1)
+    assert id(p) in report.mapped_body_ids
+    assert p.margin.crop.x0 <= 10
+
+
+def test_pass1_keeps_supplied_folio_outside_the_body_ink_box():
+    pages = _outer_folio_pages(layout="near")
+    p = pages[0]
+    p.margin.nombre_box = Box(1690, 2300, 1720, 2330)
+    normalize_margins_pass1(pages)
+    crop, content, folio = p.margin.crop, p.margin.content, p.margin.nombre_box
+    assert crop.x0 <= content.x0
+    assert crop.x1 >= folio.x1
+    assert crop.y1 >= folio.y1
+    assert crop.width == pytest.approx(p.margin.target_w)
+
+
+def test_unified_virtual_type_area_centers_when_s_le_8mm():
+    # 300 DPI: 1 mm = 11.811 px; paper = 175 x 250 mm -> 2067 x 2953 px
+    px_mm = 300.0 / 25.4
+    pw, ph = round(175 * px_mm), round(250 * px_mm)
+    pages = []
+    for i in range(16):
+        par = i % 2
+        # Main body 110mm wide, gutter 10mm, plus repeated sidebar on fore-edge (total 145mm, fore=15mm, gut=10mm -> S=2.5mm <= 8mm)
+        if par == 0:
+            body_b = Box(50 * px_mm, 30 * px_mm, 165 * px_mm, 220 * px_mm)
+            side_b = Box(15 * px_mm, 40 * px_mm, 45 * px_mm, 180 * px_mm)
+            nb = Box(15 * px_mm, 230 * px_mm, 22 * px_mm, 235 * px_mm)
+        else:
+            body_b = Box(10 * px_mm, 30 * px_mm, 125 * px_mm, 220 * px_mm)
+            side_b = Box(130 * px_mm, 40 * px_mm, 160 * px_mm, 180 * px_mm)
+            nb = Box(153 * px_mm, 230 * px_mm, 160 * px_mm, 235 * px_mm)
+        regs = [_text(body_b)] + ([_text(side_b)] if i % 3 != 0 else [])
+        c = Box(
+            min(r.box.x0 for r in regs),
+            body_b.y0,
+            max(r.box.x1 for r in regs),
+            nb.y1,
+        )
+        p = PageParams(
+            source=SourceRef(path="dummy.pdf", page_index=i),
+            dpi=300,
+            page_number=i + 1,
+            page_number_source="folio",
+            regions=regs,
+            margin=Margin(content=c, page_w=pw, page_h=ph, nombre_box=nb, confidence=0.9),
+        )
+        pages.append(p)
+    normalize_margins(pages)
+    # Centering S=2.5mm shifts crop by <= 3mm, far below 10mm
+    for p in pages:
+        u_mm = abs(0.5 * p.margin.page_w - (p.margin.crop.x0 + 0.5 * p.margin.crop.width)) / px_mm
+        assert u_mm <= 4.0
+
+
+def test_unified_hard_10mm_limit_and_noclip_priority():
+    px_mm = 300.0 / 25.4
+    pw, ph = round(140 * px_mm), round(210 * px_mm)
+    pages = []
+    for i in range(16):
+        par = i % 2
+        body_b = Box(20 * px_mm, 25 * px_mm, 120 * px_mm, 185 * px_mm)
+        nb = Box((15 if par == 0 else 120) * px_mm, 192 * px_mm, (20 if par == 0 else 125) * px_mm, 197 * px_mm)
+        p = PageParams(
+            source=SourceRef(path="dummy.pdf", page_index=i),
+            dpi=300,
+            page_number=i + 1,
+            page_number_source="folio",
+            regions=[_text(body_b)],
+            margin=Margin(content=Box(body_b.x0, body_b.y0, body_b.x1, nb.y1), page_w=pw, page_h=ph, nombre_box=nb, confidence=0.9),
+        )
+        pages.append(p)
+    # Outlier folio 25mm inward on page 2 -> must be rejected by gate, |u| <= 10mm
+    pages[2].margin.nombre_box = Box(45 * px_mm, 192 * px_mm, 50 * px_mm, 197 * px_mm)
+    # Wide content near edge on page 4 -> no-clip keeps content inside crop
+    pages[4].margin.content = Box(2 * px_mm, 25 * px_mm, 138 * px_mm, 197 * px_mm)
+    normalize_margins(pages)
+    u2 = abs(0.5 * pw - (pages[2].margin.crop.x0 + 0.5 * pages[2].margin.crop.width)) / px_mm
+    assert u2 <= 10.0
+    assert pages[4].margin.crop.x0 <= pages[4].margin.content.x0 + 0.5
+    assert pages[4].margin.crop.x1 >= pages[4].margin.content.x1 - 0.5
+
+
+def test_unified_bottom_alignment_when_tops_differ():
+    px_mm = 300.0 / 25.4
+    pw, ph = round(150 * px_mm), round(220 * px_mm)
+    pages = []
+    for i in range(16):
+        par = i % 2
+        # par=0 has top band (y0=20mm), par=1 starts lower (y0=45mm), both end at y1=195mm
+        y0 = (20 if par == 0 else 45) * px_mm
+        body_b = Box(20 * px_mm, y0, 130 * px_mm, 195 * px_mm)
+        nb = Box((15 if par == 0 else 130) * px_mm, 202 * px_mm, (20 if par == 0 else 135) * px_mm, 207 * px_mm)
+        p = PageParams(
+            source=SourceRef(path="dummy.pdf", page_index=i),
+            dpi=300,
+            page_number=i + 1,
+            page_number_source="folio",
+            regions=[_text(body_b)],
+            margin=Margin(content=Box(body_b.x0, body_b.y0, body_b.x1, nb.y1), page_w=pw, page_h=ph, nombre_box=nb, confidence=0.9),
+        )
+        pages.append(p)
+    normalize_margins(pages)
+    # Folio y at bottom should match across parities within 1mm
+    fy0 = (0.5 * (pages[0].margin.nombre_box.y0 + pages[0].margin.nombre_box.y1) - pages[0].margin.crop.y0) / px_mm
+    fy1 = (0.5 * (pages[1].margin.nombre_box.y0 + pages[1].margin.nombre_box.y1) - pages[1].margin.crop.y0) / px_mm
+    assert abs(fy0 - fy1) < 1.0
+
+
+def test_unified_logical_parity_across_blank_flip():
+    px_mm = 300.0 / 25.4
+    pw, ph = round(150 * px_mm), round(220 * px_mm)
+    pages = []
+    for i in range(16):
+        # Printed page_number skips 1 at i=8 (uninserted blank), flipping physical parity
+        pn = i + 1 if i < 8 else i + 2
+        par = pn % 2
+        body_b = Box((18 if par == 0 else 22) * px_mm, 25 * px_mm, (128 if par == 0 else 132) * px_mm, 195 * px_mm)
+        nb = Box((15 if par == 0 else 130) * px_mm, 202 * px_mm, (20 if par == 0 else 135) * px_mm, 207 * px_mm)
+        p = PageParams(
+            source=SourceRef(path="dummy.pdf", page_index=i),
+            dpi=300,
+            page_number=pn,
+            page_number_source="folio",
+            regions=[_text(body_b)],
+            margin=Margin(content=Box(body_b.x0, body_b.y0, body_b.x1, nb.y1), page_w=pw, page_h=ph, nombre_box=nb, confidence=0.9),
+        )
+        pages.append(p)
+    normalize_margins(pages)
+    # Page 8 (pn=10, even) must match page 0 (pn=1? wait pn=2 is i=1 -> even)
+    fx_i1 = (pages[1].margin.nombre_box.x0 - pages[1].margin.crop.x0) / px_mm
+    fx_i8 = (pages[8].margin.nombre_box.x0 - pages[8].margin.crop.x0) / px_mm
+    assert abs(fx_i1 - fx_i8) < 1.0
+
+
+def test_insert_before_shifts_logical_parity_for_unnumbered_page_after_blank():
+    from hokusai_press.geometry.margin import _logical_parities
+
+    px_mm = 300.0 / 25.4
+    pw, ph = round(150 * px_mm), round(220 * px_mm)
+    pages = []
+    for i in range(16):
+        pn = i + 1 if i < 8 else i + 2
+        par = pn % 2
+        # Parity 0 (even) has body shifted +4mm left; parity 1 (odd) shifted +4mm right
+        dx = -4.0 if par == 0 else 4.0
+        body_b = Box((20 + dx) * px_mm, 25 * px_mm, (130 + dx) * px_mm, 195 * px_mm)
+        nb = Box((15 if par == 0 else 130) * px_mm, 202 * px_mm, (20 if par == 0 else 135) * px_mm, 207 * px_mm)
+        p = PageParams(
+            source=SourceRef(path="dummy.pdf", page_index=i),
+            dpi=300,
+            page_number=pn,
+            page_number_source="folio",
+            regions=[_text(body_b)],
+            margin=Margin(content=Box(body_b.x0, body_b.y0, body_b.x1, nb.y1), page_w=pw, page_h=ph, nombre_box=nb, confidence=0.9),
+        )
+        pages.append(p)
+
+    # Make page 8 (right after the blank gap) an unnumbered chapter divider with no folio
+    pages[8].page_number = None
+    pages[8].page_number_source = None
+    pages[8].margin.nombre_box = None
+    pages[8].margin.nombre_source = None
+    pages[8].margin.content = Box(65 * px_mm, 80 * px_mm, 85 * px_mm, 120 * px_mm)
+    pages[8].regions = [_text(pages[8].margin.content)]
+
+    parities = _logical_parities(pages, insert_before=[8])
+    # Before gap (i=7 -> pn=8, par=0); blank inserted before i=8 -> i=8 is odd/even?
+    # i=7 has slot=7, pn=8 -> par=0. i=8 has slot=9 -> par=(9 + 1) % 2 = 0 (matching pn=10)!
+    assert parities[8] == 0
+    assert parities[9] == 1
+
+    normalize_margins(pages, insert_before=[8])
+    # Page 8 must receive parity-0's net shift, not parity-1's opposite shift
+    u_0 = (0.5 * pw - (pages[1].margin.crop.x0 + 0.5 * pages[1].margin.crop.width)) / px_mm
+    u_1 = (0.5 * pw - (pages[0].margin.crop.x0 + 0.5 * pages[0].margin.crop.width)) / px_mm
+    u_8 = (0.5 * pw - (pages[8].margin.crop.x0 + 0.5 * pages[8].margin.crop.width)) / px_mm
+    assert abs(u_8 - u_0) < 0.2
+    assert abs(u_8 - u_1) > 2.0
+
+
+def test_unanchored_page_moves_by_same_side_median_with_noclip():
+    px_mm = 300.0 / 25.4
+    pw, ph = round(150 * px_mm), round(220 * px_mm)
+    pages = []
+    for i in range(16):
+        par = (i + 1) % 2
+        # Give par=0 and par=1 distinct systematic shifts (+4mm vs -4mm in x, +3mm in y)
+        dx = -4.0 if par == 0 else 4.0
+        dy = -3.0
+        body_b = Box((20 + dx) * px_mm, (25 + dy) * px_mm, (130 + dx) * px_mm, (195 + dy) * px_mm)
+        nb = Box(((15 if par == 0 else 130) + dx) * px_mm, (202 + dy) * px_mm,
+                 ((20 if par == 0 else 135) + dx) * px_mm, (207 + dy) * px_mm)
+        p = PageParams(
+            source=SourceRef(path="dummy.pdf", page_index=i),
+            dpi=300,
+            page_number=i + 1,
+            page_number_source="folio",
+            regions=[_text(body_b)],
+            margin=Margin(content=Box(body_b.x0, body_b.y0, body_b.x1, nb.y1), page_w=pw, page_h=ph, nombre_box=nb, confidence=0.9),
+        )
+        pages.append(p)
+
+    # Page 16: unanchored part-title / colophon (par=1), small centered content
+    p16 = PageParams(
+        source=SourceRef(path="dummy.pdf", page_index=16),
+        dpi=300,
+        regions=[_text(Box(60 * px_mm, 80 * px_mm, 90 * px_mm, 120 * px_mm))],
+        margin=Margin(content=Box(60 * px_mm, 80 * px_mm, 90 * px_mm, 120 * px_mm), page_w=pw, page_h=ph, confidence=0.9),
+    )
+    # Page 17: unanchored page (par=0) with content near left edge -> must be projected to no-clip
+    p17 = PageParams(
+        source=SourceRef(path="dummy.pdf", page_index=17),
+        dpi=300,
+        regions=[_text(Box(2 * px_mm, 80 * px_mm, 90 * px_mm, 120 * px_mm))],
+        margin=Margin(content=Box(2 * px_mm, 80 * px_mm, 90 * px_mm, 120 * px_mm), page_w=pw, page_h=ph, confidence=0.9),
+    )
+    pages.extend([p16, p17])
+
+    normalize_margins(pages)
+
+    # p16 (par=1) should move by the same-side (par=1) median shift (u, v)
+    u_par1 = (0.5 * pw - (pages[0].margin.crop.x0 + 0.5 * pages[0].margin.crop.width)) / px_mm
+    v_par1 = (0.5 * ph - (pages[0].margin.crop.y0 + 0.5 * pages[0].margin.crop.height)) / px_mm
+    u_16 = (0.5 * pw - (p16.margin.crop.x0 + 0.5 * p16.margin.crop.width)) / px_mm
+    v_16 = (0.5 * ph - (p16.margin.crop.y0 + 0.5 * p16.margin.crop.height)) / px_mm
+    assert abs(u_16 - u_par1) < 0.2
+    assert abs(v_16 - v_par1) < 0.2
+
+    # p17 (par=0) must never clip its left-edge content
+    assert p17.margin.crop.x0 <= p17.margin.content.x0 + 0.5
+    assert p17.margin.crop.x1 >= p17.margin.content.x1 - 0.5

@@ -488,6 +488,59 @@ def _find_tone_candidates(
     return chosen, rows, loss
 
 
+# A text line whose ink is mostly restored is restored whole: the small strokes
+# of a large gray title ("言" of "読") fall under the per-component size floor
+# and would stay crushed black beside their restored neighbours.
+_LINE_COMPLETE_FRAC: float = 0.6     # restored share of the line's ink to complete it
+_LINE_INSIDE_FRAC: float = 0.8       # a component belongs to a line when this much is inside
+_LINE_PAD_FRAC: float = 0.1          # line box padding (fraction of its short side)
+
+
+def _complete_text_lines(
+    mask: np.ndarray,
+    source_gray: np.ndarray,
+    lines: list[dict],
+    scale_x: float,
+    scale_y: float,
+) -> np.ndarray:
+    """Add the unrestored ink of OCR lines whose ink is mostly restored already."""
+    if not lines or not mask.any():
+        return mask
+    h, w = source_gray.shape
+    paper = float(np.percentile(source_gray, _PAPER_PERCENTILE))
+    core = cv2.GaussianBlur(source_gray.astype(np.float32), (3, 3), 0.65) < (paper - _CORE_PAPER_MARGIN)
+    core8 = cv2.morphologyEx(core.astype(np.uint8), cv2.MORPH_CLOSE, _ellipse(1))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(core8)
+    if count <= 1:
+        return mask
+    chosen_px = np.bincount(labels[mask > 0], minlength=count)
+    out = mask.copy()
+    for ln in lines:
+        box = ln.get("box")
+        if not box:
+            continue
+        x0, y0, x1, y1 = box[0] * scale_x, box[1] * scale_y, box[2] * scale_x, box[3] * scale_y
+        pad = _LINE_PAD_FRAC * max(1.0, min(x1 - x0, y1 - y0))
+        x0, y0, x1, y1 = max(0, x0 - pad), max(0, y0 - pad), min(w, x1 + pad), min(h, y1 + pad)
+        if x1 - x0 < 2 or y1 - y0 < 2:
+            continue
+        sx, sy, sw, sh, area = (stats[1:, k] for k in range(5))
+        ix = np.clip(np.minimum(sx + sw, x1) - np.maximum(sx, x0), 0, None)
+        iy = np.clip(np.minimum(sy + sh, y1) - np.maximum(sy, y0), 0, None)
+        inside = ix * iy >= _LINE_INSIDE_FRAC * sw * sh
+        ids = np.flatnonzero(inside) + 1
+        if ids.size == 0:
+            continue
+        total = int(stats[ids, cv2.CC_STAT_AREA].sum())
+        restored = int(np.minimum(chosen_px[ids], stats[ids, cv2.CC_STAT_AREA]).sum())
+        if total == 0 or restored < _LINE_COMPLETE_FRAC * total:
+            continue
+        missing = ids[chosen_px[ids] == 0]
+        if missing.size:
+            out[np.isin(labels, missing)] = 1
+    return out
+
+
 def _grow_diagrams(
     mask: np.ndarray,
     zones: list[tuple[int, int, int, int, int, int, int, int]],
@@ -702,6 +755,7 @@ def detect_tone_restore(
         return ToneRestoreResult(loss_before=int(loss.sum()), loss_after=int(loss.sum()), reason="no_candidates")
 
     mask, expanded = _grow_diagrams(mask, zones, src_gray, body)
+    mask = _complete_text_lines(mask, src_gray, lines, aw / float(w), ah / float(h))
     alpha_small = _build_soft_alpha(mask)
     if photo_mask_small is not None:
         loss[photo_mask_small] = False
