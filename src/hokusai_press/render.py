@@ -219,6 +219,30 @@ def _expand_fill_box_to_connected_ink(
     )
 
 
+def _warp_page(img: np.ndarray, M: np.ndarray, out_size: tuple[int, int]) -> np.ndarray:
+    """Warp the page by M into out_size without aliasing.
+
+    warpAffine has no area mode: INTER_AREA silently means bilinear, which on a
+    reduction (300 dpi scan -> 150 dpi output) samples every other source line
+    and drops thin strokes -- how many depends on the sub-pixel phase of the
+    crop, so a 1/3 px crop change could halve a page's ink. Warp at (an integer
+    multiple of) the output size instead, where the sub-pixel shift is tiny,
+    then reduce by area averaging.
+    """
+    scale = float(np.sqrt(abs(np.linalg.det(M[:, :2]))))
+    if scale >= 0.95:
+        return cv2.warpAffine(img, M, out_size, flags=cv2.INTER_LINEAR,
+                              borderValue=(255, 255, 255))
+    k = max(1, int(round(1.0 / scale)))
+    ow, oh = out_size
+    # big pixel f covers output pixel o = floor(f / k): f = k*o + (k-1)/2 at centres
+    T = np.array([[k, 0.0, (k - 1) / 2], [0.0, k, (k - 1) / 2], [0.0, 0.0, 1.0]])
+    Mb = (T @ np.vstack([M, [0.0, 0.0, 1.0]]))[:2]
+    big = cv2.warpAffine(img, Mb, (ow * k, oh * k), flags=cv2.INTER_LINEAR,
+                         borderValue=(255, 255, 255))
+    return cv2.resize(big, out_size, interpolation=cv2.INTER_AREA)
+
+
 def render_page_image(
     original_bgr: np.ndarray,
     params: PageParams,
@@ -283,8 +307,7 @@ def render_page_image(
             and not params.deskew.angle_deg and not params.review_shift):
         out = clean.copy()
     else:
-        out = cv2.warpAffine(clean, M, out_size, flags=cv2.INTER_AREA,
-                             borderValue=(255, 255, 255))
+        out = _warp_page(clean, M, out_size)
 
     # Fill the margin (everything outside the content box) with white. The
     # content box already excludes edge lines/shadows, so this deterministically
