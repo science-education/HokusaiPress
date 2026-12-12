@@ -66,6 +66,20 @@ def _exclude_color_streaks(seed: np.ndarray, chroma: np.ndarray) -> None:
     seed[:, streaks] = 0
 
 
+def _dark_ink_near(labels: np.ndarray, index: int, box: tuple[int, int, int, int],
+                   norm: np.ndarray, gray: np.ndarray, mm: float) -> float:
+    """Fraction of black-ink pixels in a 0.5 mm ring around one component."""
+    x, y, w, h = box
+    r = max(1, round(0.5 / mm))
+    y0, x0 = max(0, y - r), max(0, x - r)
+    y1, x1 = min(labels.shape[0], y + h + r), min(labels.shape[1], x + w + r)
+    member = (labels[y0:y1, x0:x1] == index).astype(np.uint8)
+    disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+    ring = (cv2.dilate(member, disk) != 0) & (member == 0)
+    dark = ring & (gray[y0:y1, x0:x1] < 140) & (norm[y0:y1, x0:x1].max(axis=2) < 170)
+    return np.count_nonzero(dark) / max(1, np.count_nonzero(ring))
+
+
 def _marker_components(
     mask: np.ndarray, seed: np.ndarray, norm: np.ndarray, gray: np.ndarray, mm: float,
     min_area_mm2: float,
@@ -93,6 +107,16 @@ def _marker_components(
         # its blue glyphs also differs from black text beneath a marker.
         ink_colors = norm[roi][ink]
         dark_ink = np.count_nonzero(np.max(ink_colors, axis=1) < 170)
+        # A marker lays translucent dye over or right under the black text it
+        # marks. Printed color does not: a colored label, rule or running-head
+        # band keeps clear of black text, and colored type leaves most of its
+        # blob off the dye. Hairline rules are thinner than any marker stroke
+        # (img20260427_0010 labels and rules vs the bands and underlines of
+        # img20260423_0001).
+        if (thickness * mm < 1.0 or np.count_nonzero(dye) < 0.5 * area
+                or (dark_ink < 0.01 * area
+                    and _dark_ink_near(labels, i, (x, y, w, h), norm, gray, mm) < 0.01)):
+            continue
         if dark_ink < max(2, 0.025 * area):
             blue, green, red = norm[roi][dye].astype(np.int16).T
             blue_range = blue - np.minimum(green, red)

@@ -102,6 +102,37 @@ def test_plain_paper_and_printed_panels_do_not_fire(background):
     assert np.array_equal(image, before)
 
 
+@pytest.mark.parametrize("color", [(150, 226, 186), (170, 180, 248), (232, 205, 160)],
+                         ids=["green", "red", "blue"])
+def test_printed_color_labels_and_rules_are_left_alone(color):
+    # A color edition prints solid labels with knocked-out white type and
+    # colored rules beside them, clear of the black text (about 2 mm here).
+    image = _page()
+    image[5:37, 95:380] = color
+    cv2.putText(image, "Task: activity", (110, 29), cv2.FONT_HERSHEY_SIMPLEX,
+                0.8, (255, 255, 255), 2, cv2.LINE_AA)
+    image[20:28, 380:700] = color
+    image[425:429, 95:700] = color
+    before = image.copy()
+    remove_highlighter_two_stage(image, _DPI)
+    assert np.array_equal(image, before)
+
+
+def test_marker_underline_beneath_text_is_removed():
+    plain = _page()
+    marked = plain.copy()
+    band = np.zeros(plain.shape[:2], np.uint8)
+    xs = np.arange(95, 380)
+    ys = np.rint(88 + 3 * np.sin(xs / 23.0)).astype(int)
+    for x, y in zip(xs, ys):
+        band[y:y + 20, x] = 1
+    band = band != 0
+    marked[band] = np.rint(marked[band] * (0.80, 0.62, 0.97)).astype(np.uint8)
+    result = remove_highlighter_two_stage(marked, _DPI)
+    assert result.detected and result.mask is not None
+    np.testing.assert_allclose(marked[100, 200], plain[100, 200], atol=3)
+
+
 def test_light_blue_print_without_underlying_ink_does_not_fire():
     image = _page()
     cv2.putText(image, "BLUE", (430, 245), cv2.FONT_HERSHEY_SIMPLEX,
