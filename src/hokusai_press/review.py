@@ -206,7 +206,11 @@ class Archive:
             return pdf_raster(path, self.numbers(row.doc_id, count).to_pdf(row.page_index) - 1, max_side)
         from .render import render_output_preview
 
-        return render_output_preview(self.original(row.params), row.params, self.settings(row.doc_id))
+        show = row.params.show_through
+        other = self.store.get_page(row.doc_id, show.verso) if show is not None else None
+        verso = self.original(other.params) if other is not None else None
+        return render_output_preview(self.original(row.params), row.params,
+                                     self.settings(row.doc_id), verso)
 
     def import_reports(self, body):
         names = {}

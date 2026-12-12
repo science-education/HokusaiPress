@@ -397,7 +397,15 @@ setMode(localStorage.getItem('hp_mode') || 'gray');   // restore last mode
             ink_valley=_doc_ink_valley(doc_id),
             highlighter_stroke_adjust=store.get_doc_meta(doc_id).get("highlighter_stroke_adjust", 0.0),
         )
-        png = output_preview(_load_original(row.params), row.params, settings)
+        verso = None
+        show = row.params.show_through
+        other = store.get_page(doc_id, show.verso) if show is not None else None
+        if other is not None:
+            from ..source import load_single, orient
+
+            verso = orient(load_single(other.params.source.path,
+                                       other.params.source.raw_page_index)[0], other.params.source)
+        png = output_preview(_load_original(row.params), row.params, settings, verso)
         return Response(content=png, media_type="image/png",
                         headers={"Cache-Control": "no-store"})
 

@@ -201,6 +201,22 @@ class OutputStages:
     keep_text_layer: bool = False
     insert_blanks: bool = True
     remove_highlighter: bool = True
+    remove_show_through: bool = True
+
+
+@dataclass(frozen=True)
+class ShowThrough:
+    """The verso ghost to remove (show_through.py): which scan neighbour is the
+    other side of the leaf, how its mirror registers to this page (rotation about
+    the page centre, then a shift in this page's original pixels), and the
+    per-channel (B, G, R) fraction of its ink that shows through."""
+
+    verso: int                      # SourceRef.page_index of the other side
+    angle_deg: float = 0.0
+    dx: float = 0.0
+    dy: float = 0.0
+    k: tuple = (0.0, 0.0, 0.0)
+    response: float = 0.0           # registration strength (phase correlation)
 
 
 @dataclass
@@ -229,6 +245,7 @@ class PageParams:
     folio_sequence_shift: Optional[int] = None
     # Diagnostic summary of placement / anchor_mode selection for pixel verification.
     placement_debug: Optional[dict] = None
+    show_through: Optional[ShowThrough] = None
 
     def needs_review(self) -> bool:
         return self.review_status == ReviewStatus.NEEDS_REVIEW
@@ -297,7 +314,7 @@ def _model_fields(fields):
     return {key: value for key, value in fields
             if value is not None or key not in (
                 "source_page_index", "spread_side", "review_shift", "review_binarize",
-                "folio_sequence_shift", "placement_debug")}
+                "folio_sequence_shift", "placement_debug", "show_through")}
 
 
 def _enc(obj):
@@ -370,6 +387,8 @@ def _decode_page(d) -> PageParams:
         review_binarize=d.get("review_binarize"),
         folio_sequence_shift=d.get("folio_sequence_shift"),
         placement_debug=d.get("placement_debug"),
+        show_through=(ShowThrough(**{**d["show_through"], "k": tuple(d["show_through"]["k"])})
+                      if d.get("show_through") else None),
     )
 
 

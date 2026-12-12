@@ -903,6 +903,7 @@ def run(
     pages: "set[int] | None" = None,
     keep_orientation: bool = False,
     align_nombre: bool = True,
+    show_through: bool = False,
     stages: StageOptions = StageOptions(),
     highlighter_stroke_adjust: float = 0.0,
     spread: SpreadOptions = SpreadOptions(),
@@ -946,6 +947,12 @@ def run(
                               align_nombre=align_nombre, stages=stages, spread=spread,
                               spread_reference=spread_reference,
                               stored_layout=stored_layout)
+    if show_through:
+        from .show_through import estimate_document
+
+        t = perf_counter()
+        estimate_document(result.document.pages, lambda i: result.originals[i])
+        result.profile["show_through"] = perf_counter() - t
     t = perf_counter()
     store = Store(db_path)
     try:
@@ -1057,6 +1064,7 @@ def rebuild(doc_id: str, source_path: str, out_pdf: str,
         doc_meta = store.get_doc_meta(doc_id)
     finally:
         store.close()
+    all_rows = {r.page_index: r for r in rows}
     if pages is not None:
         rows = [r for r in rows if r.page_index in pages]
     if not rows:
@@ -1107,8 +1115,15 @@ def rebuild(doc_id: str, source_path: str, out_pdf: str,
     doc.render.ink_valley = margin_mod.document_ink_valley(
         cv2.cvtColor(o, cv2.COLOR_BGR2GRAY) if o.ndim == 3 else o for o in originals
     )
+    rendered = {p.source.page_index for p in doc.pages}
+    versos = {}
+    for p in doc.pages:
+        show = p.show_through
+        if show is not None and show.verso not in rendered and show.verso in all_rows:
+            src = all_rows[show.verso].params.source
+            versos[show.verso] = orient(load_single(source_path, src.raw_page_index)[0], src)
     build_pdf(doc, originals, out_pdf, max_workers=max_workers,
-              use_processes=use_processes)
+              use_processes=use_processes, versos=versos)
     return {"doc_id": doc_id, "pages": len(rows), "out_pdf": out_pdf}
 
 
@@ -1367,7 +1382,8 @@ def _fix_oversized_paper_pages(pages: list[PageParams], source_path: str) -> Non
 def recompute_shadows_and_margins(store: Store, doc_id: str, source_path: str,
                                   output_margin_mm: float = 5.0,
                                   max_workers: int = 1,
-                                  align_nombre: bool = True) -> int:
+                                  align_nombre: bool = True,
+                                  show_through: bool = False) -> int:
     """Re-run shadow removal + content-box detection from STORED regions, with
     no OCR / layout re-run. Returns the number of pages.
 
@@ -1389,6 +1405,10 @@ def recompute_shadows_and_margins(store: Store, doc_id: str, source_path: str,
     source._PDFIUM_LOCK), and compute_margin's cv2 work releases the GIL, so
     pages still overlap profitably even though every load_single call shares
     that one lock.
+
+    show_through=True re-measures the verso ghost of every page (see
+    show_through.estimate_document; one more load of each page). When False
+    the stored measurements are kept as they are.
     """
     rows = store.list_pages(doc_id)
     if err := check_doc_conflict(store, source_path, doc_id):
@@ -1517,6 +1537,11 @@ def recompute_shadows_and_margins(store: Store, doc_id: str, source_path: str,
     if pairing.known or ins["insert_before"] or "blank_insert_before" in meta:
         meta["blank_insert_before"] = ins["insert_before"]
         store.set_doc_meta(doc_id, meta)
+
+    if show_through:
+        from .show_through import estimate_document
+
+        estimate_document(pages, lambda i: _load_oriented(pages[i].source.page_index))
 
     _sync_review_status(pages)
 

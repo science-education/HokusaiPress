@@ -247,6 +247,7 @@ def render_page_image(
     original_bgr: np.ndarray,
     params: PageParams,
     settings: RenderSettings,
+    verso_bgr: "np.ndarray | None" = None,
 ) -> tuple[np.ndarray, list[dict], str, list[tuple]]:
     """Return (output_bgr, text_lines, page_mode, photo_boxes_px).
 
@@ -255,6 +256,9 @@ def render_page_image(
     Each photo box is a 5-tuple (x0, y0, x1, y1, tone) where tone is None
     (auto gray/color), "gray", or "color" — the per-region override that lets a
     grayscale picture live inside an otherwise bilevel page.
+
+    verso_bgr is the original of the leaf's other side named by
+    params.show_through; when given, its ghost is removed first.
     """
     from .geometry.margin import remove_edge_shadows, remove_region_shadows
 
@@ -275,6 +279,11 @@ def render_page_image(
     # production run path the original is already region-cleaned (no-op here); on
     # the rebuild path the original is freshly loaded, so this is where it applies.
     stages = params.output_stages or OutputStages()
+    if params.show_through is not None and verso_bgr is not None and stages.remove_show_through:
+        from .show_through import remove_show_through
+
+        original_bgr = remove_show_through(original_bgr, verso_bgr, params.show_through,
+                                           params.dpi or 300.0)
     keep_page = settings.margin_mode == "none" or not stages.normalize_margins
     tinted = bool(params.margin and getattr(params.margin, "tinted", False))
     raw = original_bgr
@@ -646,6 +655,7 @@ def render_output_preview(
     original_bgr: np.ndarray,
     params: PageParams,
     settings: RenderSettings,
+    verso_bgr: "np.ndarray | None" = None,
 ) -> np.ndarray:
     """A BGR image that mirrors what the final PDF page will actually contain:
     deskewed + cropped + dpi-normalized, then encoded the way the MRC builder
@@ -653,7 +663,7 @@ def render_output_preview(
     whole-page gray/color image when page_kind forces it. This is what the
     review UI labels "output" (vs. the raw warped image, which hid binarization).
     """
-    out, lines, mode, photo_boxes = render_page_image(original_bgr, params, settings)
+    out, lines, mode, photo_boxes = render_page_image(original_bgr, params, settings, verso_bgr)
     if mode == "gray":
         g = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
         return cv2.cvtColor(g, cv2.COLOR_GRAY2BGR)
@@ -681,9 +691,10 @@ def _render_and_encode_page(args) -> dict:
     config) -- no shared state -- so build_pdf can run this on a thread pool.
     Measured ~80% of build_pdf's wall time (encode alone ~65%), making this
     the highest-value parallel target in the whole pipeline."""
-    params, original, settings, encoder = args
+    params, original, settings, encoder, *verso = args
     stages = params.output_stages or OutputStages()
-    out_bgr, lines, mode, photo_boxes = render_page_image(original, params, settings)
+    out_bgr, lines, mode, photo_boxes = render_page_image(original, params, settings,
+                                                          verso[0] if verso else None)
     page_settings = _page_render_settings(params, settings)
     if page_settings is not settings:
         from .mrc import MrcPageBuilder
@@ -712,8 +723,13 @@ def build_pdf(
     out_path: str,
     max_workers: int = 1,
     use_processes: bool = False,
+    versos: "dict[int, np.ndarray] | None" = None,
 ) -> str:
     """Assemble the searchable MRC PDF from per-page params + originals.
+
+    A page with ``show_through`` gets the original of its verso page from
+    ``originals`` or, when that page is not being rendered, from ``versos``
+    (keyed by page_index).
 
     max_workers > 1 runs render+encode for each page on a pool (see
     _render_and_encode_page): every page is otherwise-independent work, and
@@ -741,8 +757,12 @@ def build_pdf(
         jpeg_quality=document.render.jpeg_quality,
         ink_valley=getattr(document.render, "ink_valley", None),
     )
-    worker_args = [(params, original, document.render, builder)
-                  for params, original in zip(document.pages, originals)]
+    by_index = dict(versos or {})
+    by_index.update((params.source.page_index, original)
+                    for params, original in zip(document.pages, originals))
+    worker_args = [(params, original, document.render, builder,
+                    by_index.get(params.show_through.verso) if params.show_through else None)
+                   for params, original in zip(document.pages, originals)]
     if max_workers > 1 and len(worker_args) > 1:
         from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 
