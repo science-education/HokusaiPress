@@ -87,13 +87,19 @@ def compute_margin(original: np.ndarray, sk, regions, dpi=None, *,
     if remove_shadows:
         original = margin_mod.remove_region_shadows(original, regions)
     shadow_options = {} if remove_shadows else {"remove_shadows": False}
-    mg = margin_mod.find_content_box(original, sk, **shadow_options)
+    import cv2
+    # Both boxes start from the same cleaned, deskewed, thresholded page.
+    binary = margin_mod._deskewed_binary(original, sk, **shadow_options)
+    components = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    mg = margin_mod.find_content_box(original, sk, binary=binary, components=components,
+                                     **shadow_options)
     # Content = every printed mark that is not recognisably scan garbage
     # (ScanTailor-style, inclusive), plus the OCR/layout regions. Whatever lies
     # outside is whitened at render time, so this box must not miss real print
     # that OCR does not report as text (a page number on a black tab, a rule,
     # an ornament, part of a running head).
-    box = margin_mod.content_ink_box(original, sk, regions, **shadow_options)
+    box = margin_mod.content_ink_box(original, sk, regions, binary=binary,
+                                     components=components, **shadow_options)
     if box is not None:
         mg.content = box
     if regions:
@@ -111,7 +117,6 @@ def compute_margin(original: np.ndarray, sk, regions, dpi=None, *,
         mg.content = Box(0.0, 0.0, float(pw), float(ph))
         mg.confidence = 0.0           # -> MARGIN_NOT_FOUND via align_margins
     mg.page_w, mg.page_h = float(pw), float(ph)
-    import cv2
     gray = cv2.cvtColor(original, cv2.COLOR_BGR2GRAY) if original.ndim == 3 else original
     mg.bg_tint_frac = round(float(np.mean((gray >= 100) & (gray <= 245))), 4)
     glyphs = margin_mod.glyph_components(original, sk, dpi if dpi and dpi > 0 else 600)

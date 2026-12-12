@@ -341,6 +341,12 @@ SHADOW_ASPECT_MIN = 6        # height / width >= this to count as a "line"
 # halo leaves the wobble's far excursions as their own short, separate "line"-
 # shaped slivers just outside the cleaned band (same physical line, missed).
 SHADOW_COL_HALO_PX = 8       # whiten this many px around the detected line
+# A shadow line lies on blank paper (or in a smooth gradient shadow); a chain
+# of screen-tint dots lies in a gray, grainy field of like dots.
+SHADOW_TINT_DROP = 12        # field median this far below the paper level ...
+SHADOW_TINT_GRAIN = 6.0      # ... and this mean step between neighbouring pixels
+#                              (screens 15-22; paper and gradient shadows < 1)
+SHADOW_TINT_FLOOR = 80       # a side darker than paper - this is scan surround
 
 
 def _text_bbox(regions):
@@ -362,6 +368,17 @@ def _has_compact_glyphs(ink: np.ndarray, width: int) -> bool:
     compact = ((widths >= max(8, width * 0.35)) &
                (heights >= 8) & (heights <= 3 * widths))
     return np.count_nonzero(compact) >= 3
+
+
+def _is_tint_field(field: np.ndarray, paper: float) -> bool:
+    """Gray, grainy surroundings: a halftone screen, not paper or a smooth shadow."""
+    f = field.astype(np.float32)
+    if f.shape[1] < 2:
+        return False
+    med = float(np.median(f))
+    grain = float(np.abs(np.diff(f, axis=1)).mean())
+    return bool(paper - SHADOW_TINT_FLOOR <= med <= paper - SHADOW_TINT_DROP
+                and grain >= SHADOW_TINT_GRAIN)
 
 
 def region_shadow_mask(gray: np.ndarray, regions) -> np.ndarray:
@@ -390,6 +407,7 @@ def region_shadow_mask(gray: np.ndarray, regions) -> np.ndarray:
     # smaller than the spacing between genuinely separate marginal marks (e.g.
     # sparse text dots, tens of px apart), so it never merges unrelated content.
     gap_kernel = np.ones((10, 1), np.uint8)
+    paper = float(np.percentile(gray, 90))
     for a, b in bands:
         if b - a < 1:
             continue
@@ -420,12 +438,23 @@ def region_shadow_mask(gray: np.ndarray, regions) -> np.ndarray:
         # Vertical dilation can join a whole column of unrecognized type.
         # Inspect the original ink before accepting an elongated component.
         shadows = []
+        bw = eb - ea
         for i in line_labels:
             x, y, cw, ch, _ = stats[i]
             member = lbl[y:y + ch, x:x + cw] == i
             ink = dark[y:y + ch, ea + x:ea + x + cw] * member
-            if not _has_compact_glyphs(ink, cw):
-                shadows.append(i)
+            if _has_compact_glyphs(ink, cw):
+                continue
+            # The dilated chain of a screen tint's dots is just as tall and
+            # thin as a shadow line; whitening it cut white blocks out of
+            # shaded bands. Look at the ink on either side of the candidate.
+            # Each side alone: a tint strip may meet the paper edge.
+            rows = gray[y:y + ch]
+            left = rows[:, ea + max(0, x - 2 * halo):ea + x]
+            right = rows[:, ea + x + cw:ea + min(bw, x + cw + 2 * halo)]
+            if any(side.size and _is_tint_field(side, paper) for side in (left, right)):
+                continue
+            shadows.append(i)
         if not shadows:
             continue
         comp = np.isin(lbl, shadows)
@@ -567,10 +596,18 @@ LINE_ASPECT_MAX = 15.0        # longer/shorter side above this = a rule/edge lin
 LINE_THIN_FRAC = 0.004        # ... when also thinner than this (x page side)
 
 
-def find_content_box(img_bgr: np.ndarray, deskew: Deskew, *, remove_shadows: bool = True) -> Margin:
-    binary = _deskewed_binary(img_bgr, deskew, remove_shadows=remove_shadows)
+def find_content_box(img_bgr: np.ndarray, deskew: Deskew, *, remove_shadows: bool = True,
+                     binary: np.ndarray | None = None, components=None) -> Margin:
+    """`binary` may pass in _deskewed_binary(img_bgr, deskew) already made
+    for content_ink_box, and `components` its 8-connected
+    cv2.connectedComponentsWithStats, so a page is cleaned, thresholded and
+    labelled once."""
+    if binary is None:
+        binary = _deskewed_binary(img_bgr, deskew, remove_shadows=remove_shadows)
+    if components is None:
+        components = cv2.connectedComponentsWithStats(binary, connectivity=8)
     h, w = binary.shape
-    n, _, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    n, _, stats, _ = components
     min_area = SPECKLE_AREA_FRAC * h * w
     xs0, ys0, xs1, ys1 = [], [], [], []
     for i in range(1, n):
@@ -588,7 +625,7 @@ def find_content_box(img_bgr: np.ndarray, deskew: Deskew, *, remove_shadows: boo
     # large, central fraction; tiny or full-bleed boxes are suspicious)
     fill = (content.width * content.height) / (w * h)
     confidence = float(np.clip(fill * 1.5, 0.0, 1.0))
-    nombre = _detect_nombre(binary, content)
+    nombre = _detect_nombre(binary, content, components)
     return Margin(
         content=content,
         confidence=confidence,
@@ -605,6 +642,55 @@ EDGE_ZONE_FRAC = 0.03         # outer band where specks and rule fragments are d
 EDGE_LINE_ZONE_FRAC = 0.06    # outer band where a long thin line is a scan edge line
 TINY_AREA_FRAC = 3e-5         # a component this small is a dot ...
 ISOLATED_FRAC = 0.02          # ... and garbage when nothing else is within this
+HALFTONE_WIN_FRAC = 0.04      # window for counting dot centres (fraction of side)
+HALFTONE_MIN_DOTS = 8         # a window this full of dots is a screen tint, not dust
+HALFTONE_MIN_FRAC = 0.10      # ... when the dense field is at least this wide and tall
+HALFTONE_FIELD_DOTS = 100     # ... and holds at least this many dots
+HALFTONE_DOT_SPECKS = 0.25    # screen dots are at least this x a speck (median); paper
+                              #   grain and scan noise are 3-5 px specks
+
+
+def _halftone_boxes(stats: np.ndarray, centroids: np.ndarray, h: int, w: int) -> list[Box]:
+    """Fields of evenly packed small dots: a printed screen tint.
+
+    Each dot of a coarse halftone strip is smaller than a scan speck, so the
+    speck and dust rules dropped it one by one and the renderer whitened the
+    strip (02c776 chapter openers). Dust is scattered; a screen is a dense,
+    wide field of dots of one size. Returns the bounding box of each field.
+    """
+    side = float(min(h, w))
+    area = stats[1:, cv2.CC_STAT_AREA]
+    small = (area >= 3) & (area < TINY_AREA_FRAC * h * w)
+    if np.count_nonzero(small) < HALFTONE_MIN_DOTS * 4:
+        return []
+    pts = centroids[1:][small]
+    a = area[small]
+    cell = max(2, int(HALFTONE_WIN_FRAC * side / 4))
+    gh, gw = h // cell + 1, w // cell + 1
+    grid = np.zeros((gh, gw), np.float32)
+    gx = np.clip((pts[:, 0] / cell).astype(int), 0, gw - 1)
+    gy = np.clip((pts[:, 1] / cell).astype(int), 0, gh - 1)
+    np.add.at(grid, (gy, gx), 1.0)
+    count = cv2.boxFilter(grid, -1, (4, 4), normalize=False, borderType=cv2.BORDER_CONSTANT)
+    dense = (count >= HALFTONE_MIN_DOTS).astype(np.uint8)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(dense, connectivity=8)
+    out = []
+    min_cells = HALFTONE_MIN_FRAC * side / cell
+    for i in range(1, n):
+        if st[i, cv2.CC_STAT_WIDTH] < min_cells or st[i, cv2.CC_STAT_HEIGHT] < min_cells:
+            continue
+        sel = lab[gy, gx] == i
+        if np.count_nonzero(sel) < HALFTONE_MIN_DOTS * 4:
+            continue
+        sa = a[sel]
+        if (np.count_nonzero(sel) < HALFTONE_FIELD_DOTS
+                or np.median(sa) < HALFTONE_DOT_SPECKS * SPECKLE_AREA_FRAC * h * w):
+            continue                       # too few, or paper grain
+        if np.percentile(sa, 75) > 2.0 * np.percentile(sa, 25):
+            continue                       # mixed sizes: noise, not a screen
+        xs, ys = pts[sel, 0], pts[sel, 1]
+        out.append(Box(float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max())))
+    return out
 
 
 def _body_glyph_size(stats: np.ndarray, box: Box, h: int) -> float:
@@ -673,7 +759,8 @@ def marginal_text_lines(stats: np.ndarray, w: int, h: int, box: Box) -> list[Box
     return lines
 
 
-def content_ink_box(img_bgr: np.ndarray, deskew: Deskew, regions=(), *, remove_shadows: bool = True) -> "Box | None":
+def content_ink_box(img_bgr: np.ndarray, deskew: Deskew, regions=(), *, remove_shadows: bool = True,
+                    binary: np.ndarray | None = None, components=None) -> "Box | None":
     """Bounding box (deskewed frame) of every printed mark on the page.
 
     Inclusive by design, like ScanTailor's content box: all ink counts unless
@@ -682,11 +769,15 @@ def content_ink_box(img_bgr: np.ndarray, deskew: Deskew, regions=(), *, remove_s
     regions are added on top. What lies outside this box is whitened by the
     renderer, so a page number on a black tab, a rule, an ornament or a
     running head that OCR did not report as text is kept (the old region-only
-    box whitened them: img20261121_0012 p7)."""
-    binary = _deskewed_binary(img_bgr, deskew, remove_shadows=remove_shadows)
+    box whitened them: img20261121_0012 p7). `binary`, `components`: see
+    find_content_box."""
+    if binary is None:
+        binary = _deskewed_binary(img_bgr, deskew, remove_shadows=remove_shadows)
+    if components is None:
+        components = cv2.connectedComponentsWithStats(binary, connectivity=8)
     h, w = binary.shape
     side = float(min(h, w))
-    n, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    n, labels, stats, centroids = components
     speck = SPECKLE_AREA_FRAC * h * w
     tiny = TINY_AREA_FRAC * h * w
     ez_x, ez_y = EDGE_ZONE_FRAC * w, EDGE_ZONE_FRAC * h
@@ -737,6 +828,7 @@ def content_ink_box(img_bgr: np.ndarray, deskew: Deskew, regions=(), *, remove_s
             if near[b:d, a:c].any():
                 boxes.append(Box(float(a), float(b), float(c), float(d)))
     boxes += [_clip_box(r.box, w, h) for r in regions]
+    boxes += _halftone_boxes(stats, centroids, h, w)
     # A small running head can be made entirely of components normally treated
     # as edge specks. A row of aligned glyphs is evidence of print.
     boxes += marginal_text_lines(stats, w, h, Box(ez_x, ez_y, w - ez_x, h - ez_y))
@@ -758,12 +850,14 @@ def _region_on_ink(b: Box, ink: np.ndarray) -> bool:
     return x1 > x0 and y1 > y0 and bool(ink[y0:y1, x0:x1].any())
 
 
-def _detect_nombre(binary: np.ndarray, content: Box) -> Box | None:
+def _detect_nombre(binary: np.ndarray, content: Box, components=None) -> Box | None:
     """Small isolated text component in the top or bottom margin band."""
     h, w = binary.shape
     band = int(h * NOMBRE_BAND_FRAC)
     max_h = int(h * NOMBRE_MAX_HEIGHT_FRAC)
-    n, _, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    if components is None:
+        components = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    n, _, stats, _ = components
     best = None
     for i in range(1, n):
         x, y, cw, ch, area = stats[i]
@@ -1518,6 +1612,24 @@ def glyph_components(image: np.ndarray, deskew: Deskew, dpi: float) -> list[Box]
             for x, y, bw, bh in glyph_px + ornament_px]
 
 
+def _component_labels(n: int, i: np.ndarray, j: np.ndarray) -> np.ndarray:
+    """Connected-component label of each of n nodes joined by edges (i, j)."""
+    label = np.arange(n)
+    if len(i) == 0:
+        return label
+    while True:
+        before = label.copy()
+        np.minimum.at(label, i, label[j])
+        np.minimum.at(label, j, label[i])
+        while True:                      # pointer jumping to the root label
+            nxt = label[label]
+            if np.array_equal(nxt, label):
+                break
+            label = nxt
+        if np.array_equal(label, before):
+            return label
+
+
 def _ornament_boxes(
     gray: np.ndarray, sw: int, sh: int, unit: float,
     glyph_px: list[tuple[int, int, int, int]],
@@ -1541,72 +1653,57 @@ def _ornament_boxes(
     if len(cands) < 3:
         return []
 
+    # Every pair of marks is compared, so this runs on whole arrays: a text
+    # page has thousands of marks and a Python double loop over them was the
+    # slowest step of margin detection. The tests are the same as one by one.
+    box = np.asarray(cands, dtype=np.float64)
+    bx, by, bw, bh = box.T
+    bx1, by1 = bx + bw, by + bh
+    reach = 4.5 * unit
+    g = np.asarray(glyph_px, dtype=np.float64)
+    gx, gy, gw, gh = g.T
+    gx1, gy1 = gx + gw, gy + gh
+    n = len(cands)
+    order = np.arange(n)
+    rows = 512
     accepted: set[int] = set()
     for vertical in (False, True):
-        n = len(cands)
-        adj: list[list[int]] = [[] for _ in range(n)]
-        for i in range(n):
-            xi, yi, wi, hi = cands[i]
-            cxi, cyi = xi + wi / 2, yi + hi / 2
-            for j in range(i + 1, n):
-                xj, yj, wj, hj = cands[j]
-                cxj, cyj = xj + wj / 2, yj + hj / 2
-                if not vertical:
-                    t_max = max(hi, hj)
-                    gap = max(0.0, max(xi, xj) - min(xi + wi, xj + wj))
-                    aligned = abs(cyi - cyj) <= 0.65 * t_max and gap <= max(4.5 * unit, 2.2 * t_max)
-                else:
-                    t_max = max(wi, wj)
-                    gap = max(0.0, max(yi, yj) - min(yi + hi, yj + hj))
-                    aligned = abs(cxi - cxj) <= 0.65 * t_max and gap <= max(4.5 * unit, 2.2 * t_max)
-                if aligned:
-                    adj[i].append(j)
-                    adj[j].append(i)
-
-        seen = [False] * n
-        for start in range(n):
-            if seen[start]:
-                continue
-            comp = []
-            stack = [start]
-            seen[start] = True
-            while stack:
-                u = stack.pop()
-                comp.append(u)
-                for v in adj[u]:
-                    if not seen[v]:
-                        seen[v] = True
-                        stack.append(v)
+        if not vertical:
+            centre, along0, along1, thick = by + bh / 2, bx, bx1, bh
+        else:
+            centre, along0, along1, thick = bx + bw / 2, by, by1, bw
+        pairs_i, pairs_j = [], []
+        for s0 in range(0, n, rows):
+            s1 = min(n, s0 + rows)
+            t_max = np.maximum(thick[s0:s1, None], thick[None, :])
+            gap = np.maximum(0.0, np.maximum(along0[s0:s1, None], along0[None, :])
+                             - np.minimum(along1[s0:s1, None], along1[None, :]))
+            aligned = ((np.abs(centre[s0:s1, None] - centre[None, :]) <= 0.65 * t_max)
+                       & (gap <= np.maximum(reach, 2.2 * t_max))
+                       & (order[None, :] > order[s0:s1, None]))
+            ii, jj = np.nonzero(aligned)
+            pairs_i.append(ii + s0)
+            pairs_j.append(jj)
+        label = _component_labels(n, np.concatenate(pairs_i), np.concatenate(pairs_j))
+        for lab in np.unique(label):
+            comp = np.flatnonzero(label == lab)
             if len(comp) < 3:
                 continue
-            bx0 = min(cands[k][0] for k in comp)
-            by0 = min(cands[k][1] for k in comp)
-            bx1 = max(cands[k][0] + cands[k][2] for k in comp)
-            by1 = max(cands[k][1] + cands[k][3] for k in comp)
-            bw_band, bh_band = bx1 - bx0, by1 - by0
+            x0, y0 = bx[comp].min(), by[comp].min()
+            x1, y1 = bx1[comp].max(), by1[comp].max()
+            bw_band, bh_band = x1 - x0, y1 - y0
             if (not vertical and bw_band <= bh_band) or (vertical and bh_band <= bw_band):
                 continue
-
-            near_glyphs = 0
-            for gx, gy, gw, gh in glyph_px:
-                gx1, gy1 = gx + gw, gy + gh
-                if not vertical:
-                    if bh_band > 1.45 * gh:
-                        continue
-                    x_overlap = min(bx1, gx1) - max(bx0, gx)
-                    dy = max(0.0, max(by0, gy) - min(by1, gy1))
-                    if x_overlap >= -2.5 * gh and dy <= 1.8 * gh:
-                        near_glyphs += 1
-                else:
-                    if bw_band > 1.45 * gw:
-                        continue
-                    y_overlap = min(by1, gy1) - max(by0, gy)
-                    dx = max(0.0, max(bx0, gx) - min(bx1, gx1))
-                    if y_overlap >= -2.5 * gw and dx <= 1.8 * gw:
-                        near_glyphs += 1
-                if near_glyphs >= 2:
-                    accepted.update(comp)
-                    break
+            if not vertical:
+                near = ((bh_band <= 1.45 * gh)
+                        & (np.minimum(x1, gx1) - np.maximum(x0, gx) >= -2.5 * gh)
+                        & (np.maximum(0.0, np.maximum(y0, gy) - np.minimum(y1, gy1)) <= 1.8 * gh))
+            else:
+                near = ((bw_band <= 1.45 * gw)
+                        & (np.minimum(y1, gy1) - np.maximum(y0, gy) >= -2.5 * gw)
+                        & (np.maximum(0.0, np.maximum(x0, gx) - np.minimum(x1, gx1)) <= 1.8 * gw))
+            if np.count_nonzero(near) >= 2:
+                accepted.update(comp.tolist())
 
     return [cands[i] for i in sorted(accepted)]
 
@@ -2899,7 +2996,12 @@ def _normalize_margins_unified(
         cur_y = 0.5 * (nb.y0 + nb.y1) * k
         u = 0.5 * pw - (cur_x - folio_tx[par] + 0.5 * W)
         v = 0.5 * ph - (cur_y - folio_ty[par] + 0.5 * H)
-        if not is_trusted_folio(p):
+        # A roman front-matter folio is read as part of a verified sequence, so
+        # it is a real folio, not a stray mark: it stays out of the consensus
+        # (front matter may be set apart) but, once in the same band and side,
+        # it anchors its page like a trusted folio. Front-matter text is set
+        # differently from the body, so the body is no fallback for it.
+        if not is_trusted_folio(p) and p.page_number_source != "folio_roman":
             if not has_trusted_stats[par]:
                 return None
             tw_med = trusted_nb_w[par]

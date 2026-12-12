@@ -1272,3 +1272,66 @@ def test_trim_bleed_only_gives_up_ink_at_the_paper_edge():
     inside = Box(_mm(20.0), _mm(2.0), _mm(120.0), _mm(180.0))
     assert _trim_bleed(page, 300.0, inside).y0 == inside.y0
     assert m.page_h > 0
+
+
+def test_roman_front_matter_folio_anchors_its_page_not_the_body():
+    """A roman front-matter folio sits a little off the body folios (2mm) and
+    its page's text is set apart (6mm indent). The folio is a verified read,
+    so the page follows its folio, not the differently set text."""
+    pages: list[PageParams] = []
+    for i in range(20):
+        p = _make_yokogaki_book_page(
+            i,
+            nb_outer_x_mm=125.0 if i % 2 == 0 else 15.0,
+            nb_y_mm=192.0,
+            nb_w_mm=4.0,
+            nb_h_mm=2.2,
+            page_number=100 + i,
+        )
+        p.page_number_source = "folio"
+        pages.append(p)
+
+    p3 = pages[3]
+    p3.page_number = 3
+    p3.page_number_source = "folio_roman"
+    p3.nombre_text = "iii"
+    p3.margin.nombre_box = Box(_mm(17.0), _mm(190.9), _mm(19.5), _mm(193.1))
+    for r in p3.regions:
+        r.box = Box(r.box.x0 + _mm(6.0), r.box.y0, r.box.x1 + _mm(6.0), r.box.y1)
+    p3.margin.content = Box(
+        min(min(r.box.x0 for r in p3.regions), p3.margin.nombre_box.x0),
+        min(r.box.y0 for r in p3.regions),
+        max(r.box.x1 for r in p3.regions),
+        max(max(r.box.y1 for r in p3.regions), p3.margin.nombre_box.y1),
+    )
+
+    normalize_margins(pages, output_margin_mm=5.0)
+
+    ref_x0 = _to_mm(pages[5].margin.nombre_box.x0 - pages[5].margin.crop.x0)
+    p3_x0 = _to_mm(p3.margin.nombre_box.x0 - p3.margin.crop.x0)
+    assert abs(p3_x0 - ref_x0) < 0.2
+
+
+def test_expand_to_word_takes_in_parentheses_around_x_height_numeral():
+    """'(v)': the parentheses stand about one x-height from the 'v'; the
+    folio box must hold the whole '(v)', not the 'v' alone."""
+    from hokusai_press.nombre_reader import _expand_to_word
+
+    strip = np.full((60, 160), 255, np.uint8)
+    cv2.ellipse(strip, (56, 30), (6, 16), 0, 100, 260, 0, 2)    # (
+    cv2.line(strip, (68, 26), (73, 39), 0, 2)                    # v
+    cv2.line(strip, (73, 39), (78, 26), 0, 2)
+    cv2.ellipse(strip, (89, 30), (6, 16), 0, -80, 80, 0, 2)     # )
+    x0, y0, x1, y1 = _expand_to_word(strip, 0, (67.0, 26.0, 79.0, 40.0))
+    assert x0 <= 51 and x1 >= 95
+
+
+def test_component_labels_join_chains_and_keep_singletons():
+    from hokusai_press.geometry.margin import _component_labels
+
+    # 0-1-2 chained out of order, 3 alone, 4-5 a pair
+    label = _component_labels(6, np.array([2, 0, 4]), np.array([1, 1, 5]))
+    assert label[0] == label[1] == label[2]
+    assert len({label[0], label[3], label[4]}) == 3
+    assert label[4] == label[5]
+    assert list(_component_labels(3, np.array([], int), np.array([], int))) == [0, 1, 2]

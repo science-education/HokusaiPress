@@ -1175,8 +1175,10 @@ def _expand_to_word(strip, y_off, box):
 
     Wide-set Roman folios ("i i i", "i v") are often tokenized glyph by
     glyph; the outer-edge alignment needs the full word. Extends left/right
-    across ink columns while gaps stay below ~0.7 x glyph height, then
-    re-fits the vertical extent (keeps the dots of "i").
+    across ink columns while gaps stay below ~1.25 x glyph height, then
+    re-fits the vertical extent (keeps the dots of "i"). For "v" or "x" the
+    glyph height is only an x-height, and the parentheses of "(v)" stand
+    about that far off the numeral; they belong to the folio's outer edge.
     """
     x0, y0, x1, y1 = box
     th = max(2.0, y1 - y0)
@@ -1191,7 +1193,7 @@ def _expand_to_word(strip, y_off, box):
     if win.std() < 8:
         return box
     cols = mask.any(axis=0)
-    gap_max = max(2, int(round(0.7 * th)))
+    gap_max = max(2, int(round(1.25 * th)))
     left = max(0, int(np.floor(x0)) - c0)
     right = min(mask.shape[1] - 1, int(np.ceil(x1)) - c0)
     gap = 0

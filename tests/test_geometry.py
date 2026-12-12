@@ -519,3 +519,28 @@ def test_solid_square_ornament_band_above_running_head_is_protected():
     assert margin.glyph_box.y1 < 240
     assert protected.x1 == 260
     assert protected.y1 == 240
+
+
+def _tint_strip(g, x0, x1, y0, y1, rng):
+    """A screen tint: gray field with dark dots on a 6 px grid, as scanned."""
+    g[y0:y1, x0:x1] = 228
+    noise = rng.integers(-12, 13, size=(y1 - y0, x1 - x0))
+    g[y0:y1, x0:x1] = np.clip(g[y0:y1, x0:x1] + noise, 0, 255)
+    for y in range(y0, y1 - 2, 6):
+        for x in range(x0, x1 - 2, 6):
+            g[y:y + 3, x:x + 2] = 120
+
+
+def test_region_shadow_spares_screen_tint_in_margin():
+    # The dots of a tint strip in the margin chain up under the gap-bridging
+    # dilation into tall thin "lines"; whitening them cut white blocks out of
+    # shaded bands. A real shadow line on blank paper is still removed.
+    rng = np.random.default_rng(1)
+    g = np.full((600, 500), 255, dtype=np.uint8)
+    for y in range(60, 540, 20):
+        g[y:y + 8, 150:400] = 0
+    _tint_strip(g, 0, 110, 40, 560, rng)            # left: tint to the paper edge
+    g[:, 470:472] = 30                              # right: binding shadow line
+    out = remove_region_shadows(g, [_txt(150, 60, 400, 540)])
+    assert np.count_nonzero((out[40:560, 0:110] == 255) & (g[40:560, 0:110] < 200)) == 0
+    assert (out[:, 470:472] == 255).all()
