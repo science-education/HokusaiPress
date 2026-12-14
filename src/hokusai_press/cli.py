@@ -175,6 +175,7 @@ def _run_one(payload: dict) -> dict:
         align_nombre=payload.get("align_nombre", True),
         show_through=payload.get("show_through", False),
         highlighter_stroke_adjust=payload.get("highlighter_stroke_adjust", 0.0),
+        figure_tone=payload.get("figure_tone", "auto"),
         **({"stages": payload["stages"]} if "stages" in payload else {}),
         **({"spread": payload["spread"]} if "spread" in payload else {}),
         **({"spread_reference": payload["spread_reference"]}
@@ -258,6 +259,64 @@ def _should_skip_existing(
             return False
     doc_id = os.path.basename(src)
     return doc_id in docs_with_pages
+
+
+def _cmd_pagenav(args) -> int:
+    import pikepdf
+
+    from .cover import COVER_META_KEY
+    from .model import Document
+    from .navigation import (
+        COVER_LABELS, apply_navigation, insert_plates, navigation_for, output_slots,
+    )
+    from .store import Store
+
+    store = Store(args.db)
+    try:
+        rows = store.list_pages(args.doc_id)
+        meta = store.get_doc_meta(args.doc_id)
+    finally:
+        store.close()
+    if not rows:
+        print(f"error: no stored pages for doc_id={args.doc_id}")
+        return 1
+    doc = Document(source_path="")
+    doc.pages = [r.params for r in rows]
+    doc.blank_insert_before = list(meta.get("blank_insert_before", []))
+    slots = output_slots(doc)
+    inserts = []
+    for spec in args.plates:
+        at, _, count = spec.partition(":")
+        inserts.append((int(at) - 1, int(count or 1)))
+    for at, count in sorted(inserts, reverse=True):
+        slots = insert_plates(slots, at, count)
+    nav = navigation_for(slots)
+
+    with pikepdf.open(args.pdf, allow_overwriting_input=args.out is None) as pdf:
+        extra = len(pdf.pages) - len(slots)
+        if extra not in (0, 1, 2) or (extra and COVER_META_KEY not in pdf.docinfo):
+            print(f"error: PDF has {len(pdf.pages)} pages, doc_id has {len(slots)} "
+                  f"(front pages: {extra}, cover mark: {COVER_META_KEY in pdf.docinfo})")
+            return 1
+        leading = COVER_LABELS[:extra]
+        labels = nav.labels
+        numbered = sum(1 for lab in labels or [] if lab.body)
+        first = next((i for i, lab in enumerate(labels or []) if lab.body), None)
+        layout = (None if nav.first_recto is None
+                  else (nav.first_recto != bool(extra % 2)))
+        print(f"{os.path.basename(args.pdf)}: pages={len(pdf.pages)} "
+              f"labels={'none' if labels is None else f'{numbered} numbered'} "
+              f"first_numbered={'-' if first is None else f'pdf {first + extra + 1} = {labels[first].text()}'} "
+              f"layout={'-' if layout is None else ('TwoPageRight' if layout else 'TwoPageLeft')} "
+              f"direction={nav.direction or '-'}")
+        if args.dry_run:
+            return 0
+        apply_navigation(pdf, nav, leading)
+        if args.out is None:
+            pdf.save(deterministic_id=True)
+        else:
+            pdf.save(args.out, deterministic_id=True)
+    return 0
 
 
 def main(argv=None) -> int:
@@ -392,6 +451,8 @@ def main(argv=None) -> int:
                             "(fast for debugging)")
     p_run.add_argument("--no-nombre-align", action="store_true",
                        help="ノンブル基準の追加整列を省略し、版面基準の調整を行う")
+    p_run.add_argument("--figure-tone", choices=["auto", "tone", "bilevel"], default="auto",
+                       help="図（FIGURE 領域）の扱い。auto=白黒にすると濃淡が失われる図だけ灰色の段で残す（既定）、tone=すべての図を写真と同じく階調で残す、bilevel=すべての図を白黒にする")
     p_run.add_argument("--show-through", action="store_true",
                        help="裏ページを鏡像で重ねて裏写りを測り、出力から差し引く"
                             "（各ページを1回余分に読むため既定ではオフ）")
@@ -476,6 +537,8 @@ def main(argv=None) -> int:
                       dest="remove_highlighter", default=None, help="蛍光マーカー除去を省略")
     p_re.add_argument("--highlighter-stroke-adjust", type=float, metavar="FLOAT",
                       help="マーカー下の文字の線幅補正率（例: -0.08 で 8%% 細く）")
+    p_re.add_argument("--figure-tone", choices=["auto", "tone", "bilevel"], default=None,
+                      help="図（FIGURE 領域）の扱い。auto=白黒にすると濃淡が失われる図だけ灰色の段で残す（既定）、tone=すべての図を写真と同じく階調で残す、bilevel=すべての図を白黒にする。省略時は DB に記録した値")
     p_re.add_argument("--image-only-out", default=None,
                       help="also write the result without its text layer to this folder or file")
     p_re.add_argument("--suffix", default="",
@@ -527,10 +590,31 @@ def main(argv=None) -> int:
     p_remargin.add_argument("--no-nombre-align", action="store_true",
                             help="disable 3-pass folio-aligned margin refinement "
                                  "(use Pass-1 type-area alignment only)")
+    p_remargin.add_argument("--figure-tone", choices=["auto", "tone", "bilevel"], default=None,
+                            help="図（FIGURE 領域）の扱い。auto=白黒にすると濃淡が失われる図だけ灰色の段で残す（既定）、tone=すべての図を写真と同じく階調で残す、bilevel=すべての図を白黒にする。指定すると DB に記録し、省略時は記録した値")
     p_remargin.add_argument("--show-through", action="store_true",
                             help="re-measure the verso ghost of every page and "
                                  "subtract it from the output (one more load per "
                                  "page; without it stored measurements are kept)")
+
+    p_nav = sub.add_parser(
+        "pagenav",
+        help="write page labels (printed page numbers), spread layout and "
+             "binding direction into an existing output PDF from the stored "
+             "page parameters")
+    p_nav.add_argument("pdf", help="output PDF built from --doc-id (a cover and "
+                                   "its blank verso in front are recognised)")
+    p_nav.add_argument("--db", required=True)
+    p_nav.add_argument("--doc-id", required=True)
+    p_nav.add_argument("--out", default=None,
+                       help="write here instead of replacing the PDF in place")
+    p_nav.add_argument("--plates", action="append", default=[], metavar="SLOT:COUNT",
+                       help="COUNT pages from outside the scan (plates) were added to "
+                            "the PDF before body page SLOT (1 = the first page after "
+                            "the cover pages); they are labelled 図版1, 図版2, ... and "
+                            "kept out of the page numbering. Repeatable")
+    p_nav.add_argument("--dry-run", action="store_true",
+                       help="print the result without writing")
 
     p_cover = sub.add_parser(
         "cover",
@@ -723,6 +807,7 @@ def main(argv=None) -> int:
                 "align_nombre": not args.no_nombre_align,
                 "show_through": args.show_through,
                 "highlighter_stroke_adjust": args.highlighter_stroke_adjust,
+                "figure_tone": args.figure_tone,
                 **({"spread": spread} if spread != SpreadOptions() else {}),
                 **({"stages": stages} if stages != StageOptions() else {}),
             }
@@ -1008,7 +1093,8 @@ def main(argv=None) -> int:
                               use_processes=args.process_pool,
                               margin_mode=args.margin_mode,
                               remove_highlighter=args.remove_highlighter,
-                              highlighter_stroke_adjust=args.highlighter_stroke_adjust)
+                              highlighter_stroke_adjust=args.highlighter_stroke_adjust,
+                              figure_tone=args.figure_tone)
         except ValueError as e:
             print(f"error: {e}")
             return 1
@@ -1056,6 +1142,10 @@ def main(argv=None) -> int:
                         max_workers=args.workers,
                         align_nombre=not args.no_nombre_align,
                         show_through=args.show_through)
+                    if args.figure_tone is not None:
+                        meta = store.get_doc_meta(doc_id)
+                        meta["figure_tone"] = args.figure_tone
+                        store.set_doc_meta(doc_id, meta)
                     summary = rebuild(doc_id, src, out, db_path=args.db,
                                       max_workers=args.workers,
                                       use_processes=args.process_pool,
@@ -1089,6 +1179,9 @@ def main(argv=None) -> int:
         print(f"[OK] trained page-kind model -> {args.out} "
               f"(classes: {model['counts']})")
         return 0
+
+    if args.command == "pagenav":
+        return _cmd_pagenav(args)
 
     if args.command == "cover":
         import cv2

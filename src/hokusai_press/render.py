@@ -389,6 +389,12 @@ def render_page_image(
             book_valley=settings.ink_valley,
         )
 
+    figure_tone = getattr(settings, "figure_tone", "auto")
+    if (figure_tone != "bilevel" and stages.binarize and not tinted
+            and params.page_kind not in (PageKind.GRAY, PageKind.COLOR)):
+        photo_boxes += _figure_tone_boxes(out, params, box_M, figure_tone,
+                                          _page_render_settings(params, settings).target_dpi)
+
     if not stages.tone_overlays:
         photo_boxes = []
     elif tinted:
@@ -402,6 +408,30 @@ def render_page_image(
         # AUTO / BW / MRC -> bilevel base, photo regions become overlays
         mode = "bw"
     return out, lines, mode, photo_boxes
+
+
+def _figure_tone_boxes(out: np.ndarray, params: PageParams, box_M, figure_tone: str,
+                       dpi: float) -> list[tuple]:
+    """Overlay boxes for FIGURE regions kept in gray (see figure_tone.py):
+    every figure with "tone" (treated like a photo), only those whose shades
+    binarizing would lose with "auto" (carried as rounded gray levels)."""
+    from .figure_tone import figure_has_tone
+
+    oh, ow = out.shape[:2]
+    boxes = []
+    for r in params.regions:
+        if r.kind != RegionKind.FIGURE:
+            continue
+        b = _map_box(r.box, box_M)
+        x0, y0 = max(0.0, b.x0), max(0.0, b.y0)
+        x1, y1 = min(float(ow), b.x1), min(float(oh), b.y1)
+        if x1 - x0 < 4 or y1 - y0 < 4:
+            continue
+        if figure_tone == "tone":
+            boxes.append((x0, y0, x1, y1, None))
+        elif figure_has_tone(out[int(y0):int(y1), int(x0):int(x1)], dpi):
+            boxes.append((x0, y0, x1, y1, "levels"))
+    return boxes
 
 
 def _figure_vecfills(
@@ -560,6 +590,11 @@ def _compose_bilevel_canvas(
     canvas = cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
     for (x0i, y0i, x1i, y1i, tone) in valid_photos:
         crop = out_bgr[y0i:y1i, x0i:x1i]
+        if tone == "levels":
+            from .figure_tone import posterize_figure
+
+            canvas[y0i:y1i, x0i:x1i] = cv2.cvtColor(posterize_figure(crop), cv2.COLOR_GRAY2BGR)
+            continue
         cmode = tone or ("gray" if _is_grayish(crop) else "color")
         if cmode == "gray":
             g = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
@@ -619,6 +654,9 @@ def _prepare_bilevel_layers(
         return [], [], None, canvas, None
     tinted = bool(params.margin and getattr(params.margin, "tinted", False))
     vecfills = [] if tinted else _figure_vecfills(out_bgr, params, settings, original_shape)
+    # a figure kept in gray is drawn by its overlay, not by a flat fill
+    kept = [{"rect": tuple(int(v) for v in box[:4])} for box in photo_boxes]
+    vecfills = [f for f in vecfills if not _overlaps_any(f["rect"], kept)]
     text_boxes = [tuple(line["box"]) for line in lines]
     tint_zones = (
         _raster_tint_zones(out_bgr, vecfills, text_boxes)
@@ -810,7 +848,25 @@ def build_pdf(
     else:
         builder.save(out_path, source_path=document.source_path or None)
         _set_physical_page_size(out_path, document.render.target_dpi)
+    _write_navigation(out_path, document)
     return out_path
+
+
+def _write_navigation(pdf_path: str, document: Document) -> None:
+    """Page labels, spread layout and binding direction (navigation.py)."""
+    import pikepdf
+
+    from .navigation import apply_navigation, navigation_for, output_slots
+
+    slots = output_slots(document)
+    nav = navigation_for(slots)
+    if nav.labels is None and nav.first_recto is None and nav.direction is None:
+        return
+    with pikepdf.open(pdf_path, allow_overwriting_input=True) as pdf:
+        if len(pdf.pages) != len(slots):
+            return
+        apply_navigation(pdf, nav)
+        pdf.save(deterministic_id=True)
 
 
 def _set_physical_page_size(pdf_path: str, dpi: int) -> None:

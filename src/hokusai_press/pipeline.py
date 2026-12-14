@@ -906,6 +906,7 @@ def run(
     show_through: bool = False,
     stages: StageOptions = StageOptions(),
     highlighter_stroke_adjust: float = 0.0,
+    figure_tone: str = "auto",
     spread: SpreadOptions = SpreadOptions(),
     spread_reference: tuple[SourceRef, ...] = (),
 ) -> dict:
@@ -971,6 +972,8 @@ def run(
             for params in result.document.pages:
                 store.upsert_page(doc_id, params.source.page_index, params)
         meta["highlighter_stroke_adjust"] = highlighter_stroke_adjust
+        if figure_tone != "auto" or "figure_tone" in meta:
+            meta["figure_tone"] = figure_tone
         if result.layout_decision is not None and (pages is None or "scan_layout" not in meta):
             meta["scan_layout"] = {
                 "layout": result.layout_decision.layout,
@@ -986,6 +989,7 @@ def run(
 
     t = perf_counter()
     result.document.render.highlighter_stroke_adjust = highlighter_stroke_adjust
+    result.document.render.figure_tone = figure_tone
     build_pdf(result.document, result.originals, out_pdf)
     result.profile["render+pdf"] = perf_counter() - t
     flagged = [p.source.page_index for p in result.document.pages if p.needs_review()]
@@ -1034,7 +1038,8 @@ def rebuild(doc_id: str, source_path: str, out_pdf: str,
             use_processes: bool = False,
             pages: "set[int] | None" = None,
             margin_mode: str = "normalize", *, remove_highlighter: bool | None = None,
-            highlighter_stroke_adjust: float | None = None) -> dict:
+            highlighter_stroke_adjust: float | None = None,
+            figure_tone: str | None = None) -> dict:
     """Regenerate the PDF purely from stored (possibly corrected) parameters.
 
     margin_mode "none" renders the whole scanned page (deskew + binarize only,
@@ -1081,6 +1086,7 @@ def rebuild(doc_id: str, source_path: str, out_pdf: str,
         doc_meta.get("highlighter_stroke_adjust", 0.0)
         if highlighter_stroke_adjust is None else highlighter_stroke_adjust
     )
+    doc.render.figure_tone = figure_tone or doc_meta.get("figure_tone", "auto")
     if remove_highlighter is not None:
         for page in doc.pages:
             page.output_stages = replace(page.output_stages or OutputStages(),

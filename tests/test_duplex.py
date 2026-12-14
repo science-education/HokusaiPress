@@ -473,3 +473,52 @@ def test_recurring_divider_locates_gap_before_unnumbered_title_page():
     slots = logical_page_indices(pages, result["insert_before"])
     assert slots[7] == 8
     assert slots[17] == 18
+
+
+def _renumber(pages, numbers):
+    for page, (number, source) in zip(pages, numbers):
+        page.page_number = number
+        page.page_number_source = source
+
+
+def test_parity_break_inserts_blank_after_front_matter_and_before_jump():
+    """"v" then "1" and 227 then 229 each lose the even side between them."""
+    pages = _make_duplex_book(n_pages=30, parity=0)
+    numbers = [(n, "folio_roman") for n in range(1, 6)]
+    numbers += [(n, "folio") for n in range(1, 24)]
+    numbers += [(25, "folio"), (None, None)]
+    _renumber(pages, numbers)
+    result = detect_blank_insertions(pages, determine_duplex_pairing(pages))
+    assert result["insert_before"] == [5, 28]
+    assert result["gaps"] == {5: "folio_parity", 28: "folio_parity"}
+
+
+def test_parity_break_ignores_single_misread_and_even_front_matter():
+    pages = _make_duplex_book(n_pages=30, parity=0)
+    numbers = [(n, "folio_roman") for n in range(1, 5)]
+    numbers += [(n, "folio") for n in range(1, 27)]
+    numbers[12] = (numbers[12][0] + 2, "folio")  # 9 misread as 11
+    _renumber(pages, numbers)
+    result = detect_blank_insertions(pages, determine_duplex_pairing(pages))
+    assert "folio_parity" not in result.get("gaps", {}).values()
+
+
+def test_phase_puts_blanks_where_fewest_folios_contradict():
+    """A title page, then 3: the blank 2 is missing; later 41, an unread
+    chapter opening, 44: the blank 42 is missing before the opening."""
+    pages = _make_duplex_book(n_pages=40, parity=0)
+    numbers = [(None, None)] + [(n, "folio") for n in range(3, 22)]
+    numbers += [(None, None)] + [(n, "folio") for n in range(24, 44)]
+    _renumber(pages, numbers[:40])
+    result = detect_blank_insertions(pages, determine_duplex_pairing(pages))
+    assert result["insert_before"] == [1, 20]
+    slots = logical_page_indices(pages, result["insert_before"])
+    assert all((p.page_number - s) % 2 == 1 for p, s in zip(pages, slots) if p.page_number)
+
+
+def test_phase_keeps_a_single_misread_folio():
+    pages = _make_duplex_book(n_pages=30, parity=0)
+    _renumber(pages, [(n, "folio") for n in range(1, 31)])
+    pages[12].page_number = 14  # 13 misread as 14
+    result = detect_blank_insertions(pages, determine_duplex_pairing(pages))
+    assert result["insert_before"] == []
