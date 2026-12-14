@@ -41,6 +41,17 @@ def _norm_path(path: str) -> str:
     return os.path.normcase(os.path.realpath(path))
 
 
+def _file_identity(path: str) -> str | tuple[int, int]:
+    # The filesystem can resolve different spellings (including case on
+    # macOS) or hard links to the same existing file.
+    normalized = _norm_path(path)
+    try:
+        stat = os.stat(normalized)
+    except OSError:
+        return normalized
+    return stat.st_dev, stat.st_ino
+
+
 def _check_doc_id_collisions(sources: list[str], db_path: str) -> str | None:
     """Return an English error message if multiple inputs in *sources* share the
     same basename (doc_id), or if any input's doc_id already exists in *db_path*
@@ -78,13 +89,13 @@ def _check_output_collisions(
 ) -> str | None:
     """Return an English error message if any output collides with an input or
     another output, else None."""
-    input_map: dict[str, str] = {}
+    input_map: dict[str | tuple[int, int], str] = {}
     for src in sources:
-        input_map.setdefault(_norm_path(src), src)
+        input_map.setdefault(_file_identity(src), src)
 
-    seen_outputs: dict[str, tuple[str, str]] = {}
+    seen_outputs: dict[str | tuple[int, int], tuple[str, str]] = {}
     for src, out_path in planned_outputs:
-        key = _norm_path(out_path)
+        key = _file_identity(out_path)
         if key in input_map:
             matched_src = input_map[key]
             return (
