@@ -23,6 +23,7 @@ import numpy as np
 from PIL import Image
 
 from . import naming
+from .navigation import COVER_LABELS, prepend_pages
 
 logger = logging.getLogger(__name__)
 
@@ -573,6 +574,7 @@ def insert_cover_pages(
             with pikepdf.open(BytesIO(blank_bytes)) as bpdf:
                 pdf.pages.insert(1, bpdf.pages[0])
 
+        prepend_pages(pdf, COVER_LABELS[:2 if blank_back else 1], drop=body_start)
         pdf.docinfo[COVER_META_KEY] = isbn or source_name
         pdf.save(dst_pdf, deterministic_id=True)
 

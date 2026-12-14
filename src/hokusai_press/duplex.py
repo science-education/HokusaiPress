@@ -836,6 +836,120 @@ def _alternates(sides, start: int, step: int, length: int = 3) -> bool:
                and sides[i] == (sides[start] + abs(i - start)) % 2 for i in indices)
 
 
+def _parity_breaks(pages: list[PageParams]) -> list[int]:
+    """Scans whose other side of the leaf before them is missing.
+
+    A leaf's front is odd and its back even, so two consecutive read folios
+    of one parity -- "v" then "1" where front matter ends on a front, or
+    227 then 229 -- lost the side between them. Each folio must agree with
+    its own neighbour (the last read folio of the book needs only the one
+    before it) so that a single misread cannot place a blank.
+    """
+    def namespace(p: PageParams) -> str:
+        source = p.page_number_source or ""
+        return "arabic" if source in ARABIC_FOLIO_SOURCES else source
+
+    trusted = {i for i, p in enumerate(pages) if _is_trusted_folio(p)}
+
+    def agrees(i: int, step: int) -> bool:
+        j = i + step
+        return (j in trusted and namespace(pages[j]) == namespace(pages[i])
+                and pages[j].page_number - pages[i].page_number == step)
+
+    last = max(trusted, default=-1)
+    breaks = []
+    for i in sorted(trusted):
+        if i - 1 not in trusted:
+            continue
+        before, page = pages[i - 1], pages[i]
+        if (page.page_number - before.page_number) % 2:
+            continue
+        if namespace(page) == namespace(before) and page.page_number != before.page_number + 2:
+            continue
+        if agrees(i - 1, -1) and (agrees(i, 1) or i == last):
+            breaks.append(i)
+    return breaks
+
+
+# One missing side flips the parity of every later scan. A flip must be paid
+# for by more folios than a single misread (cost 1 each) can explain.
+PHASE_FLIP_COST = 2.5
+# The first scan is the front of a leaf (an odd side); one flip outweighs it
+# only if no folio supports it.
+PHASE_FRONT_WEIGHT = PHASE_FLIP_COST + 1.0
+# Where the numbering itself shows one page missing between two neighbouring
+# folios (or another detector located a gap), a flip there is cheap.
+PHASE_GAP_FLIP_COST = 0.5
+MIN_PHASE_FOLIOS = 4
+
+
+def _phase_insertions(pages: list[PageParams], hints: dict) -> Optional[list[int]]:
+    """Blank insertions that leave the fewest read folios on the wrong side.
+
+    Fronts are odd: a page in output slot s (0 = the first scan) printed n
+    needs n - s odd. Each inserted blank shifts every later slot by one, so
+    the insertions are the flips of a two-state sequence over the read
+    folios, chosen by dynamic programming to minimise contradicted folios
+    plus PHASE_FLIP_COST per blank. Within the scans between the last folio
+    before a flip and the first after it, the blank goes where it is an even
+    (back) side -- the blank verso before a chapter opening -- unless another
+    detector already located the gap there. None when too few folios are read.
+    """
+    trusted = [i for i, p in enumerate(pages) if _is_trusted_folio(p)]
+    if len(trusted) < MIN_PHASE_FOLIOS:
+        return None
+    # (scan index, printed number or None, wanted flip state, weight)
+    obs = [] if trusted[0] == 0 else [(0, None, 0, PHASE_FRONT_WEIGHT)]
+    obs += [(i, pages[i].page_number, (pages[i].page_number - i + 1) % 2, 1.0) for i in trusted]
+
+    inf = float("inf")
+    # state 1 at the first observation means a blank before the first scan
+    cost = [(0.0 if obs[0][2] == s else obs[0][3]) + PHASE_FLIP_COST * s for s in (0, 1)]
+    back = []
+
+    def flip_cost(ia: int, na, ib: int, nb) -> float:
+        one_missing = (na is not None and nb is not None
+                       and pages[ia].page_number_source == pages[ib].page_number_source
+                       and nb - na == ib - ia + 1)
+        if one_missing or any(ia < k <= ib for k in hints):
+            return PHASE_GAP_FLIP_COST
+        return PHASE_FLIP_COST
+
+    for (ia, na, _, _), (ib, nb, want, weight) in zip(obs, obs[1:]):
+        flip = flip_cost(ia, na, ib, nb)
+        step, choice = [inf, inf], [0, 0]
+        for s in (0, 1):
+            for prev in (0, 1):
+                c = cost[prev] + (flip if prev != s else 0.0)
+                if c < step[s]:
+                    step[s], choice[s] = c, prev
+            step[s] += 0.0 if want == s else weight
+        back.append(choice)
+        cost = step
+    state = 0 if cost[0] <= cost[1] else 1
+    states = [state]
+    for choice in reversed(back):
+        state = choice[state]
+        states.append(state)
+    states.reverse()
+
+    inserts = []
+    if states[0] == 1:
+        inserts.append(0)
+    for (a, n_a, _, _), (b, _, _, _), s_a, s_b in zip(obs, obs[1:], states, states[1:]):
+        if s_a == s_b:
+            continue
+        span = range(a + 1, b + 1)
+        hinted = [k for k in span if k in hints]
+        if hinted:
+            inserts.append(hinted[0])
+            continue
+        start = 1 if n_a is None else n_a  # the first scan is an odd side
+        even = [k for k in span if (start + k - a) % 2 == 0]
+        inserts.append(even[0] if even else b)
+    return inserts
+
+
 def detect_blank_insertions(
     pages: list[PageParams], pairing: DuplexPairing,
     load_image: Optional[Callable[[int], np.ndarray]] = None,
@@ -860,6 +974,8 @@ def detect_blank_insertions(
             and offsets.get(i + 1) == offsets.get(i + 2) == offsets[i]
         ):
             found[i] = "folio_sequence"
+    for i in _parity_breaks(pages):
+        found.setdefault(i, "folio_parity")
 
     grid = _folio_geometry(pages) if pairing.known else None
     sides, dividers = _scan_content_sides(pages, grid) if grid is not None else ([], set())
@@ -908,6 +1024,11 @@ def detect_blank_insertions(
         if guesses and len(guesses) != offsets[b] - offsets[a]:
             for i in guesses:
                 del found[i]
+
+    phase = _phase_insertions(pages, found)
+    if phase is not None:
+        return {"insert_before": phase, "reason": "folio_phase", "candidates": phase,
+                "gaps": {i: found.get(i, "folio_phase") for i in phase}}
 
     if not found:
         return legacy

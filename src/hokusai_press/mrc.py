@@ -219,9 +219,23 @@ class MrcPageBuilder:
             overlays = []
             for box in photo_boxes_px:
                 x0, y0, x1, y1 = box[:4]
-                tone = box[4] if len(box) > 4 else None  # None|"gray"|"color"
+                tone = box[4] if len(box) > 4 else None  # None|"gray"|"color"|"levels"
                 x0i, y0i = max(0, int(x0)), max(0, int(y0))
                 x1i, y1i = min(w, int(x1)), min(h, int(y1))
+                if tone == "levels":
+                    # a figure in a few gray levels, at full resolution and
+                    # lossless so its lines stay as sharp as the bilevel ones
+                    from .figure_tone import encode_levels_pdf, posterize_figure
+
+                    if x1i - x0i < 4 or y1i - y0i < 4:
+                        continue
+                    binary[y0i:y1i, x0i:x1i] = 255
+                    overlays.append({
+                        "pdf": encode_levels_pdf(
+                            posterize_figure(out_bgr[y0i:y1i, x0i:x1i])),
+                        "rect": (x0i, h - y1i, x1i, h - y0i),
+                    })
+                    continue
                 # guard on the SCALED size: a region that's wide enough at full
                 # res can still downsample to a 1px sliver, which img2pdf/pikepdf
                 # rejects as a degenerate page (< 3 PDF units at assumed DPI).

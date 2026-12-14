@@ -288,6 +288,10 @@ class RenderSettings:
     margin_mode: str = "normalize"
     highlighter_stroke_auto: bool = True
     highlighter_stroke_adjust: float = 0.0
+    # FIGURE regions: "auto" keeps a figure's gray levels when binarizing would
+    # lose them (figure_tone.py), "tone" keeps every figure like a photo,
+    # "bilevel" binarizes every figure.
+    figure_tone: str = "auto"
 
 
 @dataclass
