@@ -12,7 +12,8 @@ license = { text = "GPL-3.0-or-later" }
 dependencies = [
     "numpy",
     "opencv-python",
-    "pypdfium2",
+    # source.py uses PdfImage.get_pos(), which pypdfium2 5.x removed.
+    "pypdfium2>=4,<5",
     "pikepdf",
     "Pillow",
     "reportlab",
