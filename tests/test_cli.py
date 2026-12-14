@@ -372,6 +372,23 @@ def test_refuse_image_only_out_collision(tmp_path, capsys):
     assert _read_bytes(src) == orig_bytes
 
 
+def test_refuse_output_that_is_a_hard_link_to_the_input(tmp_path, capsys):
+    from hokusai_press.cli import main
+
+    src, orig_bytes = _make_sample_pdf(tmp_path / "scan.pdf")
+    alias = tmp_path / "alias.pdf"
+    try:
+        os.link(src, alias)
+    except (OSError, NotImplementedError):
+        pytest.skip("hard links are not supported here")
+
+    rc = main(["run", src, "--out", str(alias), "--no-ocr"])
+    out_text = capsys.readouterr().out
+    assert rc == 1
+    assert src in out_text
+    assert _read_bytes(src) == orig_bytes
+
+
 def test_allow_suffix_and_different_folder(tmp_path):
     pytest.importorskip("hybrid_ocr")
     pytest.importorskip("pikepdf")
