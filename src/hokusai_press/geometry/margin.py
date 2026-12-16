@@ -717,6 +717,10 @@ BLEED_MIN_FILL = 0.25         #   and filled like a picture: the page stack at a
                               #   ink 8% of their box (3044522 front matter p34-43)
 EDGE_ZONE_FRAC = 0.03         # outer band where specks and rule fragments are dust
 EDGE_LINE_ZONE_FRAC = 0.06    # outer band where a long thin line is a scan edge line
+EDGE_STRIP_MAX_FRAC = 0.06     # a non-text region thinner than this down the outer band
+STACK_MIN_SPAN = 0.5           # a sparse border blob this long along its edge is the
+                               #   page stack; marks in that side's line zone are its
+                               #   broken-off lines (3044522 p5 after shadow removal)
 TINY_AREA_FRAC = 3e-5         # a component this small is a dot ...
 ISOLATED_FRAC = 0.02          # ... and garbage when nothing else is within this
 HALFTONE_WIN_FRAC = 0.04      # window for counting dot centres (fraction of side)
@@ -860,6 +864,10 @@ def content_ink_box(img_bgr: np.ndarray, deskew: Deskew, regions=(), *, remove_s
     ez_x, ez_y = EDGE_ZONE_FRAC * w, EDGE_ZONE_FRAC * h
     lz_x, lz_y = EDGE_LINE_ZONE_FRAC * w, EDGE_LINE_ZONE_FRAC * h
     kept, dots = [], []
+    broken = _page_stack_debris_ids(stats, w, h, speck)
+    if broken:
+        stats = stats.copy()
+        stats[list(broken), cv2.CC_STAT_AREA] = 0     # nor a text row, nor halftone
     for i in range(1, n):
         x, y, cw, ch, area = (int(v) for v in stats[i])
         x1, y1 = x + cw, y + ch
@@ -890,7 +898,8 @@ def content_ink_box(img_bgr: np.ndarray, deskew: Deskew, regions=(), *, remove_s
     ink = np.zeros((h, w), np.uint8)
     for a, b, c, d in kept + dots:
         ink[b:d, a:c] = 1
-    regions = [r for r in (regions or ()) if _region_on_ink(r.box, ink)]
+    regions = [r for r in (regions or ())
+               if _region_on_ink(r.box, ink) and not _is_edge_strip_region(r, w, h)]
     if dots and kept:
         # a dot counts only next to other print (punctuation, a diacritic,
         # the dot of a dotted rule); a lone one is dust
@@ -914,6 +923,75 @@ def content_ink_box(img_bgr: np.ndarray, deskew: Deskew, regions=(), *, remove_s
         return None
     return Box(min(b.x0 for b in boxes), min(b.y0 for b in boxes),
                max(b.x1 for b in boxes), max(b.y1 for b in boxes))
+
+
+def _is_edge_strip_region(r, w: int, h: int) -> bool:
+    """A non-text region that is a long thin strip down the outer band: the
+    layout model reporting the scan edge / page stack as a figure (9541472
+    p70: 49 x 1770 px at x 8-57), not a picture."""
+    if r.kind == RegionKind.TEXT:
+        return False
+    b = r.box
+    bw, bh = b.x1 - b.x0, b.y1 - b.y0
+    side = float(min(h, w))
+    long_, short = max(bw, bh), max(1.0, min(bw, bh))
+    if long_ / short < LINE_ASPECT_MAX or short > EDGE_STRIP_MAX_FRAC * side:
+        return False
+    if bh < bw:
+        return False
+    lz_x = EDGE_LINE_ZONE_FRAC * w
+    cx = 0.5 * (b.x0 + b.x1)
+    return cx <= lz_x or cx >= w - lz_x
+
+
+def _page_stack_debris_ids(stats, w: int, h: int, speck: float) -> set[int]:
+    """Marks in the edge-line zone of a side where the page stack was seen.
+
+    The page stack at an NDL fore-edge is thin lines that, joined up, make a
+    border blob reaching far in but inked sparsely (not a bleed picture; see
+    BLEED_MIN_FILL). Its lines also break off into short dashes and corner
+    pieces of any width; on that side, a mark lying wholly in the edge-line
+    zone is that debris, not print. Left and right only: the stack shows at
+    the fore-edge and gutter, while the top and bottom bands hold folios and
+    running heads (13218131 p149 lost its folio to a bottom rule)."""
+    side = float(min(h, w))
+    lz_x, lz_y = EDGE_LINE_ZONE_FRAC * w, EDGE_LINE_ZONE_FRAC * h
+    sides = set()
+    for i in range(1, len(stats)):
+        x, y, cw, ch, area = (int(v) for v in stats[i])
+        if area < speck:
+            continue
+        x1, y1 = x + cw, y + ch
+        # a dark band down the outer band (the stack seen edge-on, 9541472
+        # p110: 50 x 1419 px), however thick, as long as it is a strip
+        long_, short = max(cw, ch), max(1, min(cw, ch))
+        # thick, not a rule: a table's ruled line across the page lies in the
+        # band too (13218120 p254, 10 px) and its row must stay
+        if (long_ / short >= LINE_ASPECT_MAX
+                and BLEED_MIN_FRAC * side <= short <= EDGE_STRIP_MAX_FRAC * side):
+            if ch >= STACK_MIN_SPAN * h and x1 <= lz_x:
+                sides.add("l")
+            if ch >= STACK_MIN_SPAN * h and x >= w - lz_x:
+                sides.add("r")
+        # sparse lines joined into a border blob that reaches far in (it may
+        # take a text column with it: 9523942 p98, 1160 px wide)
+        if area >= BLEED_MIN_FILL * cw * ch or min(cw, ch) < BLEED_MIN_FRAC * side:
+            continue
+        if ch >= STACK_MIN_SPAN * h:
+            if x == 0 and x1 >= BLEED_INWARD_FRAC * w:
+                sides.add("l")
+            if x1 == w and w - x >= BLEED_INWARD_FRAC * w:
+                sides.add("r")
+    if not sides:
+        return set()
+    out = set()
+    for i in range(1, len(stats)):
+        x, y, cw, ch, area = (int(v) for v in stats[i])
+        if area < speck:
+            continue
+        if ("l" in sides and x + cw <= lz_x) or ("r" in sides and x >= w - lz_x):
+            out.add(i)
+    return out
 
 
 def _clip_box(b: Box, w: int, h: int) -> Box:
