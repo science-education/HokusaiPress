@@ -18,7 +18,7 @@ from tempfile import TemporaryDirectory
 import cv2
 import numpy as np
 
-from .geometry.margin import document_ink_valley
+from .geometry.margin import document_ink_profile
 from .learn import page_features
 from .model import Box, Document, Flag, OutputStages, PageKind, Region, RegionKind, RenderSettings, ReviewStatus
 from .review_detection import consensus, placement
@@ -194,8 +194,10 @@ class Archive:
         # Sample evenly across the book to keep the page view responsive.
         sample = np.linspace(0, len(rows) - 1, min(16, len(rows)), dtype=int)
         grays = (cv2.cvtColor(self.original(rows[i].params), cv2.COLOR_BGR2GRAY) for i in sample)
+        valley, soft = document_ink_profile(grays)
         return RenderSettings(
-            ink_valley=document_ink_valley(grays),
+            ink_valley=valley,
+            soft_edge_ink=soft,
             highlighter_stroke_adjust=self.store.get_doc_meta(doc_id).get("highlighter_stroke_adjust", 0),
         )
 

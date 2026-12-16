@@ -168,12 +168,13 @@ class MrcPageBuilder:
 
     def __init__(self, compress: str = "g4", photo_dpi: int = 200,
                  target_dpi: int = 600, jpeg_quality: int = 85,
-                 ink_valley: "int | None" = None):
+                 ink_valley: "int | None" = None, soft_edge_ink: bool = False):
         self.compress = compress
         self.scale = max(photo_dpi / target_dpi, 0.05)
         self.tint_scale = max(_TINT_OVERLAY_DPI / target_dpi, 0.05)
         self.jpeg_quality = jpeg_quality
         self.ink_valley = ink_valley   # 2-pass book binarization valley (or None)
+        self.soft_edge_ink = soft_edge_ink   # book-level: half-contrast cut in folio boxes
         self._pages: list[dict] = []
 
     def add_page(self, out_bgr: np.ndarray, lines: list,
@@ -190,7 +191,8 @@ class MrcPageBuilder:
                     vector_fills: list | None = None,
                     tint_zones: list | None = None,
                     tone_alpha: np.ndarray | None = None, *, despeckle: bool = True,
-                    binarization: str | None = None) -> dict:
+                    binarization: str | None = None,
+                    soft_boxes: "list[tuple[int, int, int, int]] | None" = None) -> dict:
         """Pure per-page encode (G4/JPEG/posterize): reads only this call's
         arguments plus read-only config set in __init__ (self.compress/scale/
         tint_scale/jpeg_quality/ink_valley, never mutated after construction).
@@ -215,7 +217,8 @@ class MrcPageBuilder:
             base_pdf = encode_page_pdf(out_bgr, mode, self.compress)
             overlays = []
         else:
-            binary = binarize_bw(out_bgr, self.ink_valley, binarization)
+            binary = binarize_bw(out_bgr, self.ink_valley, binarization,
+                                 soft_edge=self.soft_edge_ink, soft_boxes=soft_boxes)
             overlays = []
             for box in photo_boxes_px:
                 x0, y0, x1, y1 = box[:4]

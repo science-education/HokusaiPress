@@ -95,24 +95,24 @@ def create_app(db_path: str, *, library=None, ocr_dir=None, out_dir=None):
             original = _orig_image
         return orient(original, src)
 
-    _ink_valley_cache: "dict[tuple[str, int], Optional[int]]" = {}
+    _ink_valley_cache: "dict[tuple[str, int], tuple[Optional[int], bool]]" = {}
 
-    def _doc_ink_valley(doc_id: str) -> Optional[int]:
+    def _doc_ink_profile(doc_id: str) -> "tuple[Optional[int], bool]":
         rows = store.list_pages(doc_id)
         key = (doc_id, len(rows))
         if key in _ink_valley_cache:
             return _ink_valley_cache[key]
         import cv2
-        from ..geometry.margin import document_ink_valley
+        from ..geometry.margin import document_ink_profile
 
         def _grays():
             for r in rows:
                 img = _load_original(r.params)
                 yield cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
 
-        valley = document_ink_valley(_grays())
-        _ink_valley_cache[key] = valley
-        return valley
+        profile = document_ink_profile(_grays())
+        _ink_valley_cache[key] = profile
+        return profile
 
     def _next_queue_url(current_doc_id: str, current_page_index: int) -> str:
         rows = store.review_queue()
@@ -393,8 +393,10 @@ setMode(localStorage.getItem('hp_mode') || 'gray');   // restore last mode
         row = store.get_page(doc_id, page_index)
         if row is None:
             raise HTTPException(404, "page not found")
+        valley, soft = _doc_ink_profile(doc_id)
         settings = RenderSettings(
-            ink_valley=_doc_ink_valley(doc_id),
+            ink_valley=valley,
+            soft_edge_ink=soft,
             highlighter_stroke_adjust=store.get_doc_meta(doc_id).get("highlighter_stroke_adjust", 0.0),
         )
         verso = None

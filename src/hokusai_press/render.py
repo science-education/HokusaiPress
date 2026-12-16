@@ -518,7 +518,8 @@ def _raster_tint_zones(
 
 
 def binarize_bw(bgr: np.ndarray, book_valley: "int | None" = None,
-                method: str | None = None) -> np.ndarray:
+                method: str | None = None, soft_edge: bool = False,
+                soft_boxes: "list[tuple[int, int, int, int]] | None" = None) -> np.ndarray:
     """{0,255} single-channel bw layer. Threshold is Otsu (the real ink/paper
     valley, kept as is so light strokes survive); on a degenerate near-blank page
     -- high Otsu with no genuinely dark pixels -- ink_threshold drops to the
@@ -549,7 +550,63 @@ def binarize_bw(bgr: np.ndarray, book_valley: "int | None" = None,
         ).astype(np.uint8)
         thr_norm, _ = cv2.threshold(norm, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         bw = np.where(norm <= thr_norm, 0, 255).astype(np.uint8)
+    if soft_edge and method is None and soft_boxes:
+        _cut_soft_boxes(bw, gray, thr, soft_boxes)
     return bw
+
+
+def _cut_soft_boxes(bw: np.ndarray, gray: np.ndarray, thr: int,
+                    boxes: "list[tuple[int, int, int, int]]") -> None:
+    """Soft-edged book (see geometry.margin.document_ink_profile): inside the
+    folio boxes, ink is what lies below half the ink-to-paper contrast of the
+    page on paper-normalized gray, so small page numbers stop filling in.
+    Body text keeps the Otsu cut -- the half-contrast cut thins it too much to
+    read comfortably (user review, 3044522). Ink must also pass thr, so a
+    page that ink_threshold pulled down to the book valley keeps its ghost
+    white. In place."""
+    from .geometry.margin import half_contrast_cut, paper_normalized
+
+    norm = paper_normalized(gray)
+    cut = half_contrast_cut(norm, min_ink_px=SOFT_EDGE_RENDER_MIN_INK_PX)
+    if cut is None:
+        return
+    h, w = gray.shape
+    for x0, y0, x1, y1 in boxes:
+        x0, y0 = max(0, int(x0)), max(0, int(y0))
+        x1, y1 = min(w, int(x1)), min(h, int(y1))
+        if x1 <= x0 or y1 <= y0:
+            continue
+        roi = np.s_[y0:y1, x0:x1]
+        bw[roi] = np.where((norm[roi] <= cut[0]) & (gray[roi] <= thr), 0, 255).astype(np.uint8)
+
+
+def folio_boxes_px(original_shape, params: PageParams,
+                   settings: RenderSettings) -> "list[tuple[int, int, int, int]]":
+    """The page's folio boxes (nombre, edge folio, OCR page_number regions) in
+    output pixels, padded by half their height, for the soft-edged cut. Empty
+    unless the book is soft-edged."""
+    if not settings.soft_edge_ink:
+        return []
+    boxes = []
+    margin = params.margin
+    if margin is not None:
+        boxes += [b for b in (margin.nombre_box, margin.edge_folio_box) if b is not None]
+    boxes += [r.box for r in params.regions if r.layout_label == "page_number"]
+    if not boxes:
+        return []
+    box_M, _, _ = compose_box_transform(original_shape, params, settings)
+    out = []
+    for b in boxes:
+        m = _map_box(b, box_M)
+        pad = 0.5 * max(m.height, 1.0)
+        out.append((int(np.floor(m.x0 - pad)), int(np.floor(m.y0 - pad)),
+                    int(np.ceil(m.x1 + pad)), int(np.ceil(m.y1 + pad))))
+    return out
+
+
+# A page needs this much ink (output pixels at 600 dpi: a few characters)
+# before its half-contrast cut is located; emptier pages keep the Otsu cut.
+SOFT_EDGE_RENDER_MIN_INK_PX = 2000
 
 
 def _binarize_for_preview(bgr: np.ndarray) -> np.ndarray:
@@ -564,12 +621,14 @@ def _compose_bilevel_canvas(
     vecfills: list[dict],
     tint_zones: list,
     tone_alpha: np.ndarray | None = None,
+    soft_boxes: "list[tuple[int, int, int, int]] | None" = None,
 ) -> np.ndarray:
     """Composite bilevel base + photo overlays + vector fills + tone restore."""
     from .mrc import _despeckle_bilevel, _is_grayish, apply_vector_fills_to_bilevel
 
     h, w = out_bgr.shape[:2]
-    binary = binarize_bw(out_bgr, settings.ink_valley, params.review_binarize)
+    binary = binarize_bw(out_bgr, settings.ink_valley, params.review_binarize,
+                         soft_edge=settings.soft_edge_ink, soft_boxes=soft_boxes)
     valid_photos = []
     for (x0, y0, x1, y1, tone) in photo_boxes:
         x0i, y0i = max(0, int(x0)), max(0, int(y0))
@@ -649,8 +708,11 @@ def _prepare_bilevel_layers(
     for both output preview and PDF encoding."""
     from .tone_restore import detect_tone_restore, filter_overlapping_fills
 
+    soft_boxes = folio_boxes_px(original_shape, params, settings)
+
     if params.output_stages and not params.output_stages.tone_overlays:
-        canvas = _compose_bilevel_canvas(out_bgr, params, settings, [], [], [], tone_alpha=None)
+        canvas = _compose_bilevel_canvas(out_bgr, params, settings, [], [], [], tone_alpha=None,
+                                        soft_boxes=soft_boxes)
         return [], [], None, canvas, None
     tinted = bool(params.margin and getattr(params.margin, "tinted", False))
     vecfills = [] if tinted else _figure_vecfills(out_bgr, params, settings, original_shape)
@@ -664,6 +726,7 @@ def _prepare_bilevel_layers(
     )
     baseline_canvas = _compose_bilevel_canvas(
         out_bgr, params, settings, photo_boxes, vecfills, tint_zones, tone_alpha=None,
+        soft_boxes=soft_boxes,
     )
     if params.output_stages and not params.output_stages.restore_tone:
         return vecfills, tint_zones, None, baseline_canvas, None
@@ -683,7 +746,7 @@ def _prepare_bilevel_layers(
         )
         final_canvas = _compose_bilevel_canvas(
             out_bgr, params, settings, photo_boxes, vecfills, tint_zones,
-            tone_alpha=restore.alpha_mask,
+            tone_alpha=restore.alpha_mask, soft_boxes=soft_boxes,
         )
         return vecfills, tint_zones, restore.alpha_mask, final_canvas, restore
     return vecfills, tint_zones, None, baseline_canvas, restore
@@ -741,6 +804,7 @@ def _render_and_encode_page(args) -> dict:
         encoder = MrcPageBuilder(
             compress=settings.bilevel_codec, target_dpi=settings.target_dpi,
             jpeg_quality=settings.jpeg_quality, ink_valley=settings.ink_valley,
+            soft_edge_ink=settings.soft_edge_ink,
         )
     vecfills, tint_zones, tone_alpha = [], [], None
     if mode == "bw":
@@ -752,6 +816,7 @@ def _render_and_encode_page(args) -> dict:
         vecfills, tint_zones, tone_alpha=tone_alpha,
         despeckle=settings.despeckle and stages.despeckle,
         binarization=params.review_binarize,
+        soft_boxes=folio_boxes_px(original.shape, params, settings),
     )
 
 
@@ -794,6 +859,7 @@ def build_pdf(
         target_dpi=document.render.target_dpi,
         jpeg_quality=document.render.jpeg_quality,
         ink_valley=getattr(document.render, "ink_valley", None),
+        soft_edge_ink=getattr(document.render, "soft_edge_ink", False),
     )
     by_index = dict(versos or {})
     by_index.update((params.source.page_index, original)

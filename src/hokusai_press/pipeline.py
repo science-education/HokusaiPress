@@ -594,7 +594,7 @@ def analyze_document(
     # 2-pass binarization valley: robust book-wide Otsu (median), so a
     # show-through page uses the book valley at render instead of a fixed floor.
     t = perf_counter()
-    doc.render.ink_valley = margin_mod.document_ink_valley(
+    doc.render.ink_valley, doc.render.soft_edge_ink = margin_mod.document_ink_profile(
         cv2.cvtColor(o, cv2.COLOR_BGR2GRAY) if o.ndim == 3 else o
         for (_s, o, _w, _d) in loaded
     )
@@ -1118,7 +1118,7 @@ def rebuild(doc_id: str, source_path: str, out_pdf: str,
         doc.render.shadow_bands = margin_mod.detect_shadow_bands(
             cv2.cvtColor(o, cv2.COLOR_BGR2GRAY) if o.ndim == 3 else o for o in originals
         )
-    doc.render.ink_valley = margin_mod.document_ink_valley(
+    doc.render.ink_valley, doc.render.soft_edge_ink = margin_mod.document_ink_profile(
         cv2.cvtColor(o, cv2.COLOR_BGR2GRAY) if o.ndim == 3 else o for o in originals
     )
     rendered = {p.source.page_index for p in doc.pages}
