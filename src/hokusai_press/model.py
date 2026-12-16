@@ -279,6 +279,9 @@ class RenderSettings:
     # output binarization uses it so a show-through page falls back to the
     # book's stable valley instead of a fixed floor (2-pass binarization).
     ink_valley: "int | None" = None
+    # Book-level soft-edged ink (geometry.margin.document_ink_profile): cut the
+    # folio boxes of the bilevel layer at half the ink-to-paper contrast.
+    soft_edge_ink: bool = False
     # "normalize" (default): crop to the content, normalize margins to a
     # uniform book size, whiten the margin and edge shadows.
     # "none": keep the whole scanned page -- deskew and binarization only; no

@@ -98,7 +98,78 @@ def document_ink_valley(grays) -> "int | None":
     a book mixing 1-bit and color pages also got 0, and its color pages
     (Otsu ~100 > 0 + delta) clamped to 0 and came out blank
     (img20260421_0004 p150-232, every 2nd). None if every page is 1-bit."""
-    otsus = []
+    return document_ink_profile(grays, measure_soft_edge=False)[0]
+
+
+# Soft-edged ink: a JPEG frame of roughly 200-300 dpi upsampled to the output,
+# gray ink on toned paper (NDL digital-collection frames of 1950s-60s print).
+# The ramp between ink and paper is wide, global Otsu lands near the paper
+# level and the ramp turns black -- strokes swell, counters fill, folios become
+# blobs. A stroke's edge sits at half the ink-to-paper contrast, so such books
+# are cut there, on paper-normalized gray. The measure is the edge ramp: pixels
+# between that cut and Otsu, next to the ink core, per pixel of core perimeter
+# (paper stains and show-through away from the strokes do not count). It is
+# taken once per book (median over pages) so one book never mixes two cuts.
+# Measured on oriented page crops at source resolution: NDL frames of 1950s-60s
+# print 0.218-0.27 (20 books, 2026-12-16); NDL frames of 1980s-90s print
+# 0.126-0.19; the user's own
+# scans 0.00-0.14.
+SOFT_EDGE_RAMP_PER_EDGE = 0.205
+SOFT_EDGE_MIN_INK_FRAC = 0.003    # too little ink on a page to measure its core
+SOFT_EDGE_MIN_PAGES = 5
+
+
+def paper_normalized(gray: np.ndarray) -> np.ndarray:
+    """gray / local paper level (paper -> 255), float32. The paper level is a
+    closing on a 4x reduced image, wide enough to close over glyphs."""
+    h, w = gray.shape
+    small = cv2.resize(gray, (max(1, w // 4), max(1, h // 4)), interpolation=cv2.INTER_AREA)
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    bg = cv2.GaussianBlur(cv2.morphologyEx(small, cv2.MORPH_CLOSE, k), (15, 15), 0)
+    bg = cv2.resize(bg, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+    return np.clip(gray.astype(np.float32) * (255.0 / np.maximum(bg, 1.0)), 0.0, 255.0)
+
+
+def half_contrast_cut(norm: np.ndarray, min_ink_px: int = 0) -> "tuple[float, float] | None":
+    """(half-contrast cut, Otsu) on a paper-normalized page, or None when the
+    page has too little ink to locate its core (under SOFT_EDGE_MIN_INK_FRAC
+    of the page, or under min_ink_px pixels when that is given)."""
+    otsu, _ = cv2.threshold(norm.astype(np.uint8), 0, 255,
+                            cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    dark = norm[norm <= otsu]
+    need = min_ink_px if min_ink_px > 0 else SOFT_EDGE_MIN_INK_FRAC * norm.size
+    if dark.size < need:
+        return None
+    core = float(np.percentile(dark, 10))
+    return (core + 255.0) / 2.0, float(otsu)
+
+
+def _edge_ramp(gray: np.ndarray) -> "float | None":
+    """Ramp pixels next to the ink core per core-perimeter pixel, or None."""
+    h, w = gray.shape
+    inner = gray[int(h * 0.08):int(h * 0.92), int(w * 0.08):int(w * 0.92)]
+    if inner.size == 0:
+        return None
+    norm = paper_normalized(inner)
+    cut = half_contrast_cut(norm)
+    if cut is None:
+        return None
+    half, otsu = cut
+    core = (norm <= half).astype(np.uint8)
+    ring = cv2.dilate(core, np.ones((3, 3), np.uint8)) - core
+    perimeter = int(np.count_nonzero(ring))
+    if perimeter == 0:
+        return None
+    near = cv2.dilate(core, np.ones((5, 5), np.uint8)) > 0
+    ramp = int(np.count_nonzero((norm > half) & (norm <= otsu) & near))
+    return ramp / perimeter
+
+
+def document_ink_profile(grays, measure_soft_edge: bool = True) -> "tuple[int | None, bool]":
+    """(ink valley, soft-edged ink) for a book, from one pass over page grays.
+    The valley: see below. Soft-edged: the median ramp ratio of the pages that
+    carry ink reaches SOFT_EDGE_RAMP_PER_EDGE (at least SOFT_EDGE_MIN_PAGES)."""
+    otsus, ratios = [], []
     for g in grays:
         if g is None or g.ndim != 2 or not g.size:
             continue
@@ -106,9 +177,12 @@ def document_ink_valley(grays) -> "int | None":
             continue
         o, _ = cv2.threshold(g, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         otsus.append(int(o))
-    if not otsus:
-        return None
-    return int(np.median(otsus))
+        r = _edge_ramp(g) if measure_soft_edge else None
+        if r is not None:
+            ratios.append(r)
+    valley = int(np.median(otsus)) if otsus else None
+    soft = len(ratios) >= SOFT_EDGE_MIN_PAGES and float(np.median(ratios)) >= SOFT_EDGE_RAMP_PER_EDGE
+    return valley, soft
 
 
 def ink_threshold(gray: np.ndarray, book_valley: "int | None" = None) -> int:
@@ -638,8 +712,15 @@ def find_content_box(img_bgr: np.ndarray, deskew: Deskew, *, remove_shadows: boo
 # content unless it is recognisably NOT print). Fractions of the page side.
 BLEED_INWARD_FRAC = 0.08      # a border-touching blob reaching this far in is
 BLEED_MIN_FRAC = 0.02         #   a bleed picture (if also this thick), not scan surround
+BLEED_MIN_FILL = 0.25         #   and filled like a picture: the page stack at a fore-edge
+                              #   (NDL frames) joined to a text column is thin lines that
+                              #   ink 8% of their box (3044522 front matter p34-43)
 EDGE_ZONE_FRAC = 0.03         # outer band where specks and rule fragments are dust
 EDGE_LINE_ZONE_FRAC = 0.06    # outer band where a long thin line is a scan edge line
+EDGE_STRIP_MAX_FRAC = 0.06     # a non-text region thinner than this down the outer band
+STACK_MIN_SPAN = 0.5           # a sparse border blob this long along its edge is the
+                               #   page stack; marks in that side's line zone are its
+                               #   broken-off lines (3044522 p5 after shadow removal)
 TINY_AREA_FRAC = 3e-5         # a component this small is a dot ...
 ISOLATED_FRAC = 0.02          # ... and garbage when nothing else is within this
 HALFTONE_WIN_FRAC = 0.04      # window for counting dot centres (fraction of side)
@@ -783,6 +864,10 @@ def content_ink_box(img_bgr: np.ndarray, deskew: Deskew, regions=(), *, remove_s
     ez_x, ez_y = EDGE_ZONE_FRAC * w, EDGE_ZONE_FRAC * h
     lz_x, lz_y = EDGE_LINE_ZONE_FRAC * w, EDGE_LINE_ZONE_FRAC * h
     kept, dots = [], []
+    broken = _page_stack_debris_ids(stats, w, h, speck)
+    if broken:
+        stats = stats.copy()
+        stats[list(broken), cv2.CC_STAT_AREA] = 0     # nor a text row, nor halftone
     for i in range(1, n):
         x, y, cw, ch, area = (int(v) for v in stats[i])
         x1, y1 = x + cw, y + ch
@@ -794,7 +879,8 @@ def content_ink_box(img_bgr: np.ndarray, deskew: Deskew, regions=(), *, remove_s
             reach = max(x1 if x == 0 else 0, w - x if x1 == w else 0,
                         y1 if y == 0 else 0, h - y if y1 == h else 0)
             limit = BLEED_INWARD_FRAC * (w if (x == 0 or x1 == w) else h)
-            if not (reach >= limit and min(cw, ch) >= BLEED_MIN_FRAC * side):
+            if not (reach >= limit and min(cw, ch) >= BLEED_MIN_FRAC * side
+                    and area >= BLEED_MIN_FILL * cw * ch):
                 continue
         in_edge = x1 <= ez_x or x >= w - ez_x or y1 <= ez_y or y >= h - ez_y
         if in_edge and area < 4 * tiny:
@@ -812,7 +898,8 @@ def content_ink_box(img_bgr: np.ndarray, deskew: Deskew, regions=(), *, remove_s
     ink = np.zeros((h, w), np.uint8)
     for a, b, c, d in kept + dots:
         ink[b:d, a:c] = 1
-    regions = [r for r in (regions or ()) if _region_on_ink(r.box, ink)]
+    regions = [r for r in (regions or ())
+               if _region_on_ink(r.box, ink) and not _is_edge_strip_region(r, w, h)]
     if dots and kept:
         # a dot counts only next to other print (punctuation, a diacritic,
         # the dot of a dotted rule); a lone one is dust
@@ -836,6 +923,75 @@ def content_ink_box(img_bgr: np.ndarray, deskew: Deskew, regions=(), *, remove_s
         return None
     return Box(min(b.x0 for b in boxes), min(b.y0 for b in boxes),
                max(b.x1 for b in boxes), max(b.y1 for b in boxes))
+
+
+def _is_edge_strip_region(r, w: int, h: int) -> bool:
+    """A non-text region that is a long thin strip down the outer band: the
+    layout model reporting the scan edge / page stack as a figure (9541472
+    p70: 49 x 1770 px at x 8-57), not a picture."""
+    if r.kind == RegionKind.TEXT:
+        return False
+    b = r.box
+    bw, bh = b.x1 - b.x0, b.y1 - b.y0
+    side = float(min(h, w))
+    long_, short = max(bw, bh), max(1.0, min(bw, bh))
+    if long_ / short < LINE_ASPECT_MAX or short > EDGE_STRIP_MAX_FRAC * side:
+        return False
+    if bh < bw:
+        return False
+    lz_x = EDGE_LINE_ZONE_FRAC * w
+    cx = 0.5 * (b.x0 + b.x1)
+    return cx <= lz_x or cx >= w - lz_x
+
+
+def _page_stack_debris_ids(stats, w: int, h: int, speck: float) -> set[int]:
+    """Marks in the edge-line zone of a side where the page stack was seen.
+
+    The page stack at an NDL fore-edge is thin lines that, joined up, make a
+    border blob reaching far in but inked sparsely (not a bleed picture; see
+    BLEED_MIN_FILL). Its lines also break off into short dashes and corner
+    pieces of any width; on that side, a mark lying wholly in the edge-line
+    zone is that debris, not print. Left and right only: the stack shows at
+    the fore-edge and gutter, while the top and bottom bands hold folios and
+    running heads (13218131 p149 lost its folio to a bottom rule)."""
+    side = float(min(h, w))
+    lz_x, lz_y = EDGE_LINE_ZONE_FRAC * w, EDGE_LINE_ZONE_FRAC * h
+    sides = set()
+    for i in range(1, len(stats)):
+        x, y, cw, ch, area = (int(v) for v in stats[i])
+        if area < speck:
+            continue
+        x1, y1 = x + cw, y + ch
+        # a dark band down the outer band (the stack seen edge-on, 9541472
+        # p110: 50 x 1419 px), however thick, as long as it is a strip
+        long_, short = max(cw, ch), max(1, min(cw, ch))
+        # thick, not a rule: a table's ruled line across the page lies in the
+        # band too (13218120 p254, 10 px) and its row must stay
+        if (long_ / short >= LINE_ASPECT_MAX
+                and BLEED_MIN_FRAC * side <= short <= EDGE_STRIP_MAX_FRAC * side):
+            if ch >= STACK_MIN_SPAN * h and x1 <= lz_x:
+                sides.add("l")
+            if ch >= STACK_MIN_SPAN * h and x >= w - lz_x:
+                sides.add("r")
+        # sparse lines joined into a border blob that reaches far in (it may
+        # take a text column with it: 9523942 p98, 1160 px wide)
+        if area >= BLEED_MIN_FILL * cw * ch or min(cw, ch) < BLEED_MIN_FRAC * side:
+            continue
+        if ch >= STACK_MIN_SPAN * h:
+            if x == 0 and x1 >= BLEED_INWARD_FRAC * w:
+                sides.add("l")
+            if x1 == w and w - x >= BLEED_INWARD_FRAC * w:
+                sides.add("r")
+    if not sides:
+        return set()
+    out = set()
+    for i in range(1, len(stats)):
+        x, y, cw, ch, area = (int(v) for v in stats[i])
+        if area < speck:
+            continue
+        if ("l" in sides and x + cw <= lz_x) or ("r" in sides and x >= w - lz_x):
+            out.add(i)
+    return out
 
 
 def _clip_box(b: Box, w: int, h: int) -> Box:
@@ -2978,6 +3134,19 @@ def _normalize_margins_unified(
             trusted_nb_h[par] = float(np.median(ths))
             has_trusted_stats[par] = True
 
+    trusted_idx = [p.source.page_index for p in have if is_trusted_folio(p)]
+    first_trusted = min(trusted_idx) if trusted_idx else None
+
+    def is_front_folio(p) -> bool:
+        """A folio box on a page before the first trusted folio: front matter
+        numbered apart from the body (3044522: "5 はしがき" .. "33 目次"), so
+        its number is not read into the body sequence. Like a roman
+        front-matter folio it is a real folio, gated by the trusted folios'
+        band and size, not by their tight scatter -- front matter on an NDL
+        frame sits a few mm off the body folios."""
+        return (first_trusted is not None and p.source.page_index < first_trusted
+                and getattr(p.margin, "nombre_source", None) in (None, "folio"))
+
     def raw_folio_desire(p, *, check_body: bool = True):
         m = p.margin
         nb = m.nombre_box
@@ -3001,7 +3170,8 @@ def _normalize_margins_unified(
         # (front matter may be set apart) but, once in the same band and side,
         # it anchors its page like a trusted folio. Front-matter text is set
         # differently from the body, so the body is no fallback for it.
-        if not is_trusted_folio(p) and p.page_number_source != "folio_roman":
+        if (not is_trusted_folio(p) and p.page_number_source != "folio_roman"
+                and not is_front_folio(p)):
             if not has_trusted_stats[par]:
                 return None
             tw_med = trusted_nb_w[par]
@@ -3029,6 +3199,8 @@ def _normalize_margins_unified(
                 return None
             if is_spread and abs(cur_y - raw_ref_y[par]) > 14.0:
                 return None
+            if is_front_folio(p) and abs(cur_x - raw_ref_x[par]) > NOMBRE_ACCEPT_X_MM:
+                return None              # same side of the page as the body folios
         return u, v
 
     folio_desires_by_par: dict[int, list[tuple[float, float]]] = {0: [], 1: []}
@@ -3177,6 +3349,7 @@ def _normalize_margins_unified(
     M_lim = 16.0 if is_spread else 10.0
     aligned_ids: set[int] = set()
     anchored_uv: dict[int, list[tuple[float, float]]] = {0: [], 1: []}
+    front_anchored_uv: dict[int, list[tuple[float, float]]] = {0: [], 1: []}
     unanchored_pages: list = []
 
     def _place_with_shift(
@@ -3294,6 +3467,8 @@ def _normalize_margins_unified(
         if fd is not None and abs(fd[0] - u_sys[par]) <= g_anchor_x[par] and abs(fd[1] - v_sys[par]) <= (14.0 if is_spread else 10.0):
             u, v = _place_with_shift(p, fd[0], fd[1], has_tf=has_tf)
             anchored_uv[par].append((u, v))
+            if is_front_folio(p):
+                front_anchored_uv[par].append((u, v))
             aligned_ids.add(id(p))
             continue
 
@@ -3321,11 +3496,26 @@ def _normalize_margins_unified(
             u_med[par] = u_sys[par]
             v_med[par] = v_sys[par]
 
+    # Front matter is set and placed apart from the body: an unanchored
+    # front-matter page (one-digit folio unread, text block too short for the
+    # body rule) moves like the front-matter pages its folios anchored, not
+    # like the body (3044522 "はしがき": 2.3 mm low).
+    front_med = {par: (float(np.median([uv[0] for uv in front_anchored_uv[par]])),
+                       float(np.median([uv[1] for uv in front_anchored_uv[par]])))
+                 for par in (0, 1) if len(front_anchored_uv[par]) >= FRONT_MATTER_MIN_ANCHORS}
+
     for p in unanchored_pages:
         par = logical_par[p.source.page_index]
+        if (par in front_med and first_trusted is not None
+                and p.source.page_index < first_trusted):
+            _place_with_shift(p, *front_med[par])
+            continue
         _place_with_shift(p, u_med[par], v_med[par])
 
     return aligned_ids
+
+
+FRONT_MATTER_MIN_ANCHORS = 4   # folio-anchored front-matter pages per side to place the rest
 
 
 def normalize_margins(

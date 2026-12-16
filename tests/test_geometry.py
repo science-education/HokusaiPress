@@ -544,3 +544,52 @@ def test_region_shadow_spares_screen_tint_in_margin():
     out = remove_region_shadows(g, [_txt(150, 60, 400, 540)])
     assert np.count_nonzero((out[40:560, 0:110] == 255) & (g[40:560, 0:110] < 200)) == 0
     assert (out[:, 470:472] == 255).all()
+
+
+def _page_with_text_block():
+    gray = np.full((2000, 1400), 255, dtype=np.uint8)
+    for y in range(300, 1700, 40):          # rows of glyphs, x 300..1100
+        for x in range(300, 1100, 40):
+            gray[y:y + 28, x:x + 28] = 0
+    return gray
+
+
+def test_content_box_keeps_a_few_thin_marks_near_the_edge():
+    from hokusai_press.geometry.margin import content_ink_box
+
+    gray = _page_with_text_block()
+    for y in (900, 1000):                   # two short rules: not a line
+        gray[y:y + 40, 48:54] = 0
+    content = content_ink_box(gray, Deskew())
+    assert content.x0 == 48
+
+
+def test_content_box_ignores_a_figure_region_that_is_the_scan_edge():
+    from hokusai_press.geometry.margin import content_ink_box
+
+    gray = _page_with_text_block()
+    gray[100:1900, 20:24] = 0                     # thin edge line under the region
+    strip = Region(RegionKind.FIGURE, Box(8.0, 83.0, 57.0, 1853.0))
+    content = content_ink_box(gray, Deskew(), [strip])
+    assert content.x0 == 300
+    picture = Region(RegionKind.FIGURE, Box(320.0, 400.0, 700.0, 800.0))
+    assert content_ink_box(gray, Deskew(), [strip, picture]).x0 == 300
+
+
+def test_content_box_drops_a_dark_band_down_the_outer_edge_and_its_debris():
+    from hokusai_press.geometry.margin import content_ink_box
+
+    gray = _page_with_text_block()
+    gray[420:1840, 10:60] = 0                     # the page stack seen edge-on
+    gray[90:420:3, 31:61] = 0                     # a sparse piece above it
+    assert content_ink_box(gray, Deskew()).x0 == 300
+
+
+def test_content_box_keeps_a_table_row_below_a_ruled_line_in_the_band():
+    from hokusai_press.geometry.margin import content_ink_box
+
+    gray = _page_with_text_block()
+    gray[1890:1900, 0:1400] = 0                   # table rule across the page
+    for x in range(300, 1100, 40):
+        gray[1920:1950, x:x + 20] = 0             # the row under it
+    assert content_ink_box(gray, Deskew()).y1 == 1950
