@@ -1,6 +1,7 @@
 import cv2
 import numpy as np
 
+from hokusai_press.geometry import deskew as deskew_mod
 from hokusai_press.geometry.deskew import GOOD_CONFIDENCE, find_skew, is_confident
 from hokusai_press.geometry.margin import (
     find_content_box, remove_edge_shadows, detect_shadow_bands, apply_shadow_bands,
@@ -26,6 +27,141 @@ def test_deskew_recovers_known_angle():
     assert abs(sk.angle_deg + 2.0) < 0.5
     assert sk.confidence >= GOOD_CONFIDENCE
     assert is_confident(sk)
+
+
+def _title_page(rotate_deg=0.0, title_chars=6, sub_chars=(5, 5)):
+    """A sparse tategaki title page: one title column and a subtitle column
+    broken in two by a gap, as on a half-title or chapter title."""
+    img = np.full((1600, 1100, 3), 255, dtype=np.uint8)
+    y = 300
+    for _ in range(title_chars):
+        cv2.rectangle(img, (560, y), (610, y + 50), (0, 0, 0), -1)
+        y += 62
+    y = 420
+    for n in sub_chars:
+        for _ in range(n):
+            cv2.rectangle(img, (470, y), (504, y + 34), (0, 0, 0), -1)
+            y += 44
+        y += 70
+    if abs(rotate_deg) > 1e-6:
+        m = cv2.getRotationMatrix2D((550, 800), rotate_deg, 1.0)
+        img = cv2.warpAffine(img, m, (1100, 1600), borderValue=(255, 255, 255))
+    return img
+
+
+def test_centerline_measures_a_sparse_title_page():
+    for rot in (-1.5, 0.0, 2.0):
+        cl = deskew_mod.centerline_skew(deskew_mod._binary(_title_page(rot)))
+        assert abs(cl[0] + rot) < 0.15, (rot, cl)
+
+
+def test_centerline_joins_a_column_broken_by_a_gap():
+    angle, chars, lines, spread, span = deskew_mod.centerline_skew(
+        deskew_mod._binary(_title_page(1.0)))
+    assert lines == 2          # title + the whole subtitle, not its two pieces
+    assert chars == 16
+
+
+def test_centerline_reads_yokogaki_rows():
+    page = np.ascontiguousarray(np.transpose(_title_page(0.0), (1, 0, 2)))
+    m = cv2.getRotationMatrix2D((800, 550), 1.5, 1.0)
+    page = cv2.warpAffine(page, m, (1600, 1100), borderValue=(255, 255, 255))
+    cl = deskew_mod.centerline_skew(deskew_mod._binary(page))
+    assert abs(cl[0] + 1.5) < 0.15, cl
+
+
+def test_recheck_replaces_a_wrong_projection_angle():
+    # 2910 p9: an upright title page turned -1.6 deg by a false projection peak
+    b = deskew_mod._binary(_title_page(0.0))
+    assert deskew_mod.recheck_skew(b, -1.6) == 0.0
+    b = deskew_mod._binary(_title_page(2.0))
+    assert abs(deskew_mod.recheck_skew(b, 0.6) + 2.0) < 0.15
+
+
+def test_recheck_keeps_an_angle_the_centerline_does_not_contradict():
+    b = deskew_mod._binary(_title_page(1.0))
+    assert deskew_mod.recheck_skew(b, -1.4) == -1.4   # within 0.7 deg
+
+
+def test_recheck_keeps_the_angle_when_the_centerline_is_too_short():
+    b = deskew_mod._binary(_title_page(0.0, title_chars=3, sub_chars=(2,)))
+    assert deskew_mod.recheck_skew(b, -1.6) == -1.6
+
+
+def test_centerline_takes_the_whole_glyph_when_its_left_part_stands_apart():
+    # 『道徳の評価で大切なこと』 p7: 価 (亻 apart from 西) and け near the foot
+    # of upright title columns pulled their centres right
+    page = np.full((1600, 1100, 3), 255, dtype=np.uint8)
+    for x0 in (560, 440):
+        y = 300
+        for i in range(6):
+            if i < 4:
+                cv2.rectangle(page, (x0, y), (x0 + 60, y + 60), (0, 0, 0), -1)
+            else:
+                cv2.rectangle(page, (x0, y + 26), (x0 + 6, y + 60), (0, 0, 0), -1)
+                cv2.rectangle(page, (x0 + 12, y), (x0 + 60, y + 60), (0, 0, 0), -1)
+            y += 76
+    cl = deskew_mod.centerline_skew(deskew_mod._binary(page))
+    assert abs(cl[0]) < 0.15, cl
+
+
+def test_deskew_leaves_a_blank_page_with_show_through_alone():
+    rng = np.random.default_rng(0)
+    page = np.full((1600, 1100, 3), 235, dtype=np.uint8)
+    for y in range(300, 1300, 40):              # faint mirrored lines
+        for x in range(150, 950, 30):
+            cv2.rectangle(page, (x, y + x // 40), (x + 22, y + 22 + x // 40), (205, 205, 205), -1)
+    page = np.clip(page.astype(int) + rng.integers(-6, 7, page.shape), 0, 255).astype(np.uint8)
+    assert not deskew_mod._has_print(page)
+    assert deskew_mod._has_print(_title_page(0.0))
+
+
+def test_centerline_ignores_specks_along_the_scan_edge():
+    # 第1巻 p18: dust along the top edge read as a row of tiny characters
+    page = _title_page(0.0)
+    for x in range(40, 1060, 12):
+        cv2.rectangle(page, (x, 8 + x // 60), (x + 4, 12 + x // 60), (0, 0, 0), -1)
+    b = deskew_mod._binary(page)
+    assert deskew_mod.recheck_skew(b, 0.0) == 0.0
+
+
+def test_centerline_does_not_join_characters_of_different_sizes():
+    # 第13巻 p6: 『文部省』 in small type before 『学習指導書』 in large type, on
+    # one baseline -- their centres are not on one line
+    page = np.full((1100, 1600, 3), 255, dtype=np.uint8)
+    x = 200
+    for _ in range(4):
+        cv2.rectangle(page, (x, 564), (x + 36, 600), (0, 0, 0), -1); x += 48
+    x += 40
+    for _ in range(5):
+        cv2.rectangle(page, (x, 540), (x + 60, 600), (0, 0, 0), -1); x += 72
+    b = deskew_mod._binary(page)
+    assert deskew_mod.recheck_skew(b, 0.0) == 0.0
+
+
+def _figure_page(figure_deg):
+    """Yokogaki text rows above and below a ruled figure printed at its own
+    angle, as on 第9巻 p259."""
+    img = np.full((1600, 1100, 3), 255, dtype=np.uint8)
+    for i, y in enumerate((150, 200, 250, 1350, 1400)):
+        x = 120 + (i * 11) % 30
+        while x < 960:
+            cv2.rectangle(img, (x, y), (x + 24, y + 26), (0, 0, 0), -1)
+            x += 31 + (x * 7) % 9
+    fig = np.full((1600, 1100, 3), 255, dtype=np.uint8)
+    cv2.rectangle(fig, (150, 400), (950, 1250), (0, 0, 0), 10)
+    for y in range(430, 1250, 30):
+        cv2.line(fig, (150, y), (950, y), (0, 0, 0), 8)
+    m = cv2.getRotationMatrix2D((550, 825), figure_deg, 1.0)
+    fig = cv2.warpAffine(fig, m, (1100, 1600), borderValue=(255, 255, 255))
+    return np.minimum(img, fig)
+
+
+def test_deskew_follows_the_text_not_a_figure_printed_askew():
+    # the projection is confidently drawn to the figure's rules; the text wins
+    sk = find_skew(_figure_page(2.0))
+    assert sk.confidence >= GOOD_CONFIDENCE
+    assert abs(sk.angle_deg) < 0.15
 
 
 def test_deskew_straight_page_is_near_zero():

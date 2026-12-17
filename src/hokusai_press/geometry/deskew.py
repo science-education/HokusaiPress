@@ -91,7 +91,228 @@ def find_skew(img_bgr: np.ndarray, *, remove_shadows: bool = True) -> Deskew:
     # bulk, scaled by the spread (a constant offset from a figure cancels out)
     confidence = (scores[best_a] - median) / spread if spread > 0 else 0.0
     # ScanTailor convention: positive angle = clockwise skew to correct.
-    return Deskew(angle_deg=round(float(best_a), 3), confidence=round(confidence, 3))
+    angle = round(float(best_a), 3)
+    if _has_print(img_bgr):
+        angle = recheck_skew(binary, angle)
+    return Deskew(angle_deg=angle, confidence=round(confidence, 3))
+
+
+# Exception: the text lines decide. The projection scores the whole page, so
+# anything straight and dark can set the angle: on a page with little text (a
+# title page, a chapter title) a false peak from where single strokes fall on
+# the pixel grid -- 2910『博物学の世紀』p9, two upright title columns, was
+# turned -1.6 deg -- and on old books a figure printed askew, whose rules and
+# frame outweigh the text even with a confident peak -- 『文部省学習指導書
+# 第9巻』p259, text upright, figures at 2 deg, was turned -1.95 deg. A second,
+# independent measure checks every page: the straight line through the
+# centres of the characters of each text column (row). Where it is reliable
+# and disagrees by more than CENTERLINE_OVERRIDE_DEG, its angle replaces the
+# projection's; otherwise the projection's angle stands. Reviewed by eye on
+# the archive: 0 deg instead of an unreliable angle broke pages whose angle
+# was right (a 6.5 deg plate, figure pages); 0.5 deg instead of 0.7 changed
+# pages judged right (2 of 16); and of 246 pages (67,252 surveyed) where the
+# text lines disagreed, 243 were better turned to them. The other 3 were
+# title pages, which the edge band, the size ratio and whole glyphs below
+# fix; the last two apply to title type only, as on body text they pulled in
+# ruby and split columns of mixed kana and kanji (13 of the 305 pages judged
+# by eye went wrong when they applied to all type, 4 marginal ones now).
+CENTERLINE_OVERRIDE_DEG = 0.7  # deg the centre line must disagree by to win
+CENTERLINE_MIN_CHARS = 8       # characters on the fitted lines, in all
+CENTERLINE_MIN_SPAN = 0.25     # the longest line spans this much of the page
+CENTERLINE_MAX_SPREAD = 0.35   # deg; the lines must agree (unless only one)
+CENTERLINE_EDGE_BAND = 0.03    # columns this close to the image edge are ignored
+CENTERLINE_SIZE_RATIO = 1.5    # pieces joined into one line differ in size by less
+CENTERLINE_GLYPH_GAP = 0.15    # of the character width: a gap inside one glyph
+CENTERLINE_TITLE_SIZE = 0.05   # of the page width: title type, the size the two above need
+PRINT_DARK_LEVEL = 120         # grey level of real print (show-through is lighter)
+PRINT_MIN_FRACTION = 0.0003    # of the page inside a 6% border: less is a blank page
+
+
+def _has_print(img_bgr: np.ndarray) -> bool:
+    """Any truly dark ink inside the page? A blank page's show-through and
+    paper grain binarise into rows of specks that the centre lines read as
+    text (a blank verso of 『小学校理科の指導』 measured 3.5 deg); the
+    faintest real print in the archive has 0.08% of such pixels."""
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if img_bgr.ndim == 3 else img_bgr
+    h, w = gray.shape
+    m = int(min(h, w) * 0.06)
+    inner = gray[m:h - m, m:w - m]
+    return inner.size > 0 and float((inner < PRINT_DARK_LEVEL).mean()) >= PRINT_MIN_FRACTION
+
+
+def _runs(mask: np.ndarray, gap: int = 1) -> list:
+    xs = np.where(mask)[0]
+    if len(xs) == 0:
+        return []
+    out = []; start = prev = int(xs[0])
+    for x in xs[1:]:
+        x = int(x)
+        if x - prev > gap:
+            out.append((start, prev)); start = x
+        prev = x
+    out.append((start, prev))
+    return out
+
+
+def _whole_characters(ink: np.ndarray, pts: list) -> list:
+    """Widen each character of a column to its whole glyph. The column is
+    found by joining strokes downwards only, so a glyph whose left part stands
+    apart (the 亻 of 価, the first stroke of け) enters with its right part
+    alone and its centre sits too far right: on the chapter title of
+    『道徳の評価で大切なこと』 p7 that read 0.44 deg on an upright column.
+    The character grows sideways across gaps narrower than
+    CENTERLINE_GLYPH_GAP of the column's character width (the gaps inside a
+    glyph), never across the wider gap to the next column or its ruby."""
+    w = ink.shape[1]
+    width = float(np.median([x1 - x0 for _, _, x0, x1 in pts]))
+    gap = max(1, int(round(CENTERLINE_GLYPH_GAP * width)))
+    out = []
+    for a, c, x0, x1 in pts:
+        lo = max(0, int(x0) - int(width)); hi = min(w, int(x1) + int(width) + 1)
+        cols = ink[a:c + 1, lo:hi].any(axis=0)
+        l, r = int(x0) - lo, int(x1) - lo
+        while True:
+            left = np.where(cols[max(0, l - gap - 1):l])[0]
+            right = np.where(cols[r + 1:r + gap + 2])[0]
+            if not len(left) and not len(right):
+                break
+            if len(left):
+                l = max(0, l - gap - 1) + int(left.min())
+            if len(right):
+                r = r + 1 + int(right.max())
+            if r - l > 1.6 * width:        # grew into something else: keep as found
+                l, r = int(x0) - lo, int(x1) - lo
+                break
+        out.append([a, c, lo + l, lo + r])
+    return out
+
+
+def _column_pieces(ink: np.ndarray) -> list:
+    """Vertical runs of characters, each as rows of (y, x centre, width).
+    Characters are joined downwards only (a one-character-gap dilation), so
+    neighbouring columns stay apart."""
+    h, w = ink.shape
+    k = max(3, int(h * 0.012))
+    tall = cv2.dilate(ink.astype(np.uint8), np.ones((k, 1), np.uint8))
+    n, lab, st, _ = cv2.connectedComponentsWithStats(tall, connectivity=8)
+    pieces = []
+    for i in range(1, n):
+        x, y, cw, ch, _ = st[i]
+        if cw < 3 or cw > w * 0.08 or ch < 2 * cw:
+            continue
+        m = (lab[y:y + ch, x:x + cw] == i) & ink[y:y + ch, x:x + cw]
+        pts = []
+        for a, c in _runs(m.any(axis=1)):
+            if c - a < 2:
+                continue
+            xx = np.where(m[a:c + 1].any(axis=0))[0]
+            pts.append([y + a, y + c, x + xx.min(), x + xx.max()])
+        if len(pts) >= 2 and np.median([q[3] - q[2] for q in pts]) >= CENTERLINE_TITLE_SIZE * w:
+            pts = _whole_characters(ink, pts)
+        # the scan's own edge (dust, the page border) lines up like a column
+        # of tiny characters: a 4 px-wide one along the top edge of
+        # 『文部省学習指導書 第1巻』 p18 measured 1.3 deg on an upright title page
+        xc = x + cw / 2.0
+        if xc < w * CENTERLINE_EDGE_BAND or xc > w * (1 - CENTERLINE_EDGE_BAND):
+            continue
+        if len(pts) >= 2:
+            p = np.array([((a + c) / 2.0, (x0 + x1) / 2.0, float(x1 - x0)) for a, c, x0, x1 in pts])
+            # punctuation and small kana sit off the column's centre
+            p = p[p[:, 2] >= 0.6 * np.median(p[:, 2])]
+            if len(p) >= 2:
+                pieces.append(p)
+    return pieces
+
+
+def _robust_line(p: np.ndarray):
+    for _ in range(3):
+        s = np.polyfit(p[:, 0], p[:, 1], 1)
+        r = p[:, 1] - np.polyval(s, p[:, 0])
+        mad = np.median(np.abs(r)) * 1.4826 + 0.5
+        keep = np.abs(r) <= 3 * mad
+        if keep.all() or keep.sum() < 4:
+            break
+        p = p[keep]
+    return np.polyfit(p[:, 0], p[:, 1], 1), p
+
+
+def _column_lines(ink: np.ndarray) -> list:
+    """(slope dx/dy, characters, span px) per text column. Pieces lying on one
+    straight line (a title and its subtitle, a column broken by a gap) are
+    joined first: two 5-character pieces measured apart missed by 0.6 deg on
+    『人民は弱し官吏は強し』 where the joined column is right."""
+    pieces = sorted(_column_pieces(ink), key=lambda p: -(p[-1, 0] - p[0, 0]))
+    used = [False] * len(pieces)
+    lines = []
+    for i, cur in enumerate(pieces):
+        if used[i]:
+            continue
+        used[i] = True
+        grown = True
+        while grown:
+            grown = False
+            if cur[-1, 0] - cur[0, 0] > 0:
+                s = np.polyfit(cur[:, 0], cur[:, 1], 1)
+            else:
+                s = np.array([0.0, float(cur[:, 1].mean())])
+            size = float(np.median(cur[:, 2]))
+            tol = 0.3 * size
+            for j, q in enumerate(pieces):
+                # only characters of one size: centres of small and large type
+                # set on a common baseline do not line up (『文部省 学習指導書』
+                # on the title page of 第13巻 read 1.3 deg when joined)
+                qs = float(np.median(q[:, 2]))
+                if (max(qs, size) >= CENTERLINE_TITLE_SIZE * ink.shape[1]
+                        and max(qs, size) > CENTERLINE_SIZE_RATIO * min(qs, size)):
+                    continue
+                if not used[j] and np.median(np.abs(q[:, 1] - np.polyval(s, q[:, 0]))) <= tol:
+                    used[j] = True; cur = np.vstack([cur, q]); grown = True
+        cur = cur[cur[:, 0].argsort()]
+        if len(cur) >= 4:
+            s, kept = _robust_line(cur)
+            lines.append((float(s[0]), len(kept), float(kept[-1, 0] - kept[0, 0])))
+    return lines
+
+
+def centerline_skew(binary: np.ndarray):
+    """Correcting angle from the character centre lines, as
+    (angle_deg, characters, lines, spread_deg, span_fraction), or None.
+    Tried as tategaki columns and as yokogaki rows; the reading with more
+    characters on its lines wins."""
+    ink = binary > 0
+    best = None
+    for vertical in (True, False):
+        img = ink if vertical else ink.T
+        lines = _column_lines(img)
+        if not lines:
+            continue
+        ang = np.degrees(np.arctan([ln[0] for ln in lines]))
+        wt = np.array([max(ln[1] - 2, 1) * ln[2] ** 2 for ln in lines])
+        order = np.argsort(ang)
+        cum = np.cumsum(wt[order])
+        med = float(ang[order][np.searchsorted(cum, cum[-1] / 2)])
+        spread = float(np.sqrt(np.average((ang - med) ** 2, weights=wt)))
+        chars = int(sum(ln[1] for ln in lines))
+        span = max(ln[2] for ln in lines) / img.shape[0]
+        # rotating by A moves a column's slope by +A; transposing mirrors it
+        angle = -med if vertical else med
+        cand = (angle, chars, len(lines), spread, span)
+        if best is None or chars > best[1]:
+            best = cand
+    return best
+
+
+def recheck_skew(binary: np.ndarray, angle: float) -> float:
+    """The angle to apply: the projection's, unless the text lines say otherwise."""
+    cl = centerline_skew(binary)
+    if cl is None:
+        return angle
+    cl_angle, chars, lines, spread, span = cl
+    reliable = (chars >= CENTERLINE_MIN_CHARS and span >= CENTERLINE_MIN_SPAN
+                and (spread <= CENTERLINE_MAX_SPREAD or lines == 1))
+    if not reliable or abs(cl_angle - angle) <= CENTERLINE_OVERRIDE_DEG:
+        return angle
+    return 0.0 if abs(cl_angle) < NEGLIGIBLE_ANGLE else round(cl_angle, 2)
 
 
 def is_confident(deskew: Deskew) -> bool:
