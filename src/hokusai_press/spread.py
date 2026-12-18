@@ -13,6 +13,14 @@ from .model import SourceRef
 from .source import _downscale_for_ocr, load_page, orient, pdf_page_sizes
 
 AUTO_MIN_ASPECT = 1.25
+LEAF_MAX_ASPECT = 0.95
+# Paper found by its own whiteness: at least this light (not a dark cover),
+# and pixels within this depth of it count as paper.
+WHITE_MIN_PAPER = 200
+WHITE_PAPER_DEPTH = 25
+WHITE_SPREAD_MIN = 0.6
+WHITE_BOARD_ABOVE = 8
+WHITE_NEAR_WHITE = 240
 AUTO_MIN_GUTTER_CONF = 8.0
 ANALYSIS_WIDTH = 800
 DEFAULT_LAYOUT_PROBE_PAGES = 16
@@ -81,6 +89,8 @@ class Measurement:
     right: Half
     # The sheet when the paper is darker than a white bed (see measure).
     light_sheet: tuple[int, int, int, int] | None = None
+    # The white paper when no uniform bed was found (see measure).
+    white_sheet: tuple[int, int, int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -91,6 +101,8 @@ class Spread:
     excluded: str | None
     reason: str | None
     pages: tuple[tuple[str, tuple[int, int, int, int]], ...]
+    # One upright page per frame (a bound thesis shot leaf by leaf).
+    leaf: bool = False
 
 
 def _span(valid: np.ndarray) -> tuple[int, int]:
@@ -191,6 +203,25 @@ def measure(ref: SourceRef, original: np.ndarray, dpi: float | None) -> Measurem
                 light_sheets.append((round(lx0 * w / sw), round(ly0 * h / sh),
                                      round(lx1 * w / sw), round(ly1 * h / sh)))
 
+    white_sheet = None
+    if not has_bed and paper >= WHITE_MIN_PAPER:
+        # No uniform bed: a leaf shot alone touches the frame on one side
+        # (3188123), or the bed is dark above the book and light beside it
+        # (3125995, 939161). The paper is the white area itself; the bed and the
+        # page-block edges around it are darker.
+        # Off-white paper may lie on a lighter board (939161): pixels clearly
+        # brighter than such paper are board, not paper.
+        white = ((gray >= paper - WHITE_PAPER_DEPTH)
+                 & (gray <= (paper + WHITE_BOARD_ABOVE if paper < WHITE_NEAR_WHITE else 255)))
+        min_len = max(2, round(.05 * sw))
+        lx0, lx1 = _outer_runs(white[int(.2 * sh):max(int(.2 * sh) + 1, int(.8 * sh))]
+                               .mean(axis=0) >= .5, min_len)
+        ly0, ly1 = (_outer_runs(white[:, lx0:lx1].mean(axis=1) >= .5, min_len)
+                    if lx1 > lx0 else (0, 0))
+        if lx1 - lx0 >= .5 * sw and ly1 - ly0 >= .5 * sh:
+            white_sheet = (round(lx0 * w / sw), round(ly0 * h / sh),
+                          round(lx1 * w / sw), round(ly1 * h / sh))
+
     def half(x0, x1):
         rows = np.s_[sy0:sy1, x0:x1]
         mask = bright[rows]
@@ -272,7 +303,14 @@ def measure(ref: SourceRef, original: np.ndarray, dpi: float | None) -> Measurem
             votes.append((col - row) / (col + row))
     vote = median(votes) if votes else None
     return Measurement(ref.raw_page_index, w, h, dpi, sheet, gutter, confidence,
-                       vote, bool(has_bed), half(0, sw // 2), half(sw // 2, sw), light_sheet)
+                       vote, bool(has_bed), half(0, sw // 2), half(sw // 2, sw), light_sheet,
+                       white_sheet)
+
+
+def is_leaf_frame(m: Measurement) -> bool:
+    """A frame narrower than it is tall holds one page, not a spread: two
+    upright pages side by side are about 1.4 times as wide as tall."""
+    return m.height > 0 and m.width < LEAF_MAX_ASPECT * m.height
 
 
 def is_spread_frame(m: Measurement) -> bool:
@@ -342,6 +380,9 @@ def plan_spreads(measurements: list[Measurement], options: SpreadOptions, *,
     for i, m in enumerate(measurements):
         excluded, reason = None, None
         chart_side = None
+        if is_leaf_frame(m):
+            decisions.append((None, "leaf", None))
+            continue
         for side, half, other in (("L", m.left, m.right), ("R", m.right, m.left)):
             if (i < 2 or i >= len(measurements) - 2) and (
                 (half.chart_patches and not other.chart_patches and other.saturation < .06)
@@ -355,7 +396,8 @@ def plan_spreads(measurements: list[Measurement], options: SpreadOptions, *,
                 excluded, reason = side, "empty bed"
         decisions.append((excluded, reason, chart_side))
 
-    pairs = [m for m, (side, _, chart) in zip(measurements, decisions) if side is None and chart is None]
+    pairs = [m for m, (side, reason, chart) in zip(measurements, decisions)
+             if side is None and chart is None and reason != "leaf"]
     votes = [m.vote for m in pairs if m.vote is not None]
     order = options.order if options.order != "auto" else (
         "rtl" if not votes or median(votes) >= 0 else "ltr")
@@ -389,6 +431,29 @@ def plan_spreads(measurements: list[Measurement], options: SpreadOptions, *,
                 x0, y0, x1, y1 = m.sheet
         if x1 - x0 < 2:
             raise ValueError(f"source page {m.raw_index + 1} is too narrow to split")
+        ws = m.white_sheet
+        if (reason != "leaf" and not m.has_bed and not light and ws
+                and ws[2] - ws[0] >= WHITE_SPREAD_MIN * w and ws[3] - ws[1] >= WHITE_SPREAD_MIN * h):
+            # A spread that leaves only a little dark border: crop it like a
+            # bed. A smaller white area is more likely a page with a dark
+            # picture at its edge than paper on a bed.
+            x0, y0, x1, y1 = ws
+            light = True
+        if reason == "leaf":
+            # The whole sheet is the page; its page-block edge may lie on
+            # either side (split_spreads trims both).
+            if m.white_sheet:
+                x0, y0, x1, y1 = m.white_sheet
+            if m.has_bed or light or m.white_sheet:
+                inset = max(1, round(h * .005))
+                x0, x1 = min(x0 + inset, x1 - 1), max(x1 - inset, x0 + 1)
+                y0, y1 = min(y0 + inset, y1 - 1), max(y1 - inset, y0 + 1)
+            if ndl_stamp:
+                y1 = min(y1, max(1, h - round(.027 * w)))
+                y0 = min(y0, y1 - 1)
+            side = "R" if order == "rtl" else "L"
+            result.append(Spread(m, .5, False, None, None, ((side, (x0, y0, x1, y1)),), leaf=True))
+            continue
         single = chart_side or excluded
         book_half = (m.left if single == "R" else m.right) if single else None
         # If bright-thresholding missed a dark/gray cover (e.g. 3046010 p1 where only
@@ -466,8 +531,9 @@ def detect_fore_edge_trims(img: np.ndarray, spread_side: str) -> tuple[int, int,
 
     Returns (trim_left, trim_top, trim_right, trim_bottom) in pixels. Never trims the
     gutter side and stops before glyph-like connected components so text and folios stay intact.
+    A single leaf ("LR") has no gutter, so both sides are scanned.
     """
-    if spread_side not in ("L", "R"):
+    if spread_side not in ("L", "R", "LR"):
         return (0, 0, 0, 0)
     from .geometry.margin import ink_threshold
 
@@ -558,8 +624,8 @@ def detect_fore_edge_trims(img: np.ndarray, spread_side: str) -> tuple[int, int,
 
     max_x = round(0.05 * w)
     max_y = round(0.04 * h)
-    tl = _scan_side(0, False, max_x) if spread_side == "L" else 0
-    tr = _scan_side(0, True, max_x) if spread_side == "R" else 0
+    tl = _scan_side(0, False, max_x) if "L" in spread_side else 0
+    tr = _scan_side(0, True, max_x) if "R" in spread_side else 0
     tt = _scan_side(1, False, max_y)
     tb = _scan_side(1, True, max_y)
     return (tl, tt, tr, tb)
@@ -570,15 +636,16 @@ def split_spreads(loaded: Iterable[LoadedPage], plan: list[Spread]) -> Iterator[
     by_raw = {}
     logical = 0
     for spread in plan:
-        by_raw[spread.measurement.raw_index] = (logical, spread.pages, spread.measurement.dpi)
+        by_raw[spread.measurement.raw_index] = (logical, spread.pages, spread.measurement.dpi,
+                                                spread.leaf)
         logical += len(spread.pages)
     for ref, original, _, _ in loaded:
-        first, halves, dpi = by_raw[ref.raw_page_index]
+        first, halves, dpi, leaf = by_raw[ref.raw_page_index]
         for index, (side, crop) in enumerate(halves, first):
             split_ref = replace(ref, page_index=index, source_page_index=ref.raw_page_index,
                                 spread_side=side, paper=list(crop))
             page = orient(original, split_ref)
-            tl, tt, tr, tb = detect_fore_edge_trims(page, side)
+            tl, tt, tr, tb = detect_fore_edge_trims(page, "LR" if leaf else side)
             if tl or tt or tr or tb:
                 x0, y0, x1, y1 = crop
                 trimmed = (x0 + tl, y0 + tt, x1 - tr, y1 - tb)

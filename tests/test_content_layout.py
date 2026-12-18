@@ -61,3 +61,24 @@ def test_ocr_scale_maps_layout_box_to_original():
     # up scaled by 1/ocr_scale too -- so x0 is a bit under 100, x1 a bit over 500
     assert 90 < rt.box.x0 < 100
     assert 500 < rt.box.x1 < 510
+
+
+def test_table_on_shaded_paper_is_line_art_not_photo(monkeypatch):
+    # 1456124: a ruled table on yellowed, unevenly shaded paper has many gray
+    # levels, but its tones are the paper's, so it must not be kept as a photo.
+    img = _page_with_gradient()
+    img[200:350, 50:250] //= 2
+    img[200:350, 50:250] += 120
+    img[210:212, 60:240] = 0
+    img[200:350, 148:150] = 0
+
+    def engine(ocr_bgr):
+        return {"lines": [], "layout_boxes": [
+            {"label": "table", "box": [50, 200, 250, 350]},
+            {"label": "figure", "box": [50, 200, 250, 350]},
+        ]}
+
+    monkeypatch.setattr("hokusai_press.ocr.get_ocr_engine", lambda *a, **k: engine)
+    regions, _ = analyze(img, img, SourceRef(path="x", ocr_scale=1.0), use_ocr=True)
+    kinds = [r.kind for r in regions if r.kind in (RegionKind.PHOTO, RegionKind.FIGURE)]
+    assert kinds == [RegionKind.FIGURE, RegionKind.PHOTO]
