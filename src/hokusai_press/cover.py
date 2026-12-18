@@ -517,12 +517,17 @@ def insert_cover_pages(
     upscale_model: str | None = None,
     target_dpi: int = DEFAULT_TARGET_DPI,
     jpeg_quality: int = DEFAULT_JPEG_QUALITY,
+    fit: str = "height",
 ) -> CoverInsertResult:
     """Prepend a cover page (and optional blank verso) to *src_pdf* -> *dst_pdf*.
 
-    The cover page keeps its own aspect ratio matched to the body height so
-    there are no added margins and no cropping/distortion.
+    The cover page keeps its own aspect ratio, so there are no added margins
+    and no cropping/distortion; *fit* is the side made equal to the body
+    pages: "height" (the width follows the image) or "width" (the height
+    follows the image).
     """
+    if fit not in ("height", "width"):
+        raise ValueError(f"fit must be 'height' or 'width', not {fit!r}")
     import pikepdf
     from .model import ensure_parent_dir, refuse_overwrite
 
@@ -551,7 +556,10 @@ def insert_cover_pages(
         body_start = 1 if (replace_cover and len(pdf.pages) > 1) else 0
         body_w_pt, body_h_pt = _median_body_box_pt(pdf, start_idx=body_start)
 
-        target_long_edge = max(1200, round(body_h_pt * target_dpi / 72.0))
+        src_h, src_w = cover_bgr.shape[:2]
+        long_pt = (body_h_pt if fit == "height"
+                   else max(body_w_pt, body_w_pt * src_h / float(src_w)))
+        target_long_edge = max(1200, round(long_pt * target_dpi / 72.0))
         up_bgr, up_method = upscale_cover(
             cover_bgr,
             target_long_edge=target_long_edge,
@@ -560,8 +568,12 @@ def insert_cover_pages(
         )
 
         img_h, img_w = up_bgr.shape[:2]
-        cover_h_pt = round(body_h_pt, 3)
-        cover_w_pt = round(body_h_pt * (img_w / float(img_h)), 3)
+        if fit == "height":
+            cover_h_pt = round(body_h_pt, 3)
+            cover_w_pt = round(body_h_pt * (img_w / float(img_h)), 3)
+        else:
+            cover_w_pt = round(body_w_pt, 3)
+            cover_h_pt = round(body_w_pt * (img_h / float(img_w)), 3)
 
         cover_pdf_bytes = _make_cover_page_pdf(up_bgr, cover_w_pt, cover_h_pt, jpeg_quality)
         with pikepdf.open(BytesIO(cover_pdf_bytes)) as cpdf:

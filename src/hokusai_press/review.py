@@ -88,13 +88,26 @@ class PageNumbers:
     count: int
     leading: int = 0
     insert_before: tuple[int, ...] = ()
+    # page indices taken out of the PDF (finish.py); insert_before then lists
+    # only the blanks that stayed
+    dropped: tuple[int, ...] = ()
 
     def to_pdf(self, index: int) -> int:
         if not 0 <= index < self.count:
             raise ValueError("本文頁の範囲外です。")
-        return index + 1 + self.leading + bisect_right(self.insert_before, index)
+        if index in self.dropped:
+            raise ValueError("この頁は出力から除いてあります。")
+        return (index + 1 + self.leading + bisect_right(self.insert_before, index)
+                - bisect_left(self.dropped, index))
 
     def to_index(self, number: int) -> int:
+        if self.dropped:
+            gone = set(self.dropped)
+            kept = [i for i in range(self.count) if i not in gone]
+            k = bisect_left([self.to_pdf(i) for i in kept], number)
+            if k == len(kept) or self.to_pdf(kept[k]) != number:
+                raise ValueError("本文の頁を指定してください。表紙や挿入された白紙は対象外です。")
+            return kept[k]
         slot = number - 1 - self.leading
         inserted_slots = [index + offset for offset, index in enumerate(self.insert_before)]
         before = bisect_left(inserted_slots, slot)
@@ -166,11 +179,15 @@ class Archive:
             return PageNumbers(count)
         with pikepdf.Pdf.open(path) as pdf:
             total = len(pdf.pages)
-        inserted = tuple(sorted(self.store.get_doc_meta(doc_id).get("blank_insert_before", [])))
-        leading = total - count - len(inserted)
+        meta = self.store.get_doc_meta(doc_id)
+        drop = meta.get("drop") or {}
+        inserted = tuple(sorted(set(meta.get("blank_insert_before", []))
+                                - set(drop.get("blanks_before", []))))
+        dropped = tuple(sorted(drop.get("pages", [])))
+        leading = total - count - len(inserted) + len(dropped)
         if leading < 0:
             raise ValueError(f"OCR済 PDFとDBの頁数が一致しません: {doc_id}")
-        return PageNumbers(count, leading, inserted)
+        return PageNumbers(count, leading, inserted, dropped)
 
     def page(self, doc_id, number):
         count = self.store.page_count(doc_id)

@@ -918,17 +918,22 @@ def build_pdf(
     else:
         encoded_pages = [_render_and_encode_page(args) for args in worker_args]
     insert_set = set(getattr(document, "blank_insert_before", None) or [])
+    drop_set = set(getattr(document, "drop_pages", None) or [])
+    drop_blank_set = set(getattr(document, "drop_blanks_before", None) or [])
     blank_pages = {}
     page_sources = []
     for params, encoded in zip(document.pages, encoded_pages):
         stages = params.output_stages or OutputStages()
-        if params.source.page_index in insert_set and stages.insert_blanks:
+        idx = params.source.page_index
+        if idx in insert_set and stages.insert_blanks and idx not in drop_blank_set:
             size = (encoded["h"], encoded["w"])
             if size not in blank_pages:
                 white = np.full((*size, 3), 255, dtype=np.uint8)
                 blank_pages[size] = builder.encode_page(white, [], [], "bw", [], [])
             builder.add_encoded_page(blank_pages[size])
             page_sources.append(None)
+        if idx in drop_set:
+            continue
         builder.add_encoded_page(encoded)
         page_sources.append(
             (params.source.page_index, stages.keep_text_layer)

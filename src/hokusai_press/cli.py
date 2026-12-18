@@ -166,6 +166,25 @@ def _parse_pages(spec: "str | None") -> "set[int] | None":
     return out or None
 
 
+def _add_finish_args(p, rebuild: bool) -> None:
+    """--drop-pages and the cover options (finish.py), shared by run/rebuild."""
+    keep = ("省略時は DB に記録した値。none で取り消す" if rebuild
+            else "記録は rebuild に引き継がれる")
+    p.add_argument("--drop-pages", default=None, metavar="SPEC",
+                   help="出力から除く頁。頁番号は、頁を除かず表紙も付けずに作った PDF の"
+                        "頁番号（1=先頭、挿入した白紙も数える）。例: '1-2'。"
+                        f"{keep}")
+    p.add_argument("--cover-image", default=None, metavar="FILE",
+                   help="この画像を表紙として先頭に加える（画像は DB に保存）。"
+                        "スキャンした頁は除かない（除くときは --drop-pages も指定）。"
+                        f"{keep}")
+    p.add_argument("--cover-fit", choices=["height", "width"], default=None,
+                   help="表紙の頁を本文の頁に合わせる辺。height=高さを揃え幅は画像の縦横比"
+                        "（既定）、width=幅を揃え高さは画像の縦横比。画像は切らず余白も付けない")
+    p.add_argument("--cover-blank-back", action=argparse.BooleanOptionalAction, default=None,
+                   help="表紙の裏に白紙を1頁入れる（既定: 入れる）")
+
+
 def _run_one(payload: dict) -> dict:
     """Process a single source to its own db (picklable; used by workers and the
     serial path). Returns the run summary plus timing and the db it wrote."""
@@ -191,6 +210,8 @@ def _run_one(payload: dict) -> dict:
         **({"spread": payload["spread"]} if "spread" in payload else {}),
         **({"spread_reference": payload["spread_reference"]}
            if "spread_reference" in payload else {}),
+        **{k: payload[k] for k in ("drop_pages", "cover_image", "cover_fit",
+                                   "cover_blank_back") if payload.get(k) is not None},
     )
     summary["tpb"] = time.perf_counter() - t0
     if payload.get("image_only"):
@@ -214,6 +235,8 @@ def _print_summary(summary: dict, profile: bool) -> bool:
     print(line, flush=True)
     if summary.get("image_only"):
         print(f"  [image-only] {summary['image_only']}", flush=True)
+    for line in summary.get("finish", []):
+        print(f"  [finish] {line}")
     for w in summary.get("warnings", []):
         print(f"  [warn] {w}")
     if profile:
@@ -294,6 +317,8 @@ def _cmd_pagenav(args) -> int:
     doc = Document(source_path="")
     doc.pages = [r.params for r in rows]
     doc.blank_insert_before = list(meta.get("blank_insert_before", []))
+    from .finish import apply_drop
+    apply_drop(doc, meta)
     slots = output_slots(doc)
     inserts = []
     for spec in args.plates:
@@ -460,6 +485,7 @@ def main(argv=None) -> int:
                        help="process only these pages, numbered as in the PDF "
                             "(1 = the first page), e.g. '10,53,237-238' "
                             "(fast for debugging)")
+    _add_finish_args(p_run, rebuild=False)
     p_run.add_argument("--no-nombre-align", action="store_true",
                        help="ノンブル基準の追加整列を省略し、版面基準の調整を行う")
     p_run.add_argument("--figure-tone", choices=["auto", "tone", "bilevel"], default="auto",
@@ -550,6 +576,7 @@ def main(argv=None) -> int:
                       help="マーカー下の文字の線幅補正率（例: -0.08 で 8%% 細く）")
     p_re.add_argument("--figure-tone", choices=["auto", "tone", "bilevel"], default=None,
                       help="図（FIGURE 領域）の扱い。auto=白黒にすると濃淡が失われる図だけ灰色の段で残す（既定）、tone=すべての図を写真と同じく階調で残す、bilevel=すべての図を白黒にする。省略時は DB に記録した値")
+    _add_finish_args(p_re, rebuild=True)
     p_re.add_argument("--image-only-out", default=None,
                       help="also write the result without its text layer to this folder or file")
     p_re.add_argument("--suffix", default="",
@@ -660,6 +687,8 @@ def main(argv=None) -> int:
                          help="JPEG quality for embedded cover page (default: 94)")
     p_cover.add_argument("--no-blank-back", action="store_true",
                          help="do not insert a blank verso page after the cover")
+    p_cover.add_argument("--fit", choices=["height", "width"], default="height",
+                         help="表紙の頁を本文の頁に合わせる辺（height=高さ、width=幅。既定 height）")
     p_cover.add_argument("--replace-cover", action="store_true",
                          help="replace existing page 1 instead of prepending")
     p_cover.add_argument("--force", action="store_true",
@@ -800,6 +829,16 @@ def main(argv=None) -> int:
         except ValueError as e:
             print(f"error: {e}")
             return 1
+        finishing = [args.drop_pages, args.cover_image, args.cover_fit, args.cover_blank_back]
+        if pages_sel is not None and any(v is not None for v in finishing):
+            print("error: --drop-pages と表紙のオプションは --pages と一緒には使えません（本全体で決める）")
+            return 1
+        if args.cover_image is not None and len(sources) > 1:
+            print("error: --cover-image は1冊ずつ指定してください")
+            return 1
+        if args.cover_image is None and (args.cover_fit or args.cover_blank_back is not None):
+            print("error: --cover-fit と --cover-blank-back には --cover-image が必要です")
+            return 1
 
         def _payload(src, db):
             return {
@@ -821,6 +860,8 @@ def main(argv=None) -> int:
                 "figure_tone": args.figure_tone,
                 **({"spread": spread} if spread != SpreadOptions() else {}),
                 **({"stages": stages} if stages != StageOptions() else {}),
+                "drop_pages": args.drop_pages, "cover_image": args.cover_image,
+                "cover_fit": args.cover_fit, "cover_blank_back": args.cover_blank_back,
             }
 
         flagged_docs = 0
@@ -1105,12 +1146,17 @@ def main(argv=None) -> int:
                               margin_mode=args.margin_mode,
                               remove_highlighter=args.remove_highlighter,
                               highlighter_stroke_adjust=args.highlighter_stroke_adjust,
-                              figure_tone=args.figure_tone)
+                              figure_tone=args.figure_tone,
+                              drop_pages=args.drop_pages, cover_image=args.cover_image,
+                              cover_fit=args.cover_fit,
+                              cover_blank_back=args.cover_blank_back)
         except ValueError as e:
             print(f"error: {e}")
             return 1
         print(f"[OK] rebuilt {summary['doc_id']}: {summary['pages']} pages "
               f"-> {summary['out_pdf']}", flush=True)
+        for line in summary.get("finish", []):
+            print(f"  [finish] {line}", flush=True)
         if bare:
             from .textlayer import image_only_copy
 
@@ -1300,6 +1346,7 @@ def main(argv=None) -> int:
                     upscale_model=args.upscale_model,
                     target_dpi=args.target_dpi,
                     jpeg_quality=args.jpeg_quality,
+                    fit=args.fit,
                 )
                 if res.skipped:
                     print(f"[skip] {os.path.basename(src)}: {res.note}", flush=True)
