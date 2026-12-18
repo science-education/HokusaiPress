@@ -538,10 +538,16 @@ def binarize_bw(bgr: np.ndarray, book_valley: "int | None" = None,
     # Otsu into the paper range, turning darkened margins/shadows solid black.
     # Normalize local paper background only when global Otsu crushes >13% of an
     # aged-paper page (white-paper pages have p80 >= 245 and take the fast path).
-    if method == "local" or (
-        method is None and thr >= 150 and float((bw == 0).mean()) > 0.13
-        and float(np.percentile(gray, 80)) < 245.0
-    ):
+    # The paper level leaves out the pure white the renderer painted over the
+    # margins: on yellowed paper that fill alone lifted p80 to 245 and kept the
+    # crushed page on the fast path (NDL 3043825: a third of each page black).
+    # Paper that darkens under the cut in places (a corner in shadow, light
+    # falling off across a page) turns black there under any global cut, even
+    # when the page as a whole is not crushed; it takes the same path.
+    if method == "local" or (method is None and (
+        (thr >= 150 and float((bw == 0).mean()) > 0.13 and _paper_p80(gray) < 245.0)
+        or _shaded_paper_frac(gray, thr) > SHADED_PAPER_MAX_FRAC
+    )):
         k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))
         bg = cv2.GaussianBlur(cv2.morphologyEx(gray, cv2.MORPH_CLOSE, k), (31, 31), 0)
         norm = np.clip(
@@ -549,10 +555,46 @@ def binarize_bw(bgr: np.ndarray, book_valley: "int | None" = None,
             0.0, 255.0,
         ).astype(np.uint8)
         thr_norm, _ = cv2.threshold(norm, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        bw = np.where(norm <= thr_norm, 0, 255).astype(np.uint8)
+        # Solid ink wider than the kernel is its own background after the
+        # closing; keep what is plainly dark on the page itself.
+        bw = np.where((norm <= thr_norm) | (gray <= min(thr, SOLID_INK_MAX)), 0, 255).astype(np.uint8)
     if soft_edge and method is None and soft_boxes:
         _cut_soft_boxes(bw, gray, thr, soft_boxes)
     return bw
+
+
+# Paper background lying under the global cut over more than this share of
+# the page (pure painted white aside) sends the page to local normalization.
+SHADED_PAPER_MAX_FRAC = 0.02
+# How far under the cut background still counts as shaded paper; darker is
+# printed solid ink (a black band, a reversed panel), not paper.
+SHADED_PAPER_DEPTH = 60
+# On the local path, page pixels at or under this stay ink whatever their
+# surroundings (a solid black area is its own background after the closing).
+SOLID_INK_MAX = 110
+
+
+def _shaded_paper_frac(gray: np.ndarray, thr: int) -> float:
+    """Share of the page's own pixels whose paper background (text closed
+    away, at quarter scale) lies under the cut but not so far under that it
+    is printed solid ink."""
+    small = cv2.resize(gray, (max(1, gray.shape[1] // 4), max(1, gray.shape[0] // 4)),
+                       interpolation=cv2.INTER_AREA)
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    bg = cv2.GaussianBlur(cv2.morphologyEx(small, cv2.MORPH_CLOSE, k), (9, 9), 0)
+    own = small < 255
+    n = int(own.sum())
+    if not n:
+        return 0.0
+    return float(((bg <= thr) & (bg > thr - SHADED_PAPER_DEPTH) & own).sum()) / n
+
+
+def _paper_p80(gray: np.ndarray) -> float:
+    """80th percentile of the page's own pixels, without the pure white the
+    renderer paints (margin fill, whitened shadows). A page that is mostly that
+    white keeps the plain percentile."""
+    own = gray[gray < 255]
+    return float(np.percentile(own if own.size >= gray.size // 2 else gray, 80))
 
 
 def _cut_soft_boxes(bw: np.ndarray, gray: np.ndarray, thr: int,
