@@ -230,18 +230,23 @@ def _direction(pages, numbers: Sequence[Optional[int]], labels: Optional[list[La
     return None
 
 
-def output_slots(document) -> list:
+def output_slots(document, dropped: bool = False) -> list:
     """The pages of the built PDF in order: PageParams, or None for an
-    inserted blank (same rule as render.build_pdf)."""
+    inserted blank (same rule as render.build_pdf). dropped=True keeps the
+    pages finish.py takes out (the numbering --drop-pages counts in)."""
     from .model import OutputStages
 
     insert = set(getattr(document, "blank_insert_before", None) or [])
+    drop = set() if dropped else set(getattr(document, "drop_pages", None) or [])
+    drop_blank = set() if dropped else set(getattr(document, "drop_blanks_before", None) or [])
     slots = []
     for p in document.pages:
         stages = p.output_stages or OutputStages()
-        if p.source.page_index in insert and stages.insert_blanks:
+        idx = p.source.page_index
+        if idx in insert and stages.insert_blanks and idx not in drop_blank:
             slots.append(None)
-        slots.append(p)
+        if idx not in drop:
+            slots.append(p)
     return slots
 
 

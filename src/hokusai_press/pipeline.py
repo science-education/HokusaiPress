@@ -931,12 +931,28 @@ def run(
     figure_tone: str = "auto",
     spread: SpreadOptions = SpreadOptions(),
     spread_reference: tuple[SourceRef, ...] = (),
+    drop_pages: str | None = None,
+    cover_image: str | None = None,
+    cover_fit: str | None = None,
+    cover_blank_back: bool | None = None,
 ) -> dict:
-    """Full batch run: analyze, persist params, render the PDF."""
-    from . import learn
+    """Full batch run: analyze, persist params, render the PDF.
+
+    drop_pages / cover_image / cover_fit / cover_blank_back: the pages taken
+    out of the PDF and the cover put in front (finish.py). A full run keeps
+    exactly these with the book (none given: none kept); a --pages run takes
+    none of them and leaves what is stored.
+    """
+    from . import finish, learn
     from .model import ensure_parent_dir, refuse_overwrite
+    from .navigation import output_slots
     from .render import build_pdf
 
+    if pages is not None and any(v is not None for v in
+                                 (drop_pages, cover_image, cover_fit, cover_blank_back)):
+        raise ValueError("--drop-pages and the cover options need the whole book (no --pages)")
+    if cover_image is not None:
+        finish.read_cover_image(cover_image)
     refuse_overwrite(path, out_pdf)
     ensure_parent_dir(out_pdf)
     doc_id = os.path.basename(path)
@@ -981,7 +997,14 @@ def run(
     try:
         meta = store.get_doc_meta(doc_id)
         saved_meta = dict(meta)
+        cover_bytes = None
         if pages is None:
+            finish.configure(store, doc_id, meta, output_slots(result.document, dropped=True),
+                             drop=drop_pages, cover_image=cover_image, cover_fit=cover_fit,
+                             blank_back=cover_blank_back, keep_unset=False)
+            finish.apply_drop(result.document, meta)
+            if meta.get(finish.COVER_KEY):
+                cover_bytes = store.get_doc_asset(doc_id, finish.COVER_ASSET)
             store.replace_doc_pages(doc_id, result.document.pages)
             # parameter-profile features (docs/PARAM_PROFILE_PLAN.md): geometry /
             # structure / statistics only, never OCR text. Only on a full run -- a
@@ -1013,6 +1036,8 @@ def run(
     result.document.render.highlighter_stroke_adjust = highlighter_stroke_adjust
     result.document.render.figure_tone = figure_tone
     build_pdf(result.document, result.originals, out_pdf)
+    if pages is None:
+        finish.add_cover(out_pdf, meta, cover_bytes)
     result.profile["render+pdf"] = perf_counter() - t
     flagged = [p.source.page_index for p in result.document.pages if p.needs_review()]
     return {
@@ -1022,6 +1047,7 @@ def run(
         "out_pdf": out_pdf,
         "warnings": result.warnings,
         "profile": result.profile,
+        "finish": finish.describe(meta) if pages is None else [],
     }
 
 
@@ -1061,7 +1087,10 @@ def rebuild(doc_id: str, source_path: str, out_pdf: str,
             pages: "set[int] | None" = None,
             margin_mode: str = "normalize", *, remove_highlighter: bool | None = None,
             highlighter_stroke_adjust: float | None = None,
-            figure_tone: str | None = None) -> dict:
+            figure_tone: str | None = None,
+            drop_pages: str | None = None, cover_image: str | None = None,
+            cover_fit: str | None = None,
+            cover_blank_back: bool | None = None) -> dict:
     """Regenerate the PDF purely from stored (possibly corrected) parameters.
 
     margin_mode "none" renders the whole scanned page (deskew + binarize only,
@@ -1078,8 +1107,14 @@ def rebuild(doc_id: str, source_path: str, out_pdf: str,
     pages, if given, restricts the OUTPUT to that subset of 0-based page
     indices (e.g. a fast preview of a few pages) -- it does not affect
     what's stored; the full book's params are untouched.
+
+    The stored drops and cover (finish.py) are applied to a whole-book
+    rebuild; drop_pages / cover_image / cover_fit / cover_blank_back change
+    them first ('none' removes), and they are kept for later rebuilds.
     """
+    from . import finish
     from .model import refuse_overwrite
+    from .navigation import output_slots
     from .render import build_pdf
     from .source import load_single, orient
 
@@ -1089,6 +1124,17 @@ def rebuild(doc_id: str, source_path: str, out_pdf: str,
     try:
         rows = store.list_pages(doc_id)
         doc_meta = store.get_doc_meta(doc_id)
+        if rows and any(v is not None for v in
+                        (drop_pages, cover_image, cover_fit, cover_blank_back)):
+            whole = Document(source_path=source_path)
+            whole.pages = [row.params for row in rows]
+            whole.blank_insert_before = list(doc_meta.get("blank_insert_before", []))
+            finish.configure(store, doc_id, doc_meta, output_slots(whole, dropped=True),
+                             drop=drop_pages, cover_image=cover_image, cover_fit=cover_fit,
+                             blank_back=cover_blank_back, keep_unset=True)
+            store.set_doc_meta(doc_id, doc_meta)
+        cover_bytes = (store.get_doc_asset(doc_id, finish.COVER_ASSET)
+                       if pages is None and doc_meta.get(finish.COVER_KEY) else None)
     finally:
         store.close()
     all_rows = {r.page_index: r for r in rows}
@@ -1114,6 +1160,7 @@ def rebuild(doc_id: str, source_path: str, out_pdf: str,
             page.output_stages = replace(page.output_stages or OutputStages(),
                                          remove_highlighter=remove_highlighter)
     doc.blank_insert_before = list(doc_meta.get("blank_insert_before", []))
+    finish.apply_drop(doc, doc_meta)
 
     def frame_key(p: PageParams) -> tuple[int, bool]:
         return p.source.raw_page_index, bool(p.output_stages and p.output_stages.corrected_input)
@@ -1152,7 +1199,10 @@ def rebuild(doc_id: str, source_path: str, out_pdf: str,
             versos[show.verso] = orient(load_single(source_path, src.raw_page_index)[0], src)
     build_pdf(doc, originals, out_pdf, max_workers=max_workers,
               use_processes=use_processes, versos=versos)
-    return {"doc_id": doc_id, "pages": len(rows), "out_pdf": out_pdf}
+    if pages is None:
+        finish.add_cover(out_pdf, doc_meta, cover_bytes)
+    return {"doc_id": doc_id, "pages": len(rows), "out_pdf": out_pdf,
+            "finish": finish.describe(doc_meta) if pages is None else []}
 
 
 _RECOMPUTED_MARGIN_FLAGS = frozenset({

@@ -309,6 +309,10 @@ class Document:
     # 0-based page_index values before which a blank page is inserted on render
     # (for duplex spread alignment when a front-matter blank was skipped).
     blank_insert_before: list[int] = field(default_factory=list)
+    # Pages taken out of the built PDF (finish.py): page_index values of
+    # scanned pages, and page_index values whose inserted blank is taken out.
+    drop_pages: list[int] = field(default_factory=list)
+    drop_blanks_before: list[int] = field(default_factory=list)
 
     # --- serialization: the whole document state is a single JSON blob ---
     def to_json(self) -> str:
@@ -409,6 +413,8 @@ def _decode_document(d) -> Document:
         pages=[_decode_page(p) for p in d.get("pages", [])],
         render=RenderSettings(**d.get("render", {})),
         blank_insert_before=list(d.get("blank_insert_before", [])),
+        drop_pages=list(d.get("drop_pages", [])),
+        drop_blanks_before=list(d.get("drop_blanks_before", [])),
     )
 
 

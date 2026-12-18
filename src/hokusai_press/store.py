@@ -121,6 +121,16 @@ CREATE TABLE IF NOT EXISTS doc_meta (
     meta_json  TEXT NOT NULL,
     updated_at REAL NOT NULL
 );
+
+-- Files a book's output is made with besides its source, e.g. the cover
+-- image finish.py puts in front (kept here so rebuild needs nothing else).
+CREATE TABLE IF NOT EXISTS doc_asset (
+    doc_id     TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    data       BLOB NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (doc_id, name)
+);
 """
 
 
@@ -327,6 +337,28 @@ class Store:
             ).fetchone()
         return json.loads(row["meta_json"]) if row else {}
 
+    def get_doc_asset(self, doc_id: str, name: str) -> bytes | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT data FROM doc_asset WHERE doc_id=? AND name=?", (doc_id, name)
+            ).fetchone()
+        return bytes(row["data"]) if row else None
+
+    def set_doc_asset(self, doc_id: str, name: str, data: bytes) -> None:
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO doc_asset(doc_id, name, data, updated_at) VALUES(?,?,?,?) "
+                "ON CONFLICT(doc_id, name) DO UPDATE SET data=excluded.data, "
+                "updated_at=excluded.updated_at",
+                (doc_id, name, data, time.time()),
+            )
+            self.conn.commit()
+
+    def delete_doc_asset(self, doc_id: str, name: str) -> None:
+        with self._lock:
+            self.conn.execute("DELETE FROM doc_asset WHERE doc_id=? AND name=?", (doc_id, name))
+            self.conn.commit()
+
     def set_doc_meta(self, doc_id: str, meta: dict) -> None:
         """Persist document-level metadata dict."""
         with self._lock:
@@ -517,6 +549,21 @@ class Store:
                     updated_meta["scan_layout"] = other_meta["scan_layout"]
                 if "blank_insert_before" in other_meta and full_run:
                     updated_meta["blank_insert_before"] = other_meta["blank_insert_before"]
+                if full_run:
+                    # a full run decides the drops and cover (finish.py) afresh
+                    for key in ("drop", "cover"):
+                        if key in other_meta:
+                            updated_meta[key] = other_meta[key]
+                        else:
+                            updated_meta.pop(key, None)
+                    with other._lock:
+                        assets = other.conn.execute(
+                            "SELECT name, data FROM doc_asset WHERE doc_id=?", (doc,)
+                        ).fetchall()
+                    with self.conn:
+                        self.conn.execute("DELETE FROM doc_asset WHERE doc_id=?", (doc,))
+                    for a in assets:
+                        self.set_doc_asset(doc, a["name"], bytes(a["data"]))
                 if updated_meta != meta:
                     self.set_doc_meta(doc, updated_meta)
 
