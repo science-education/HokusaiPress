@@ -316,3 +316,46 @@ def test_single_sided_dark_cover_with_white_label_falls_back_to_half_frame():
     assert side == "L"
     assert (x1 - x0) >= 0.45 * w
     assert (y1 - y0) >= 0.85 * h
+
+
+def _gray_sheet_on_white_bed(*, blank_right=False):
+    """937956: gray pages photographed on a white bed, with dark page edges."""
+    image = np.full((560, 800, 3), 238, dtype=np.uint8)
+    image[40:520, 100:690] = 208
+    image[40:44, 100:690] = 60            # shadowed top edge of the book
+    image[40:520, 100:104] = 60           # and its fore-edges
+    image[40:520, 686:690] = 60
+    shadow = 30 * np.exp(-.5 * ((np.arange(800) - 395) / 5) ** 2)
+    image[40:520] -= shadow[None, :, None].astype(np.uint8)
+    if blank_right:
+        image[44:520, 397:686] = 238      # a blank white page reads as bed
+    for x0, x1 in ((140, 360), (430, 650)):
+        if blank_right and x0 > 395:
+            continue
+        for x in range(x0, x1, 18):
+            for y in range(80, 480, 15):
+                image[y:y + 11, x:x + 5] = 60
+    return image
+
+
+def test_gray_sheet_on_white_bed_crops_to_the_paper():
+    frames = [_gray_sheet_on_white_bed() for _ in range(3)] + [_gray_sheet_on_white_bed(blank_right=True)]
+    found = [_measure(img, i) for i, img in enumerate(frames)]
+    plan = plan_spreads(found, SpreadOptions("spread"))
+    for spread in plan:
+        boxes = dict(spread.pages)
+        # Both pages stay inside the book, so its dark edges and the white
+        # bed are not part of the page (the blank page too).
+        assert boxes["L"][0] >= 100 and boxes["R"][2] <= 690
+        assert boxes["L"][1] >= 40 and boxes["L"][3] <= 520
+        assert boxes["L"][2] > 380 and boxes["R"][0] < 410
+
+
+def test_white_paper_on_white_bed_keeps_the_whole_frame():
+    # The bed and paper are equally white, so there is no dark sheet to find.
+    image = np.full((560, 800, 3), 240, dtype=np.uint8)
+    for x in range(140, 650, 18):
+        for y in range(80, 480, 15):
+            image[y:y + 11, x:x + 5] = 60
+    found = [_measure(image, i) for i in range(3)]
+    assert all(m.light_sheet is None for m in found)
