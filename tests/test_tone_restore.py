@@ -625,6 +625,28 @@ def test_deeply_browned_uneven_paper_binarize_does_not_crush_borders():
     assert float((bw[150:160, 140:560] == 0).mean()) > 0.8
 
 
+def test_yellowed_paper_with_painted_white_margins_is_not_crushed():
+    """Yellowed paper darkening toward one corner, with pure white painted over
+    the top and left margins (margin fill): the fill must not keep the page on
+    the global-Otsu path that crushes the darker paper (NDL 3043825)."""
+    from hokusai_press.render import binarize_bw
+
+    w, h = 700, 1000
+    yy, xx = np.mgrid[0:h, 0:w]
+    dist = np.hypot(xx / w, yy / h) / np.sqrt(2)
+    gray = np.clip(252.0 - 50.0 * dist, 0, 255).astype(np.uint8)
+    bgr = np.dstack([gray - 25, gray - 8, gray]).astype(np.uint8)
+    for y in range(260, 950, 45):
+        bgr[y:y + 2, 160:640] = (130, 150, 165)
+    bgr[:200] = 255
+    bgr[:, :100] = 255
+
+    # Every page of such a book cuts about here, so the book valley is no help.
+    bw = binarize_bw(bgr, book_valley=230)
+    assert float((bw[700:, 450:] == 0).mean()) < 0.05
+    assert float((bw[260:262, 160:640] == 0).mean()) > 0.8
+
+
 def test_spread_single_sided_cream_cover_detected_as_tinted():
     """Single-sided opening/closing spread covers only ~5 levels darker than body are tinted."""
     from hokusai_press.geometry.margin import compute_page_tint_stats, detect_tinted_pages
