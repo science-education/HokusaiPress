@@ -79,6 +79,8 @@ class Measurement:
     has_bed: bool
     left: Half
     right: Half
+    # The sheet when the paper is darker than a white bed (see measure).
+    light_sheet: tuple[int, int, int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -94,6 +96,38 @@ class Spread:
 def _span(valid: np.ndarray) -> tuple[int, int]:
     indices = np.flatnonzero(valid)
     return (int(indices[0]), int(indices[-1]) + 1) if indices.size else (0, len(valid))
+
+
+def _runs(valid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    padded = np.concatenate(([0], valid.astype(np.int8), [0]))
+    edges = np.flatnonzero(np.diff(padded))
+    return edges[::2], edges[1::2]
+
+
+def _longest_run(valid: np.ndarray) -> tuple[int, int]:
+    """[a, b) of the longest run of True values, or (0, 0) when there is none."""
+    starts, ends = _runs(valid)
+    if not starts.size:
+        return 0, 0
+    k = int(np.argmax(ends - starts))
+    return int(starts[k]), int(ends[k])
+
+
+def _outer_runs(valid: np.ndarray, min_len: int) -> tuple[int, int]:
+    """[a, b) from the first to the last run at least min_len long, so a short
+    gap (a light fold between two pages) does not split the span."""
+    starts, ends = _runs(valid)
+    keep = ends - starts >= min_len
+    if not keep.any():
+        return 0, 0
+    return int(starts[keep][0]), int(ends[keep][-1])
+
+
+# A gray sheet photographed on a light bed: the bed must be light, even, and
+# clearly brighter than the paper (937956: bed ~235, paper ~210, spread 6-9;
+# 939227: bed ~213, paper ~204, spread 2-3).
+LIGHT_BED_MIN_GRAY = 200
+LIGHT_BED_MIN_CONTRAST = 8
 
 
 def measure(ref: SourceRef, original: np.ndarray, dpi: float | None) -> Measurement:
@@ -140,6 +174,22 @@ def measure(ref: SourceRef, original: np.ndarray, dpi: float | None) -> Measurem
         sx0, sx1 = _span(bright[sy0:sy1].mean(axis=0) >= .35)
     sheet = (round(sx0 * w / sw), round(sy0 * h / sh),
              round(sx1 * w / sw), round(sy1 * h / sh))
+    light_sheets = []
+    if (not has_bed and mad <= 15 and bed >= LIGHT_BED_MIN_GRAY
+            and bed - paper >= max(LIGHT_BED_MIN_CONTRAST, 2 * mad)):
+        # Here the paper, not the bed, is the darker part. Its sides stand
+        # clear of the bed in the middle rows; above and below it a shadow
+        # fades into the bed, so the rows are taken only inside its columns.
+        # The tighter cut comes first; a facing page that is only slightly
+        # darker than the bed (939227) needs the looser one.
+        for depth in (.5, .3):
+            on = gray <= bed - depth * (bed - paper)
+            lx0, lx1 = _outer_runs(on[int(.2 * sh):max(int(.2 * sh) + 1, int(.8 * sh))]
+                                   .mean(axis=0) >= .6, max(2, round(.05 * sw)))
+            ly0, ly1 = _longest_run(on[:, lx0:lx1].mean(axis=1) >= .6) if lx1 > lx0 else (0, 0)
+            if lx1 - lx0 >= .3 * sw and ly1 - ly0 >= .5 * sh:
+                light_sheets.append((round(lx0 * w / sw), round(ly0 * h / sh),
+                                     round(lx1 * w / sw), round(ly1 * h / sh)))
 
     def half(x0, x1):
         rows = np.s_[sy0:sy1, x0:x1]
@@ -192,6 +242,12 @@ def measure(ref: SourceRef, original: np.ndarray, dpi: float | None) -> Measurem
         gutter = best / sw
         confidence = float(val_all[best] + val_margin[best])
 
+    # Both pages must lie inside the sheet: a lighter facing page that reads
+    # as bed (939227) would otherwise be cut away.
+    seam_x = gutter * w
+    light_sheet = next((b for b in light_sheets
+                        if b[0] <= seam_x - .2 * w and b[2] >= seam_x + .2 * w), None)
+
     dy = round(.12 * (sy1 - sy0))
     votes = []
     seam = round(gutter * sw)
@@ -216,7 +272,7 @@ def measure(ref: SourceRef, original: np.ndarray, dpi: float | None) -> Measurem
             votes.append((col - row) / (col + row))
     vote = median(votes) if votes else None
     return Measurement(ref.raw_page_index, w, h, dpi, sheet, gutter, confidence,
-                       vote, bool(has_bed), half(0, sw // 2), half(sw // 2, sw))
+                       vote, bool(has_bed), half(0, sw // 2), half(sw // 2, sw), light_sheet)
 
 
 def is_spread_frame(m: Measurement) -> bool:
@@ -305,6 +361,14 @@ def plan_spreads(measurements: list[Measurement], options: SpreadOptions, *,
         "rtl" if not votes or median(votes) >= 0 else "ltr")
     floor = max(4.0, float(np.percentile([m.confidence for m in pairs], 20))) if pairs else 4.0
     anchors = [m for m in pairs if m.confidence >= floor]
+    # Use the dark-sheet boxes only when most frames show a white bed. A frame
+    # whose box is off the book's usual width (a blank white page reads as bed,
+    # 937956 p3) takes the book's median box instead.
+    lights = [m.light_sheet for m in measurements if m.light_sheet]
+    use_light = len(lights) >= max(3, .6 * len(measurements))
+    if use_light:
+        light_box = tuple(round(median(b[k] for b in lights)) for k in range(4))
+        light_width = light_box[2] - light_box[0]
 
     result = []
     for m, (excluded, reason, chart_side) in zip(measurements, decisions):
@@ -314,6 +378,15 @@ def plan_spreads(measurements: list[Measurement], options: SpreadOptions, *,
         gutter = local if repaired else m.gutter
         w, h = m.width, m.height
         x0, y0, x1, y1 = m.sheet
+        light = False
+        if use_light:
+            ls = m.light_sheet
+            if not (ls and abs((ls[2] - ls[0]) - light_width) <= .08 * light_width):
+                ls = light_box
+            x0, y0, x1, y1 = max(0, ls[0]), max(0, ls[1]), min(w, ls[2]), min(h, ls[3])
+            light = x1 - x0 >= 2 and y1 - y0 >= 2
+            if not light:
+                x0, y0, x1, y1 = m.sheet
         if x1 - x0 < 2:
             raise ValueError(f"source page {m.raw_index + 1} is too narrow to split")
         single = chart_side or excluded
@@ -329,7 +402,7 @@ def plan_spreads(measurements: list[Measurement], options: SpreadOptions, *,
             x0, y0, x1, y1 = 0, 0, w, h
             gutter = local
         inset = max(1, round(h * .005))
-        if m.has_bed and (not single or use_half_box):
+        if (m.has_bed or light) and (not single or use_half_box):
             x0, x1 = min(x0 + inset, x1 - 1), max(x1 - inset, x0 + 1)
             y0, y1 = min(y0 + inset, y1 - 1), max(y1 - inset, y0 + 1)
         safe_bottom = h
