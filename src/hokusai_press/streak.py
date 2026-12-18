@@ -26,6 +26,14 @@ again at just those places on every page of that side, with a looser cover.
 Where it is painted is stored in SourceRef.streaks, so every later load of
 the page (source.orient) paints the same columns.
 
+A wider speck draws a band (img20261217_0004: ~32 px, paper 249 -> 235, on
+all 240 back pages). Its sides are farther than STREAK_SIDE, so the test
+sees only its flat inside; book_streaks repeats the search on the page
+squeezed STREAK_COARSE times across, where the band is a line again. The
+scanner trims each page a little differently, so on that book the band sits
+at 23-26% of the width: a place is the span of the positions found on its
+side, not one position.
+
 Detection (per page, along the feed axis): a column stands out from both
 sides alike (a line, not the step at a paper edge) over most of the scanned
 length AND within both its first and last 5% -- printed rules stop at the
@@ -51,8 +59,12 @@ STREAK_MIN_PAPER = 0.2     # it crosses paper (both sides paper) over this share
 STREAK_MAX_JITTER = 8.0    # ... where its core keeps one value: IQR (streak 2-5, print 11-29)
 STREAK_BOOK_MIN_PAGES = 3  # a place found on this many pages of one side is that sensor's ...
 STREAK_BOOK_SNAP = 0.006   # ... and is looked for again within this share of the width ...
-STREAK_PAGE_COVER = 0.5    # ... standing out over this share of the length (text columns ~0.3)
+STREAK_LOOSE_MAX = 40      # ... but not as dark as a column of text (streaks: 10-35)
+STREAK_LOOSE_STEADY = 0.4  # ... on this share of the rows within half of its median
+STREAK_GROUP_GAP = 0.02    # places this close are one (the scanner trims each page differently)
+STREAK_LOOSE_DEV = 7       # ... darker than the paper beside it by this much (band: 14, gaps between text: ~0)
 STREAK_PAINT_PAD = 4       # px painted beyond the line's core: its faint edges (measured ~4-5)
+STREAK_COARSE = 4          # a wide band is looked for in the page squeezed this much across
 
 
 def find_streaks(gray: np.ndarray, axis: int = 0) -> list[tuple[float, int]]:
@@ -126,80 +138,120 @@ def _deviation(g: np.ndarray) -> np.ndarray:
     return np.where(np.sign(dl) == np.sign(dr), np.minimum(np.abs(dl), np.abs(dr)), 0.0)
 
 
-def streak_at(gray: np.ndarray, pos: float) -> "tuple[float, int] | None":
-    """The vertical streak near `pos` (a fraction of the width) on this page,
-    tested more loosely than find_streaks: it need only stand out over
-    STREAK_PAGE_COVER of the length (pictures and text interrupt it) and be
-    darker than the paper beside it. Used only where the same sensor drew a
-    streak that passed the strict test on other pages."""
+def streak_at(gray: np.ndarray, lo_pos: float, hi_pos: float,
+              width: int) -> "tuple[float, int] | None":
+    """The vertical streak `width` px wide between `lo_pos` and `hi_pos`
+    (fractions of the width) on this page, tested more loosely than
+    find_streaks: on the rows where paper lies just beside it, it is darker
+    than that paper by STREAK_LOOSE_DEV (median), and by about the same on
+    most such rows (one sensor element: STREAK_LOOSE_STEADY of them within
+    half of it; a text column is far darker than STREAK_LOOSE_MAX). Text and pictures crossing the line do not count against
+    it (img20261217_0004: a band 14 levels dark stood out over only 40-50%
+    of the length). Used only where the same sensor drew a streak that
+    passed the strict test on other pages."""
     g = gray.astype(np.float32)
     h, w = g.shape
-    c, r = int(round(pos * w)), max(2, int(round(STREAK_BOOK_SNAP * w)))
-    a, b = c - r - 2 * STREAK_SIDE - 8, c + r + 2 * STREAK_SIDE + 9
-    if a < 0 or b > w or h < 100:
+    wi, s = max(3, int(width)), STREAK_SIDE
+    off = wi // 2 + 2 + s // 2                        # from the line's center to its sides' centers
+    c0, c1 = int(round(lo_pos * w)), int(round(hi_pos * w))
+    if c0 - off - s < 0 or c1 + off + s > w or h < 100:
         return None
-    sub = g[:, a:b]
-    cover = (_deviation(sub) > STREAK_MIN_DEV).mean(axis=0)
-    lo, hi = c - r - a, c + r + 1 - a
-    best = lo + int(np.argmax(cover[lo:hi]))
-    if cover[best] < STREAK_PAGE_COVER:
+    inner = cv2.blur(g, (wi, 1))
+    side = cv2.blur(g, (s, 1))
+    level = float(np.percentile(g[::4, ::4], 90)) - 40.0
+    best, at = -1.0, -1
+    for x in range(c0, c1 + 1):
+        left, right = side[:, x - off], side[:, x + off]
+        paper = (left > level) & (right > level)
+        if paper.mean() < STREAK_MIN_PAPER:
+            continue
+        dk = np.minimum(left, right)[paper] - inner[paper, x]
+        med = float(np.median(dk))
+        steady = float(np.mean(np.abs(dk - med) <= 0.5 * med)) if med > 0 else 0.0
+        if med > best and med <= STREAK_LOOSE_MAX and steady >= STREAK_LOOSE_STEADY:
+            best, at = med, x
+    if at < 0 or best < STREAK_LOOSE_DEV:
         return None
-    x0 = x1 = best
-    while x0 - 1 >= lo and cover[x0 - 1] >= STREAK_PAGE_COVER:
-        x0 -= 1
-    while x1 + 1 < hi and cover[x1 + 1] >= STREAK_PAGE_COVER:
-        x1 += 1
-    width = x1 - x0 + 1
-    if width > STREAK_MAX_WIDTH:
-        return None
-    if not _darker_on_paper(sub, x0, x1, float(np.percentile(g[::4, ::4], 90)) - 40.0):
-        return None
-    return float((a + (x0 + x1) / 2.0) / w), int(width)
+    return float(at / w), wi
 
 
-def _darker_on_paper(g: np.ndarray, a: int, b: int, level: float) -> bool:
-    """Where paper lies on both sides, the line is darker than it on most
-    rows. (The steadiness test of find_streaks is too strict here: on these
-    pages text and pictures cross the line, img20261217_0001 p18 IQR 9.)"""
+def _extent(gray: np.ndarray, pos: float, width: float) -> "tuple[float, int]":
+    """The edges of a band found on the squeezed page, measured on the page
+    itself: on the rows where paper lies on both sides, the columns darker
+    than that paper by half of STREAK_MIN_DEV, around `pos`."""
+    g = gray.astype(np.float32)
     h, w = g.shape
-    core = g[:, max(0, a - 1):min(w, b + 2)].min(axis=1)
-    sl = g[:, max(0, a - 2 * STREAK_SIDE):max(1, a - STREAK_SIDE)]
-    sr = g[:, min(w - 1, b + STREAK_SIDE):min(w, b + 2 * STREAK_SIDE)]
-    if sl.size == 0 or sr.size == 0:
-        return False
-    paper = (sl.mean(axis=1) > level) & (sr.mean(axis=1) > level)
-    if paper.mean() < STREAK_MIN_PAPER:
-        return False
-    side = np.minimum(sl.mean(axis=1), sr.mean(axis=1))
-    return float(np.median((side - core)[paper])) >= STREAK_MIN_DEV
+    c, r = pos * w, max(width, STREAK_COARSE * STREAK_MAX_WIDTH / 2.0)
+    a, b = int(c - r - 2), int(c + r + 3)
+    sa, sb = a - 2 * STREAK_SIDE, b + 2 * STREAK_SIDE
+    if sa < 0 or sb > w:
+        return pos, int(round(width))
+    left = g[:, sa:a].mean(axis=1)
+    right = g[:, b:sb].mean(axis=1)
+    paper = (left > float(np.percentile(g[::4, ::4], 90)) - 40.0) & (np.abs(left - right) < STREAK_MIN_DEV)
+    if paper.sum() < 20:
+        return pos, int(round(width))
+    ref = np.median(np.minimum(left, right)[paper])
+    dark = (ref - np.median(g[paper, a:b], axis=0)) > STREAK_MIN_DEV / 2.0
+    x = int(round(c)) - a
+    if not (0 <= x < b - a) or not dark[x]:
+        idx = np.flatnonzero(dark)
+        if idx.size == 0:
+            return pos, int(round(width))
+        x = int(idx[np.argmin(np.abs(idx - x))])
+    x0 = x1 = x
+    while x0 - 1 >= 0 and dark[x0 - 1]:
+        x0 -= 1
+    while x1 + 1 < b - a and dark[x1 + 1]:
+        x1 += 1
+    return float((a + (x0 + x1) / 2.0) / w), int(x1 - x0 + 1)
 
 
 def book_streaks(grays) -> dict[int, list[list[float]]]:
-    """{page_index: [[position, width], ...]} for the pages of a book, each
-    page given as (page_index, gray raw scan at about 300 dpi). A streak
-    found by find_streaks on STREAK_BOOK_MIN_PAGES pages of one side (page
-    index parity: the two sensors of a duplex scan) is looked for again with
-    streak_at on every page of that side."""
+    """{page_index: [[position, width in px], ...]} for the pages of a book,
+    each page given as (page_index, gray raw scan at about 300 dpi).
+    find_streaks looks at each page as it is and squeezed STREAK_COARSE
+    times across (for bands too wide for it). Streaks it finds on
+    STREAK_BOOK_MIN_PAGES pages of one side (page index parity: the two
+    sensors of a duplex scan) at about one place are that sensor's; they
+    are looked for with streak_at on every page of that side, over the span
+    of the places found and with their width."""
     grays = list(grays)
-    strict = {i: find_streaks(g) for i, g in grays}
-    found: dict[int, list[list[float]]] = {i: [[p, w] for p, w in s] for i, s in strict.items() if s}
+    found: dict[int, list[list[float]]] = {}
+    widths = {i: g.shape[1] for i, g in grays}
+
+    def known(i, pos, width):
+        return any(abs(p - pos) * widths[i] <= (wd + width) / 2.0 + 2 * STREAK_PAINT_PAD
+                   for p, wd in found.get(i, []))
+
+    hits = []
+    for f in (1, STREAK_COARSE):
+        for i, g in grays:
+            gi = g if f == 1 else cv2.resize(g, (max(1, g.shape[1] // f), g.shape[0]),
+                                             interpolation=cv2.INTER_AREA)
+            for p, wd in find_streaks(gi):
+                p, wd = (p, wd) if f == 1 else _extent(g, p, wd * f)
+                if not known(i, p, wd):
+                    found.setdefault(i, []).append([p, wd])
+                    hits.append((i, p, wd))
     for side in (0, 1):
-        places = sorted(p for i, s in strict.items() if i % 2 == side for p, _w in s)
-        groups: list[list[float]] = []
-        for p in places:
-            if groups and p - groups[-1][-1] <= STREAK_BOOK_SNAP:
-                groups[-1].append(p)
+        places = sorted((p, wd, i) for i, p, wd in hits if i % 2 == side)
+        groups: list[list[tuple]] = []
+        for hit in places:
+            if groups and hit[0] - groups[-1][-1][0] <= STREAK_GROUP_GAP:
+                groups[-1].append(hit)
             else:
-                groups.append([p])
+                groups.append([hit])
         for grp in groups:
-            if len(grp) < STREAK_BOOK_MIN_PAGES:
+            if len({i for _p, _w, i in grp}) < STREAK_BOOK_MIN_PAGES:
                 continue
-            pos = float(np.median(grp))
+            lo, hi = grp[0][0] - STREAK_BOOK_SNAP, grp[-1][0] + STREAK_BOOK_SNAP
+            width = int(np.median([wd for _p, wd, _i in grp]))
             for i, g in grays:
-                if i % 2 != side or any(abs(p - pos) <= STREAK_BOOK_SNAP for p, _w in found.get(i, [])):
+                if i % 2 != side or any(lo <= p <= hi for p, _w in found.get(i, [])):
                     continue
-                hit = streak_at(g, pos)
-                if hit is not None:
+                hit = streak_at(g, lo, hi, width)
+                if hit is not None and not known(i, *hit):
                     found.setdefault(i, []).append([hit[0], hit[1]])
     return found
 

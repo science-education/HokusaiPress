@@ -151,3 +151,22 @@ def test_text_crossing_the_streak_keeps_its_shape():
     y, x = 320 + pad, 1003 + pad
     assert out[y, x] <= 40                             # ink stays ink
     assert out[y, 1005 + pad] >= 230                   # the gap in it stays white
+
+
+def test_a_wide_band_is_found_squeezed_and_where_the_page_trim_moves_it():
+    from hokusai_press.streak import book_streaks
+    g, pad = _page(w=1500)
+    g[:, 1000:] = 246                                       # a wide outer margin
+    pages = []
+    for k, x in enumerate((1100, 1108, 1116, 1124, 1130)):       # trimmed differently each page
+        band = _streak(g, x, depth=18, width=32)            # img20261217_0004: ~32 px, 249 -> 235
+        if k == 4:
+            band[: band.shape[0] // 3, x - 40:x + 72] = 90  # a picture hides a third of it
+        pages.append((2 * k + 1, _padded(band, pad)))
+    pages.append((0, _padded(g, pad)))
+    assert find_streaks(pages[0][1]) == []                 # too wide for the plain test
+    found = book_streaks(pages)
+    assert sorted(found) == [1, 3, 5, 7, 9]
+    for i, (k, x) in zip((1, 3, 5, 7, 9), enumerate((1100, 1108, 1116, 1124, 1130))):
+        (pos, width), = found[i]
+        assert abs(pos * pages[k][1].shape[1] - (pad + x + 16)) <= 6 and 24 <= width <= 44
