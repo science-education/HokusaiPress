@@ -74,3 +74,80 @@ def test_full_bleed_printed_rule_is_no_streak():
     g[:, 900:906] = rng.integers(60, 140, size=(g.shape[0], 1))
     assert find_streaks(_padded(g, pad)) == []
 
+
+
+def _broken_streak(g, x, depth=55, width=6, every=3):
+    """A streak hidden on every `every`-th band by a picture (img20261217_0001
+    p18): it stands out over only part of the length."""
+    g = _streak(g, x, depth, width)
+    for y in range(0, g.shape[0], 300 * every):
+        g[y:y + 300, x - 40:x + width + 40] = 90          # a dark picture across it
+    return g
+
+
+def test_streak_found_on_some_pages_is_looked_for_on_every_page_of_that_side():
+    from hokusai_press.streak import book_streaks
+    g, pad = _page()
+    strict = _padded(_streak(g, 1000), pad)
+    broken = _padded(_broken_streak(g, 1000, every=3), pad)
+    clean = _padded(g, pad)
+    assert find_streaks(broken) == []                   # too broken for the strict test
+    pages = [(1, strict), (3, strict), (5, strict), (7, broken), (0, clean), (2, clean)]
+    found = book_streaks(pages)
+    assert sorted(found) == [1, 3, 5, 7]
+    (pos, width), = found[7]
+    assert abs(pos * strict.shape[1] - (pad + 1003)) < 3 and width <= 8
+
+
+def test_two_pages_are_not_enough_to_look_again():
+    from hokusai_press.streak import book_streaks
+    g, pad = _page()
+    strict = _padded(_streak(g, 1000), pad)
+    broken = _padded(_broken_streak(g, 1000, every=3), pad)
+    assert sorted(book_streaks([(1, strict), (3, strict), (5, broken)])) == [1, 3]
+
+
+def test_paint_out_fills_the_line_from_both_sides():
+    from hokusai_press.streak import paint_out
+    g, pad = _page()
+    img = cv2.cvtColor(_padded(_streak(g, 1000), pad), cv2.COLOR_GRAY2BGR)
+    (pos, width), = find_streaks(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY))
+    out = paint_out(img, [[pos, width]])
+    x = pad + 1003
+    assert img[100, x, 0] < 200 and out[100, x, 0] >= 240     # on paper: paper again
+    assert np.array_equal(out[:, :x - 10], img[:, :x - 10])  # the rest is untouched
+    assert find_streaks(cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)) == []
+    half = cv2.resize(img, None, fx=.5, fy=.5, interpolation=cv2.INTER_AREA)
+    assert paint_out(half, [[pos, width]], .5)[50, x // 2, 0] >= 240   # the OCR raster
+
+
+def test_orient_paints_the_recorded_streaks_on_every_load():
+    from hokusai_press.model import SourceRef
+    from hokusai_press.source import orient
+    g, pad = _page()
+    img = _padded(_streak(g, 1000), pad)
+    (pos, width), = find_streaks(img)
+    ref = SourceRef(path="x.pdf", streaks=[[pos, width]], rotate=90)
+    out = orient(img, ref)
+    assert find_streaks(cv2.rotate(out, cv2.ROTATE_90_COUNTERCLOCKWISE)) == []
+
+
+def test_streaks_are_stored_only_when_found():
+    from hokusai_press.model import Document, PageParams, SourceRef
+    plain = Document("x.pdf", pages=[PageParams(source=SourceRef(path="x.pdf"))])
+    assert '"streaks"' not in plain.to_json()
+    doc = Document("x.pdf", pages=[PageParams(source=SourceRef(path="x.pdf", streaks=[[0.507, 6]]))])
+    assert Document.from_json(doc.to_json()).pages[0].source.streaks == [[0.507, 6]]
+
+
+def test_text_crossing_the_streak_keeps_its_shape():
+    from hokusai_press.streak import paint_out
+    g, pad = _page()
+    g[300:340, 990:1030] = 30                          # a glyph the line runs through
+    g[300:340, 1004:1006] = 246                        # with a white gap inside it
+    img = _padded(_streak(g, 1000), pad)
+    (pos, width), = find_streaks(_padded(_streak(_page()[0], 1000), pad))
+    out = paint_out(img, [[pos, width]])
+    y, x = 320 + pad, 1003 + pad
+    assert out[y, x] <= 40                             # ink stays ink
+    assert out[y, 1005 + pad] >= 230                   # the gap in it stays white

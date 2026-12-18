@@ -89,6 +89,10 @@ class SourceRef:
     rotate: int = 0
     source_page_index: Optional[int] = None
     spread_side: Optional[str] = None
+    # Scanner streaks painted out of the raw page before `paper` and `rotate`
+    # (streak.paint_out): [[position as a fraction of the raw width, width
+    # in raw px], ...], vertical lines along the scanner's feed.
+    streaks: Optional[list] = None
 
     @property
     def raw_page_index(self) -> int:
@@ -320,7 +324,7 @@ def _model_fields(fields):
     """Keep the serialized payload of an unsplit page backward-compatible."""
     return {key: value for key, value in fields
             if value is not None or key not in (
-                "source_page_index", "spread_side", "review_shift", "review_binarize",
+                "source_page_index", "spread_side", "streaks", "review_shift", "review_binarize",
                 "folio_sequence_shift", "placement_debug", "show_through")}
 
 

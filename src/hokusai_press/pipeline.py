@@ -194,8 +194,7 @@ def _finish_page(args, sk, ocr_up, stages: StageOptions = StageOptions()) -> tup
     page_flags = [f for f in cflags if not (blank and f == Flag.NO_TEXT)]
     if source.page_index in reoriented:
         page_flags.append(Flag.PAGE_REORIENTED)
-    from .streak import page_streaks
-    streaks = [] if stages.output.corrected_input else page_streaks(ocr_img, source.rotate)   # dust on the scanner
+    streaks = [tuple(x) for x in source.streaks or []]   # dust on the scanner, painted out
     if streaks:
         page_flags.append(Flag.SCANNER_STREAK)
     params = PageParams(
@@ -455,6 +454,29 @@ def analyze_document(
         else load_page(path, pages))
     loaded = list(split_spreads(frames, plan) if plan else frames)
     prof["raster"] += perf_counter() - t
+
+    # Scanner streaks: found across the book (one sensor draws the same line
+    # on every page of its side), recorded in SourceRef.streaks and painted
+    # out of the page images here; source.orient paints them on every later
+    # load. A partial run keeps what the stored pages recorded.
+    if not plan and not stages.output.corrected_input:
+        import cv2
+        from .streak import book_streaks, paint_out
+        stored_streaks = {}
+        if pages is not None and stored_pages:
+            cands = stored_pages.values() if isinstance(stored_pages, dict) else stored_pages
+            stored_streaks = {p.source.page_index: p.source.streaks for p in cands if p.source.streaks}
+        found = (stored_streaks if stored_streaks else book_streaks(
+            (s.page_index, cv2.cvtColor(o, cv2.COLOR_BGR2GRAY) if o.ndim == 3 else o)
+            for s, o, _w, _d in loaded))
+        marked = []
+        for s, o, w, d in loaded:
+            st = found.get(s.page_index)
+            if st:
+                s.streaks = [[float(p), int(wd)] for p, wd in st]
+                o, w = paint_out(o, s.streaks), paint_out(w, s.streaks, s.ocr_scale)
+            marked.append((s, o, w, d))
+        loaded = marked
 
     # One page orientation per book (a uniform page size is meaningless across
     # mixed portrait/landscape pages). A page whose image disagrees with the
