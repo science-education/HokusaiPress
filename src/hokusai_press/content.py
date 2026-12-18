@@ -187,7 +187,10 @@ def analyze(
                     continue
                 layout_boxes_px.append((x0, y0, x1, y1))
                 crop = ocr_bgr[max(0, y0):y1, max(0, x0):x1]
-                kind = RegionKind.PHOTO if _is_continuous_tone(crop) else RegionKind.FIGURE
+                # A table is text and rules: the tones in its crop are the
+                # paper's own (yellowed, shaded: 1456124), not a picture.
+                kind = (RegionKind.FIGURE if label == "table"
+                        else RegionKind.PHOTO if _is_continuous_tone(crop) else RegionKind.FIGURE)
                 regions.append(Region(
                     kind=kind,
                     box=Box(x0 * inv_scale, y0 * inv_scale,

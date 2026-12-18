@@ -359,3 +359,41 @@ def test_white_paper_on_white_bed_keeps_the_whole_frame():
             image[y:y + 11, x:x + 5] = 60
     found = [_measure(image, i) for i in range(3)]
     assert all(m.light_sheet is None for m in found)
+
+
+def _leaf_frame():
+    """3188123: one page per upright frame. The page touches the frame's left
+    edge; a gray bed and the black page-block edge lie to its right."""
+    image = np.full((800, 600, 3), 246, dtype=np.uint8)
+    image[:, 520:] = 180                  # gray bed
+    image[:, 505:520] = 35                # page-block edge
+    image[:, 490:505] = 150               # its shaded rim
+    for x in range(80, 440, 14):
+        for y in range(90, 700, 16):
+            image[y:y + 5, x:x + 10] = 60
+    return image
+
+
+def test_upright_frame_is_one_page_without_bed_or_block_edge():
+    img = _leaf_frame()
+    m = _measure(img)
+    assert not m.has_bed and m.white_sheet is not None
+    plan = plan_spreads([m, _measure(img, 1), _measure(img, 2)], SpreadOptions("spread"),
+                        ndl_stamp=True)
+    assert all(s.leaf and len(s.pages) == 1 for s in plan)
+    ((_, box),) = plan[0].pages
+    assert box[0] <= 10 and 440 < box[2] <= 505
+    assert box[3] <= 800 - round(.027 * 600)
+    ref = SourceRef("leaf.pdf")
+    ((src, page, _, _),) = list(split_spreads([(ref, img, img, 300)], plan[:1]))
+    assert src.page_index == 0 and page.shape[1] > 400
+    assert not np.any(page[:, -5:] < 100)
+
+
+def test_upright_dark_cover_keeps_the_frame():
+    img = np.full((800, 600, 3), 190, dtype=np.uint8)
+    img[30:770, 40:560] = 25
+    m = _measure(img)
+    assert m.white_sheet is None
+    (spread,) = plan_spreads([m], SpreadOptions("spread"))
+    assert spread.leaf and len(spread.pages) == 1
