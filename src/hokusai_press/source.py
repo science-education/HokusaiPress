@@ -667,7 +667,11 @@ def find_paper_by_book_size(
 
 def orient(img: np.ndarray, ref: SourceRef, scale: float = 1.0) -> np.ndarray:
     """Apply ref.paper (crop) and ref.rotate (clockwise) to a raw page image;
-    scale maps raw pixels to img's pixels (ref.ocr_scale for the OCR raster)."""
+    scale maps raw pixels to img's pixels (ref.ocr_scale for the OCR raster).
+    Scanner streaks recorded in ref.streaks are painted out first."""
+    if ref.streaks:
+        from .streak import paint_out
+        img = paint_out(img, ref.streaks, scale)
     if ref.paper:
         x0, y0, x1, y1 = (int(round(v * scale)) for v in ref.paper)
         img = img[max(0, y0):y1, max(0, x0):x1]
