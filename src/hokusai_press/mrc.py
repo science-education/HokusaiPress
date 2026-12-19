@@ -561,12 +561,11 @@ def apply_vector_fills_to_bilevel(
         region[ink] = 0
 
 
-def _uint8_percentile(arr: np.ndarray, q: float) -> float:
-    """Fast exact percentile for uint8 arrays via a 256-bin histogram."""
-    n = arr.size
+def _hist_percentile(hist: np.ndarray, q: float, total: int | None = None) -> float:
+    """Exact percentile from a 256-bin histogram (matches _uint8_percentile)."""
+    n = int(hist.sum()) if total is None else int(total)
     if n == 0:
         return 0.0
-    hist = np.bincount(arr.ravel(), minlength=256)
     cdf = np.cumsum(hist)
     pos = (q / 100.0) * (n - 1)
     lo = int(np.floor(pos))
@@ -576,6 +575,15 @@ def _uint8_percentile(arr: np.ndarray, q: float) -> float:
         return float(v_lo)
     v_hi = int(np.searchsorted(cdf, hi + 1))
     return v_lo + (v_hi - v_lo) * (pos - lo)
+
+
+def _uint8_percentile(arr: np.ndarray, q: float) -> float:
+    """Fast exact percentile for uint8 arrays via a 256-bin histogram."""
+    n = arr.size
+    if n == 0:
+        return 0.0
+    hist = np.bincount(arr.ravel(), minlength=256)
+    return _hist_percentile(hist, q, n)
 
 
 def _despeckle_bilevel(binary: np.ndarray) -> np.ndarray:
@@ -1086,29 +1094,31 @@ def _try_posterized_tint_overlay_pdf(
     if pixels.size < _TINT_POSTERIZE_K:
         return None
 
-    sample = pixels
-    if sample.size > _TINT_POSTERIZE_SAMPLE_MAX:
-        step = int(np.ceil(sample.size / _TINT_POSTERIZE_SAMPLE_MAX))
-        sample = sample[::step]
-    data = sample.astype(np.float32).reshape(-1, 1)
-    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 0.5)
-    try:
-        _, _, centers = cv2.kmeans(
-            data, _TINT_POSTERIZE_K, None, criteria, 5, cv2.KMEANS_PP_CENTERS
-        )
-    except Exception:
+    from .tint_zone import _ckmeans_1d_hist, _gray_quant_lut
+
+    counts = np.bincount(pixels, minlength=256)
+    center_vals = _ckmeans_1d_hist(counts, _TINT_POSTERIZE_K)
+    if center_vals.size == 0:
         return None
 
-    center_vals = centers.flatten().astype(np.float32)
-    labels = _nearest_gray_centers(smoothed[valid].astype(np.float32), center_vals)
+    _, idx_lut = _gray_quant_lut(center_vals)
+    cluster_idx = idx_lut[pixels]
     source_pixels = overlay_gray[valid]
+    n_clusters = int(center_vals.size)
+    # Single-pass joint histogram to compute exact per-cluster medians in uint8.
+    joint_idx = (cluster_idx.astype(np.int32) << 8) | source_pixels
+    cluster_hists = np.bincount(joint_idx, minlength=n_clusters * 256).reshape(
+        n_clusters, 256
+    )
     representative_vals = center_vals.copy()
-    for idx in range(center_vals.size):
-        members = source_pixels[labels == idx]
-        if members.size:
-            representative_vals[idx] = _uint8_percentile(members, 50.0)
-    labels = _nearest_gray_centers(source_pixels.astype(np.float32), representative_vals)
-    quant_vals = np.clip(np.round(representative_vals[labels]), 0, 255).astype(np.uint8)
+    for idx in range(n_clusters):
+        row_hist = cluster_hists[idx]
+        row_total = int(row_hist.sum())
+        if row_total:
+            representative_vals[idx] = _hist_percentile(row_hist, 50.0, row_total)
+
+    val_lut, _ = _gray_quant_lut(representative_vals)
+    quant_vals = val_lut[source_pixels]
 
     quantized = np.full_like(overlay_gray, 255)
     quantized[valid] = quant_vals
@@ -1120,12 +1130,19 @@ def _try_posterized_tint_overlay_pdf(
     if hole_in.any():
         quantized[hole_in] = text_fill[hole_in]
 
-    diff = np.abs(
-        overlay_gray[valid].astype(np.int16) - quantized[valid].astype(np.int16)
-    ).astype(np.uint8)
-    mae = float(diff.mean()) if diff.size else 0.0
-    p95 = _uint8_percentile(diff, 95.0) if diff.size else 0.0
-    bad_frac = float((diff > _TINT_POSTERIZE_BAD_DELTA).mean()) if diff.size else 0.0
+    # Exact error distribution via 256-bin histogram over source_pixels -> val_lut.
+    src_hist = np.bincount(source_pixels, minlength=256)
+    lut_err = np.abs(np.arange(256, dtype=np.int16) - val_lut.astype(np.int16))
+    diff_hist = np.zeros(256, dtype=np.int64)
+    np.add.at(diff_hist, lut_err, src_hist)
+    n_diff = int(valid_count)
+    mae = float(np.dot(diff_hist, np.arange(256, dtype=np.float64)) / n_diff) if n_diff else 0.0
+    p95 = _hist_percentile(diff_hist, 95.0, n_diff) if n_diff else 0.0
+    bad_frac = (
+        float(diff_hist[_TINT_POSTERIZE_BAD_DELTA + 1:].sum() / n_diff)
+        if n_diff
+        else 0.0
+    )
     if (
         mae > _TINT_POSTERIZE_MAE_MAX
         or p95 > _TINT_POSTERIZE_P95_MAX

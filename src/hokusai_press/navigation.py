@@ -82,21 +82,102 @@ class _Run:
 
 
 def _runs(read: list[tuple[int, int]], descending: bool, min_count: int) -> list[_Run]:
-    runs: list[_Run] = []
-    for slot, num in read:
-        key = num + slot if descending else num - slot
-        if runs and runs[-1].key == key:
-            runs[-1].last, runs[-1].count = slot, runs[-1].count + 1
-        else:
-            runs.append(_Run(descending, key, slot, slot, 1))
+    """Find piecewise-constant shift runs via 1D Viterbi DP over candidate keys.
+
+    Each observation either matches the current state key (cost 0) or is skipped
+    as noise (cost 1). Switching to a different key costs 1.5, so:
+    - a single-page or 2–3 page burst of noise inside a run is absorbed
+      (round-trip cost 3.0 >= 2–3 skips), making runs resilient to interleaved
+      noise like ``true, noise, true, noise, true``;
+    - a genuine new run of >= 2 pages at a boundary (e.g. after unnumbered
+      plates) can still switch (1.5 < 2 skips).
+    """
+    if not read:
+        return []
+    obs_keys = [num + slot if descending else num - slot for slot, num in read]
+    counts: dict[int, int] = {}
+    for k in obs_keys:
+        counts[k] = counts.get(k, 0) + 1
+    keys = [k for k, c in counts.items() if c >= 2]
+    if not keys:
+        return []
+
+    m = len(read)
+    num_states = len(keys)
+    if num_states == 1:
+        k0 = keys[0]
+        matching = [read[t][0] for t, ok in enumerate(obs_keys) if ok == k0]
+        if len(matching) < min_count:
+            return []
+        return [_Run(descending, k0, matching[0], matching[-1], len(matching))]
+
+    key_to_idx = {k: j for j, k in enumerate(keys)}
+    skip_cost = 1.0
+    switch_cost = 1.5
+
+    # dp[j]: min cost ending in state j; back[t][j]: predecessor state index.
+    first_idx = key_to_idx.get(obs_keys[0], -1)
+    dp = [0.0 if j == first_idx else skip_cost for j in range(num_states)]
+    back: list[list[int]] = []
+
+    for t in range(1, m):
+        prev_min = dp[0]
+        prev_argmin = 0
+        for j in range(1, num_states):
+            if dp[j] < prev_min:
+                prev_min = dp[j]
+                prev_argmin = j
+        switch_val = prev_min + switch_cost
+        match_j = key_to_idx.get(obs_keys[t], -1)
+        new_dp = [0.0] * num_states
+        row_back = [0] * num_states
+        for j in range(num_states):
+            # Strict < preserves the current state on ties (noise burst absorbed).
+            if switch_val < dp[j]:
+                base = switch_val
+                row_back[j] = prev_argmin
+            else:
+                base = dp[j]
+                row_back[j] = j
+            new_dp[j] = base if j == match_j else base + skip_cost
+        dp = new_dp
+        back.append(row_back)
+
+    # Backtrack optimal state sequence.
+    state = 0
+    best_cost = dp[0]
+    for j in range(1, num_states):
+        if dp[j] < best_cost:
+            best_cost = dp[j]
+            state = j
+    states = [0] * m
+    states[m - 1] = state
+    for t in range(m - 1, 0, -1):
+        state = back[t - 1][state]
+        states[t - 1] = state
+
+    # Build _Run records from matching observations inside each state segment.
     kept: list[_Run] = []
-    for r in (r for r in runs if r.count >= 2):
-        # a lone misread between two pieces of one run splits it; join them back
-        if kept and kept[-1].key == r.key:
-            kept[-1].last, kept[-1].count = r.last, kept[-1].count + r.count
-        else:
-            kept.append(r)
-    return [r for r in kept if r.count >= min_count]
+    cur_state = states[0]
+    first_slot: Optional[int] = None
+    last_slot = 0
+    count = 0
+    for t, st in enumerate(states):
+        if st != cur_state:
+            if count >= min_count:
+                kept.append(_Run(descending, keys[cur_state], first_slot, last_slot, count))  # type: ignore[arg-type]
+            cur_state = st
+            first_slot = None
+            count = 0
+        if obs_keys[t] == keys[cur_state]:
+            slot = read[t][0]
+            if first_slot is None:
+                first_slot = slot
+            last_slot = slot
+            count += 1
+    if count >= min_count:
+        kept.append(_Run(descending, keys[cur_state], first_slot, last_slot, count))  # type: ignore[arg-type]
+    return kept
 
 
 def page_labels(numbers: Sequence[Optional[int]], min_agree: float = 0.6) -> Optional[list[Label]]:
@@ -114,8 +195,17 @@ def page_labels(numbers: Sequence[Optional[int]], min_agree: float = 0.6) -> Opt
     covered = sum(r.count for r in asc)
     if covered < 4 or covered < min_agree * len(read):
         return None
-    spans = [(r.first, r.last) for r in asc]
-    rest = [(i, v) for i, v in read if not any(a <= i <= b for a, b in spans)]
+    # Two-pointer sweep over disjoint sorted ascending spans: O(|read| + |asc|).
+    rest: list[tuple[int, int]] = []
+    si = 0
+    n_asc = len(asc)
+    for item in read:
+        slot = item[0]
+        while si < n_asc and asc[si].last < slot:
+            si += 1
+        if si < n_asc and asc[si].first <= slot <= asc[si].last:
+            continue
+        rest.append(item)
     runs = sorted(asc + _runs(rest, descending=True, min_count=3), key=lambda r: r.first)
     # descending runs must not interleave with the ascending spans around them
     clean: list[_Run] = []
@@ -359,12 +449,37 @@ def prepend_pages(pdf, names: Sequence[str], drop: int = 0) -> None:
     import pikepdf
 
     root = pdf.Root
-    old_count = len(pdf.pages) - len(names) + drop
-    labels = read_labels(pdf, old_count)
-    if labels is not None:
-        new = [Label(n) for n in names] + labels[drop:]
-        root.PageLabels = pdf.make_indirect(_encode(pdf, new))
     shift = len(names) - drop
+    old_count = len(pdf.pages) - shift
+    if "/PageLabels" in root and "/Nums" in root.PageLabels:
+        raw_nums = list(root.PageLabels.Nums)
+        new_nums = []
+        for i, name in enumerate(names):
+            new_nums.extend((i, _label_dict(pdf, Label(name), None)))
+        if old_count > drop:
+            starts = [(int(raw_nums[k]), raw_nums[k + 1]) for k in range(0, len(raw_nums), 2)]
+            # If `drop` splits an existing range, synthesize an entry at len(names).
+            carry_entry = None
+            for k, (start, d) in enumerate(starts):
+                end = starts[k + 1][0] if k + 1 < len(starts) else old_count
+                if start < drop < end:
+                    carry_entry = (start, d)
+                    break
+            if carry_entry is not None:
+                start, d = carry_entry
+                nd = pikepdf.Dictionary()
+                if "/P" in d:
+                    nd.P = d["/P"]
+                if "/S" in d:
+                    nd.S = d["/S"]
+                    st = int(d.get("/St", 1)) + (drop - start)
+                    if st != 1:
+                        nd.St = st
+                new_nums.extend((len(names), nd))
+            for start, d in starts:
+                if drop <= start < old_count:
+                    new_nums.extend((start + shift, d))
+        root.PageLabels = pdf.make_indirect(pikepdf.Dictionary(Nums=pikepdf.Array(new_nums)))
     layout = root.get("/PageLayout")
     if shift % 2 and layout in (pikepdf.Name.TwoPageRight, pikepdf.Name.TwoPageLeft):
         root.PageLayout = (pikepdf.Name.TwoPageLeft if layout == pikepdf.Name.TwoPageRight
