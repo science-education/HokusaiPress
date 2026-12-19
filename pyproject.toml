@@ -11,7 +11,9 @@ requires-python = ">=3.11"
 license = { text = "GPL-3.0-or-later" }
 dependencies = [
     "numpy",
-    "opencv-python",
+    # OpenCV 5 changed HoughLinesP output shape and putText depth handling;
+    # duplex.py and the tests assume the 4.x behaviour.
+    "opencv-python>=4,<5",
     # source.py uses PdfImage.get_pos(), which pypdfium2 5.x removed.
     "pypdfium2>=4,<5",
     "pikepdf",
@@ -50,7 +52,10 @@ nombre = ["onnxruntime"]
 jbig2 = []
 # Review web UI.
 web = ["fastapi", "uvicorn", "pydantic"]
-dev = ["pytest"]
+# Tests import img2pdf (test_ndl_join, test_highlighter), fastapi/httpx
+# (test_webui, test_review_archive) and onnxruntime (nombre_reader via
+# test_nombre_align and friends), so CI needs them in the dev extra.
+dev = ["pytest", "img2pdf", "fastapi", "httpx", "onnxruntime"]
 
 [project.scripts]
 hokusai-press = "hokusai_press.cli:main"
