@@ -17,8 +17,10 @@ def _bed_scan(page_gray=70, w=3510, h=2235, x0=1030, x1=2480):
     img[:, -31:] = 255
     img[:31, :] = 255
     img[-31:, :] = 255
+    img = np.clip(img, 0, 255).astype(np.uint8)
+    # OpenCV 5 putText rejects float32 images; draw on the uint8 image.
     cv2.putText(img, "TITLE", (1400, 600), cv2.FONT_HERSHEY_SIMPLEX, 3, 240, 6)
-    return np.clip(img, 0, 255).astype(np.uint8)
+    return img
 
 
 def test_find_paper_crops_the_scanner_bed():

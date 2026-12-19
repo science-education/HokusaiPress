@@ -635,7 +635,9 @@ def test_solid_square_ornament_band_above_running_head_is_protected():
     for x in (30, 56, 82, 108):
         cv2.rectangle(image, (x, 30), (x + 13, 43), (20, 20, 20), -1)
     # Running head characters below at y=60..80
-    cv2.putText(image, "CH4", (35, 78), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (20, 20, 20), 2)
+    # Scale 0.9: OpenCV 5 Hershey glyphs render smaller than 4.x, and at 0.7
+    # the blackhat response bridges the letters into one wide component.
+    cv2.putText(image, "CH4", (35, 78), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (20, 20, 20), 2)
     # Isolated large solid square far from text (y=250..310, x=280..340)
     cv2.rectangle(image, (280, 250), (340, 310), (20, 20, 20), -1)
 

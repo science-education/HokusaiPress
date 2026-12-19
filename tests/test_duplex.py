@@ -386,7 +386,9 @@ def test_predicted_folio_protects_ink_from_margin_fill():
     p4.margin.content = Box(400, 350, 1750, 2650)
 
     img = np.full((3000, 2000, 3), 255, dtype=np.uint8)
-    cv2.putText(img, "13", (305, 2625), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (20, 20, 20), 2)
+    # Scale 0.9: OpenCV 5 Hershey glyphs render smaller than 4.x (see
+    # test_geometry ornament band), too small to pair as folio glyphs at 0.7.
+    cv2.putText(img, "13", (305, 2625), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (20, 20, 20), 2)
 
     ef = detect_predicted_folio_box(img, pages, 4, dpi=300.0)
     assert ef is not None
