@@ -593,6 +593,24 @@ def _despeckle_bilevel(binary: np.ndarray) -> np.ndarray:
     stark black flecks, most visibly near tint/paper edges and any other
     boundary where pixel values already sit close to the threshold.
     """
+    from . import _rust_core
+
+    if (
+        _rust_core.is_available()
+        and isinstance(binary, np.ndarray)
+        and binary.ndim == 2
+        and binary.dtype == np.uint8
+    ):
+        h, w = binary.shape
+        if h == 0 or w == 0:
+            return binary
+        return _rust_core.despeckle_bilevel(
+            binary,
+            max_area=max(0, _GLOBAL_DESPECKLE_MIN_PX - 1),
+            max_dim=max(h, w),
+            inplace=False,
+        )
+
     ink = (binary == 0).astype(np.uint8)
     n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
     if n_labels > 1:

@@ -10,6 +10,7 @@ from io import BytesIO
 import zlib
 
 from .exceptions import UnsupportedCodecError, MissingFontError
+from .. import _rust_core
 
 logger = logging.getLogger(__name__)
 
@@ -157,8 +158,11 @@ def _encode_g4_stream(binary: np.ndarray) -> _EncodedImageStream:
         raise ValueError("binary must be an HxW uint8 array")
 
     h, w = binary.shape
-    packed = np.packbits(binary > 0, axis=1)
-    pil = Image.frombytes("1", (w, h), packed.tobytes())
+    if _rust_core.is_available():
+        packed_bytes = _rust_core.pack_bilevel_bits(binary)
+    else:
+        packed_bytes = np.packbits(binary > 0, axis=1).tobytes()
+    pil = Image.frombytes("1", (w, h), packed_bytes)
     buf = BytesIO()
     pil.save(
         buf, format="TIFF", compression="group4",
