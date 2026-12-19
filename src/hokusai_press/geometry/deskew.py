@@ -31,6 +31,7 @@ FINE_STEP = 0.05
 GOOD_CONFIDENCE = 1.5    # (best-median)/(median-min) must exceed this to trust
 NEGLIGIBLE_ANGLE = 0.2   # deg; below this the page is effectively upright already
 WORK_MAX_SIDE = 1500     # downscale for the angle search (speed; angle is scale-free)
+COARSE_MAX_SIDE = 600    # pyramid coarse-pass max side for the 29-angle scan
 
 
 def _has_print_gray(gray: np.ndarray) -> bool:
@@ -61,7 +62,7 @@ def _binary_and_print(
     if remove_shadows:
         gray = remove_edge_shadows(gray)
     _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-    return (binary > 0).astype(np.float32), has_print
+    return (binary > 0).astype(np.uint8), has_print
 
 
 def _binary(img_bgr: np.ndarray, *, remove_shadows: bool = True) -> np.ndarray:
@@ -73,9 +74,11 @@ def _profile_sharpness(rotated: np.ndarray) -> float:
     """Max over both axes of the projection's squared-difference energy."""
     best = 0.0
     for axis in (1, 0):  # row profile (yokogaki), then column profile (tategaki)
-        profile = rotated.sum(axis=axis)
+        profile = cv2.reduce(rotated, axis, cv2.REDUCE_SUM, dtype=cv2.CV_64F).ravel()
         diff = np.diff(profile)
-        best = max(best, float(np.dot(diff, diff)))
+        energy = float(np.dot(diff, diff))
+        if energy > best:
+            best = energy
     return best
 
 
@@ -86,55 +89,74 @@ def _rotate(binary: np.ndarray, angle_deg: float) -> np.ndarray:
                           borderValue=0)
 
 
-def _radon_sharpness(dx: np.ndarray, dy: np.ndarray, angle_deg: float) -> float:
-    """Max row/col projection sharpness at `angle_deg` using ink coordinates.
+def _best_angle(scores: dict[float, float]) -> float:
+    # Break exact ties (e.g. -0.05/0.0/+0.05 rounding to identity in OpenCV's
+    # fixed-point warpAffine) toward 0.0.
+    return max(scores, key=lambda k: (scores[k], -abs(k)))
 
-    Matches cv2.getRotationMatrix2D((w/2, h/2), angle_deg, 1.0) sign convention:
-        x' =  dx * cos + dy * sin
-        y' = -dx * sin + dy * cos
-    Shifting each axis by `-min` avoids artificial zero-padded edges (which
-    would create a spurious frame-edge peak at 0 deg on full-bleed noise).
+
+def _coarse_binary(binary: np.ndarray) -> np.ndarray:
+    """Downsample binary uint8 (0/1) mask to continuous 0..255 density (uint8).
+
+    Keeping area-averaged density avoids the non-integer resampling moire that
+    creates a spurious 0-deg spike when re-thresholding sparse binary masks.
     """
-    rad = np.deg2rad(angle_deg)
-    c = np.float32(np.cos(rad))
-    s = np.float32(np.sin(rad))
-    ry = np.rint(dy * c - dx * s).astype(np.int32)
-    rx = np.rint(dx * c + dy * s).astype(np.int32)
-
-    best = 0.0
-    for idx in (ry, rx):
-        proj = np.bincount(idx - int(idx.min())).astype(np.float64)
-        diff = np.diff(proj)
-        energy = float(np.dot(diff, diff))
-        if energy > best:
-            best = energy
-    return best
+    h, w = binary.shape
+    if max(h, w) <= COARSE_MAX_SIDE:
+        return binary
+    s = COARSE_MAX_SIDE / max(h, w)
+    return cv2.resize(
+        binary * 255,
+        (max(1, int(w * s)), max(1, int(h * s))),
+        interpolation=cv2.INTER_AREA,
+    )
 
 
 def find_skew(img_bgr: np.ndarray, *, remove_shadows: bool = True) -> Deskew:
     binary, has_print = _binary_and_print(img_bgr, remove_shadows=remove_shadows)
-    ys, xs = np.nonzero(binary)
-    if ys.size < 50:  # essentially blank
+    if cv2.countNonZero(binary) < 50:  # essentially blank
         return Deskew(angle_deg=0.0, confidence=0.0)
 
-    h, w = binary.shape
-    dy = (ys - (h / 2.0)).astype(np.float32)
-    dx = (xs - (w / 2.0)).astype(np.float32)
-
-    scores: dict[float, float] = {}
+    # 2-level uint8 warpAffine pyramid avoids the 0-deg grid-lock spike of
+    # forward-splatting coordinates with np.rint while keeping the coarse sweep
+    # small and fast.
+    coarse_bin = _coarse_binary(binary)
+    coarse_scores: dict[float, float] = {}
     coarse = np.arange(-MAX_ANGLE, MAX_ANGLE + 1e-9, COARSE_STEP)
     for a in coarse:
         key = round(float(a), 4)
-        if key not in scores:
-            scores[key] = _radon_sharpness(dx, dy, key)
-    best_a = max(scores, key=scores.get)
+        if key not in coarse_scores:
+            coarse_scores[key] = _profile_sharpness(_rotate(coarse_bin, key))
+    best_coarse = _best_angle(coarse_scores)
 
-    fine = np.arange(best_a - COARSE_STEP, best_a + COARSE_STEP + 1e-9, FINE_STEP)
-    for a in fine:
-        key = round(float(a), 4)
-        if key not in scores:
-            scores[key] = _radon_sharpness(dx, dy, key)
-    best_a = max(scores, key=scores.get)
+    fine = np.arange(best_coarse - COARSE_STEP, best_coarse + COARSE_STEP + 1e-9, FINE_STEP)
+    if coarse_bin is binary:
+        scores = coarse_scores
+        for a in fine:
+            key = round(float(a), 4)
+            if key not in scores:
+                scores[key] = _profile_sharpness(_rotate(binary, key))
+        best_a = _best_angle(scores)
+    else:
+        fine_scores: dict[float, float] = {}
+        for a in fine:
+            key = round(float(a), 4)
+            if key not in fine_scores:
+                fine_scores[key] = _profile_sharpness(_rotate(binary, key))
+        best_a = _best_angle(fine_scores)
+
+        # Keep confidence scale-consistent across pyramid levels by rescaling
+        # fine scores onto the coarse scale at the shared anchor `best_coarse`.
+        fine_anchor = fine_scores.get(best_coarse, 0.0)
+        coarse_anchor = coarse_scores[best_coarse]
+        if fine_anchor > 0.0 and coarse_anchor > 0.0:
+            scale = coarse_anchor / fine_anchor
+            scores = dict(coarse_scores)
+            for k, v in fine_scores.items():
+                scores[k] = v * scale
+        else:
+            scores = coarse_scores
+            best_a = best_coarse
 
     values = np.fromiter(scores.values(), dtype=np.float64, count=len(scores))
     median = float(np.median(values))
@@ -143,7 +165,7 @@ def find_skew(img_bgr: np.ndarray, *, remove_shadows: bool = True) -> Deskew:
     # bulk, scaled by the spread (a constant offset from a figure cancels out)
     confidence = (scores[best_a] - median) / spread if spread > 0 else 0.0
     # ScanTailor convention: positive angle = clockwise skew to correct.
-    angle = round(float(best_a), 3)
+    angle = 0.0 if best_a == 0.0 else round(float(best_a), 3)
     if has_print:
         angle = recheck_skew(binary, angle)
     return Deskew(angle_deg=angle, confidence=round(confidence, 3))
