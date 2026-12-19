@@ -59,31 +59,45 @@ def _load_ndl_modules():
 
 
 def _make_args(device: str, openvino_cache_dir: str | None) -> SimpleNamespace:
-    return SimpleNamespace(
-        det_weights=str(NDL_SRC / "model" / "deim-s-1024x1024.onnx"),
-        det_classes=str(NDL_SRC / "config" / "ndl.yaml"),
+    model_dir = NDL_SRC / "model"
+    config_dir = NDL_SRC / "config"
+    args = SimpleNamespace(
+        det_weights=None,
+        det_classes=str(config_dir / "ndl.yaml"),
         det_score_threshold=0.2,
         det_conf_threshold=0.25,
         det_iou_threshold=0.2,
-        rec_weights30=str(
-            NDL_SRC / "model" / "parseq-ndl-24x256-30-tiny-189epoch-tegaki3-r8data-202604.onnx"
-        ),
-        rec_weights50=str(
-            NDL_SRC / "model" / "parseq-ndl-24x384-50-tiny-300epoch-tegaki3-r8data-202604.onnx"
-        ),
-        rec_weights=str(
-            NDL_SRC / "model" / "parseq-ndl-24x768-100-tiny-153epoch-tegaki3-r8data-202604.onnx"
-        ),
-        rec_classes=str(NDL_SRC / "config" / "NDLmoji.yaml"),
+        det_overlap_threshold=0.9,
+        rec_weights30=None,
+        rec_weights50=None,
+        rec_weights=None,
+        rec_classes=str(config_dir / "NDLmoji.yaml"),
         device=device,
         rec_workers=None,
         rec_batch_size=None,
         rec_batch_require_fixed_model=False,
         openvino_cache_dir=openvino_cache_dir,
-        enable_tcy=False,
+        enable_tcy=True,
         simple_mode=False,
         json_only=True,
     )
+    try:
+        import model_download
+    except ImportError:
+        # Legacy ndlocr-lite v1.x bundled model filenames.
+        args.det_weights = str(model_dir / "deim-s-1024x1024.onnx")
+        args.rec_weights30 = str(
+            model_dir / "parseq-ndl-24x256-30-tiny-189epoch-tegaki3-r8data-202604.onnx"
+        )
+        args.rec_weights50 = str(
+            model_dir / "parseq-ndl-24x384-50-tiny-300epoch-tegaki3-r8data-202604.onnx"
+        )
+        args.rec_weights = str(
+            model_dir / "parseq-ndl-24x768-100-tiny-153epoch-tegaki3-r8data-202604.onnx"
+        )
+    else:
+        model_download.resolve_model_paths(args, model_dir)
+    return args
 
 
 class DeimWorker:

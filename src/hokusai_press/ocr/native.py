@@ -122,28 +122,45 @@ class _RecordingDetector:
         return getattr(self._detector, name)
 
 
-def _ndl_args(base_dir: Path, device: str) -> argparse.Namespace:
+def _ndl_args(
+    base_dir: Path,
+    device: str,
+    *,
+    enable_tcy: bool = True,
+) -> argparse.Namespace:
     model_dir = base_dir / "model"
     config_dir = base_dir / "config"
-    return argparse.Namespace(
-        det_weights=str(model_dir / "deim-s-1024x1024.onnx"),
+    args = argparse.Namespace(
+        det_weights=None,
         det_classes=str(config_dir / "ndl.yaml"),
         det_score_threshold=0.2,
         det_conf_threshold=0.25,
         det_iou_threshold=0.2,
-        rec_weights30=str(
-            model_dir / "parseq-ndl-24x256-30-tiny-189epoch-tegaki3-r8data-202604.onnx"
-        ),
-        rec_weights50=str(
-            model_dir / "parseq-ndl-24x384-50-tiny-300epoch-tegaki3-r8data-202604.onnx"
-        ),
-        rec_weights=str(
-            model_dir / "parseq-ndl-24x768-100-tiny-153epoch-tegaki3-r8data-202604.onnx"
-        ),
+        det_overlap_threshold=0.9,
+        rec_weights30=None,
+        rec_weights50=None,
+        rec_weights=None,
         rec_classes=str(config_dir / "NDLmoji.yaml"),
         device="cuda" if device == "cuda" else "cpu",
-        enable_tcy=False,
+        enable_tcy=enable_tcy,
     )
+    try:
+        import model_download
+    except ImportError:
+        # Legacy ndlocr-lite v1.x bundled model filenames.
+        args.det_weights = str(model_dir / "deim-s-1024x1024.onnx")
+        args.rec_weights30 = str(
+            model_dir / "parseq-ndl-24x256-30-tiny-189epoch-tegaki3-r8data-202604.onnx"
+        )
+        args.rec_weights50 = str(
+            model_dir / "parseq-ndl-24x384-50-tiny-300epoch-tegaki3-r8data-202604.onnx"
+        )
+        args.rec_weights = str(
+            model_dir / "parseq-ndl-24x768-100-tiny-153epoch-tegaki3-r8data-202604.onnx"
+        )
+    else:
+        model_download.resolve_model_paths(args, model_dir)
+    return args
 
 
 def _detections_to_layout_boxes(detections: list[dict[str, Any]]) -> list[LayoutBox]:
@@ -168,7 +185,7 @@ def _detections_to_layout_boxes(detections: list[dict[str, Any]]) -> list[Layout
 class NdlocrLiteEngine:
     """Official NDL-OCR Lite DEIMv2 detector plus PARSeq cascade."""
 
-    def __init__(self, device: str = "auto"):
+    def __init__(self, device: str = "auto", enable_tcy: bool = True):
         try:
             ndl = importlib.import_module("ocr")
         except ImportError as exc:
@@ -178,7 +195,11 @@ class NdlocrLiteEngine:
         if not hasattr(ndl, "_run_ocr_on_image_array"):
             raise ImportError("the installed 'ocr' module is not NDL-OCR Lite")
 
-        args = _ndl_args(Path(ndl.__file__).resolve().parent, device)
+        args = _ndl_args(
+            Path(ndl.__file__).resolve().parent,
+            device,
+            enable_tcy=enable_tcy,
+        )
         detector = ndl.get_detector(args)
         self._detector = _RecordingDetector(detector)
         self._recognizer30 = ndl.get_recognizer(args, args.rec_weights30)
