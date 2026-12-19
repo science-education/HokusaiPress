@@ -415,7 +415,8 @@ def measure_residual_skew_independent(
     hough_angs: list[float] = []
     hough_weights: list[float] = []
     if lines is not None:
-        for x1, y1, x2, y2 in lines[:, 0]:
+        # OpenCV 4 returns (N, 1, 4); OpenCV 5 returns (N, 4).
+        for x1, y1, x2, y2 in lines.reshape(-1, 4):
             dx, dy = float(x2 - x1), float(y2 - y1)
             length = float(np.hypot(dx, dy))
             if length < min_len:

@@ -11,9 +11,8 @@ requires-python = ">=3.11"
 license = { text = "GPL-3.0-or-later" }
 dependencies = [
     "numpy",
-    # OpenCV 5 changed HoughLinesP output shape and putText depth handling;
-    # duplex.py and the tests assume the 4.x behaviour.
-    "opencv-python>=4,<5",
+    # duplex.py handles both HoughLinesP output shapes (4.x (N,1,4), 5.x (N,4)).
+    "opencv-python>=4,<6",
     # source.py uses PdfImage.get_pos(), which pypdfium2 5.x removed.
     "pypdfium2>=4,<5",
     "pikepdf",
