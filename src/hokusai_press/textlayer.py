@@ -79,6 +79,9 @@ def _register(path: str):
     return _REGISTERED[path]
 
 
+_CACHE_MISS = object()
+
+
 class Fonts:
     """Picks, per character, a registered font that maps it."""
 
@@ -89,20 +92,20 @@ class Fonts:
             primary = discover_font(None)
         self._pending = [primary] + list(
             FALLBACK_FONT_PATHS if fallbacks is None else fallbacks)
-        self._names: list = []
+        self._names: list[str] = []
+        self._loaded: list[tuple[str, dict]] = []
+        self._cache: dict[str, str | None] = {}
         self.missing = Counter()
 
-    @staticmethod
-    def _maps(name: str, ch: str) -> bool:
+    def _load_next(self) -> bool:
         from reportlab.pdfbase import pdfmetrics
 
-        return ord(ch) in pdfmetrics.getFont(name).face.charToGlyph
-
-    def _load_next(self) -> bool:
         while self._pending:
             name = _register(self._pending.pop(0))
             if name and name not in self._names:
                 self._names.append(name)
+                cmap = pdfmetrics.getFont(name).face.charToGlyph
+                self._loaded.append((name, cmap))
                 return True
         return False
 
@@ -114,13 +117,23 @@ class Fonts:
         return self._names[0]
 
     def font_for(self, ch: str):
+        cached = self._cache.get(ch, _CACHE_MISS)
+        if cached is not _CACHE_MISS:
+            if cached is None:
+                self.missing[ch] += 1
+            return cached
         self.primary()
-        for name in self._names:
-            if self._maps(name, ch):
+        cp = ord(ch)
+        for name, cmap in self._loaded:
+            if cp in cmap:
+                self._cache[ch] = name
                 return name
         while self._load_next():
-            if self._maps(self._names[-1], ch):
-                return self._names[-1]
+            name, cmap = self._loaded[-1]
+            if cp in cmap:
+                self._cache[ch] = name
+                return name
+        self._cache[ch] = None
         self.missing[ch] += 1
         return None
 
@@ -169,18 +182,28 @@ def draw_lines(c, fonts: Fonts, lines, page_h: float, sx: float = 1.0,
             # text selection follows the column
             slot = bh / n
             size = max(1.0, min(bw, slot))
+            t = None
+            cur_font = None
             for j, ch in enumerate(text):
                 name = fonts.font_for(ch)
                 if name is None:
                     continue  # keep the slot so later characters stay in place
-                cy = top - slot * (j + 0.5)
-                c.saveState()
-                c.translate(left + (bw - size) / 2.0, cy + size / 2.0)
-                c.rotate(-90)
-                t = c.beginText(0, 0)
-                t.setTextRenderMode(3)
-                t.setFont(name, size)
+                if t is None:
+                    # Emit one transform + BT/ET block per column; in the
+                    # rotate(-90) frame, local x advances straight down the page.
+                    cy0 = top - slot * 0.5
+                    c.saveState()
+                    c.translate(left + (bw - size) / 2.0, cy0 + size / 2.0)
+                    c.rotate(-90)
+                    t = c.beginText(j * slot, 0)
+                    t.setTextRenderMode(3)
+                else:
+                    t.setTextOrigin(j * slot, 0)
+                if name != cur_font:
+                    t.setFont(name, size)
+                    cur_font = name
                 t.textOut(ch)
+            if t is not None:
                 c.drawText(t)
                 c.restoreState()
         else:
@@ -234,15 +257,16 @@ def draw_text_pages(pages, font_path: str | None = None) -> bytes:
 def _strip_stream(pdf, owner) -> bool:
     import pikepdf
 
+    op_bt = pikepdf.Operator("BT")
+    op_et = pikepdf.Operator("ET")
     ops = pikepdf.parse_content_stream(owner)
     kept, depth, changed = [], 0, False
     for operands, op in ops:
-        name = str(op)
-        if name == "BT":
+        if op == op_bt:
             depth += 1
             changed = True
             continue
-        if name == "ET":
+        if op == op_et:
             depth = max(0, depth - 1)
             continue
         if depth == 0:
@@ -363,7 +387,8 @@ def overlay_text(src: str, pages: list, dst: str, strip_existing: bool = True,
         c.save()
         if fonts is not None:
             fonts.warn_missing()
-        with pikepdf.open(BytesIO(buf.getvalue())) as text_pdf:
+        buf.seek(0)
+        with pikepdf.open(buf) as text_pdf:
             for page, tpage, ocr in zip(pdf.pages, text_pdf.pages, pages):
                 if ocr is None or not ocr[2]:
                     continue
@@ -376,32 +401,42 @@ def retain_text_objects(pdf, page) -> None:
     """Keep the original text operators and their coordinate systems on a page."""
     import pikepdf
 
+    op_do = pikepdf.Operator("Do")
+    op_bt = pikepdf.Operator("BT")
+    op_tr = pikepdf.Operator("Tr")
+    op_h = pikepdf.Operator("h")
+    op_n = pikepdf.Operator("n")
+    drop_ops = frozenset((pikepdf.Operator("INLINE IMAGE"), pikepdf.Operator("sh")))
+    paint_ops = frozenset(
+        pikepdf.Operator(s) for s in ("S", "s", "f", "F", "f*", "B", "B*", "b", "b*")
+    )
+    close_paint_ops = frozenset(pikepdf.Operator(s) for s in ("s", "b", "b*"))
+
     seen = set()
 
     def filter_stream(owner, resources):
         forms = resources.get("/XObject", {}) if resources is not None else {}
         kept = []
         for operands, op in pikepdf.parse_content_stream(owner):
-            name = str(op)
-            if name == "Do":
+            if op == op_do:
                 xo = forms.get(str(operands[0]))
                 if xo is None or xo.get("/Subtype") != pikepdf.Name.Form:
                     continue
                 if xo.objgen not in seen:
                     seen.add(xo.objgen)
                     filter_stream(xo, xo.get("/Resources", resources))
-            elif name in ("INLINE IMAGE", "sh"):
+            elif op in drop_ops:
                 continue
-            elif name in ("S", "s", "f", "F", "f*", "B", "B*", "b", "b*"):
-                if name in ("s", "b", "b*"):
-                    kept.append(([], pikepdf.Operator("h")))
-                kept.append(([], pikepdf.Operator("n")))
+            elif op in paint_ops:
+                if op in close_paint_ops:
+                    kept.append(([], op_h))
+                kept.append(([], op_n))
                 continue
-            elif name == "BT":
+            elif op == op_bt:
                 kept.append((operands, op))
-                kept.append(([3], pikepdf.Operator("Tr")))
+                kept.append(([3], op_tr))
                 continue
-            elif name == "Tr":
+            elif op == op_tr:
                 continue
             kept.append((operands, op))
         data = pikepdf.unparse_content_stream(kept)

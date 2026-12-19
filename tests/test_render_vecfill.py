@@ -18,7 +18,7 @@ from hokusai_press.model import (
     SourceRef,
 )
 from hokusai_press.mrc import MrcPageBuilder
-from hokusai_press.render import build_pdf, render_page_image, _set_physical_page_size
+from hokusai_press.render import build_pdf, render_page_image, _scale_page_to_dpi, _set_physical_page_size
 
 
 def _params(regions):
@@ -60,8 +60,12 @@ def _old_render_pdf(img, params, out_path):
         jpeg_quality=settings.jpeg_quality,
     )
     builder.add_page(out_bgr, lines, photo_boxes, mode)
-    builder.save(str(out_path))
-    _set_physical_page_size(str(out_path), settings.target_dpi)
+    builder.save(
+        str(out_path),
+        postprocess=lambda pdf: [
+            _scale_page_to_dpi(pdf, page, settings.target_dpi) for page in pdf.pages
+        ],
+    )
 
 
 def _optimized_pdf(img, params, out_path):

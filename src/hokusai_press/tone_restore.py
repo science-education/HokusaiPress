@@ -168,11 +168,32 @@ def has_significant_color(bgr: np.ndarray, mask: np.ndarray | None = None) -> bo
     if bgr.ndim != 3 or bgr.shape[2] < 3:
         return False
     if mask is not None:
-        if not np.any(mask):
+        row_any = np.flatnonzero(mask.any(axis=1))
+        if row_any.size == 0:
             return False
-        pts = bgr[mask]
+        col_any = np.flatnonzero(mask.any(axis=0))
+        r0, r1 = int(row_any[0]), int(row_any[-1]) + 1
+        c0, c1 = int(col_any[0]), int(col_any[-1]) + 1
+        bgr_sub = bgr[r0:r1, c0:c1]
+        mask_sub = mask[r0:r1, c0:c1]
+        n_px = bgr_sub.shape[0] * bgr_sub.shape[1]
+        if n_px > 200_000:
+            step = max(2, int(np.ceil(np.sqrt(n_px / 200_000))))
+            bgr_ds = bgr_sub[::step, ::step]
+            mask_ds = mask_sub[::step, ::step]
+            if np.any(mask_ds):
+                pts = bgr_ds[mask_ds]
+            else:
+                pts = bgr_sub[mask_sub]
+        else:
+            pts = bgr_sub[mask_sub]
     else:
-        pts = bgr.reshape(-1, bgr.shape[2])
+        n_px = bgr.shape[0] * bgr.shape[1]
+        if n_px > 200_000:
+            step = max(2, int(np.ceil(np.sqrt(n_px / 200_000))))
+            pts = bgr[::step, ::step].reshape(-1, bgr.shape[2])
+        else:
+            pts = bgr.reshape(-1, bgr.shape[2])
     if pts.shape[0] > 200_000:
         step = max(1, pts.shape[0] // 200_000)
         pts = pts[::step]
@@ -260,12 +281,50 @@ def extract_body_lines(
     return [(tuple(int(round(c)) for c in b), v) for b, v in candidates if _corroborated(b, v)]
 
 
+def _build_photo_mask_small(
+    full_shape: tuple[int, int],
+    small_shape: tuple[int, int],
+    photo_boxes: list[tuple] | None,
+) -> np.ndarray | None:
+    """Build a boolean mask of valid photo overlay boxes directly in analysis space."""
+    if not photo_boxes:
+        return None
+    fh, fw = full_shape
+    sh, sw = small_shape
+    sx = sw / float(fw)
+    sy = sh / float(fh)
+    mask = np.zeros((sh, sw), dtype=bool)
+    has_any = False
+    for box in photo_boxes:
+        x0, y0, x1, y1 = box[:4]
+        x0f, y0f = max(0, int(x0)), max(0, int(y0))
+        x1f, y1f = min(fw, int(x1)), min(fh, int(y1))
+        if x1f - x0f < 4 or y1f - y0f < 4:
+            continue
+        if sw == fw and sh == fh:
+            x0s, y0s, x1s, y1s = x0f, y0f, x1f, y1f
+        else:
+            x0s = max(0, min(sw, int(round(x0f * sx))))
+            y0s = max(0, min(sh, int(round(y0f * sy))))
+            x1s = max(0, min(sw, int(round(x1f * sx))))
+            y1s = max(0, min(sh, int(round(y1f * sy))))
+        if x1s > x0s and y1s > y0s:
+            mask[y0s:y1s, x0s:x1s] = True
+            has_any = True
+    return mask if has_any else None
+
+
 def _find_tone_candidates(
     original_gray: np.ndarray,
     current_gray: np.ndarray,
     body: list[tuple[tuple[int, int, int, int], bool]],
     original_bgr: np.ndarray | None = None,
-) -> tuple[np.ndarray, list[tuple[int, int, int, int, int, int, int, int]], np.ndarray]:
+) -> tuple[
+    np.ndarray,
+    list[tuple[int, int, int, int, int, int, int, int]],
+    np.ndarray,
+    tuple[np.ndarray, np.ndarray],
+]:
     """Detect connected diagram components where continuous tone was lost."""
     height, width = original_gray.shape
     page_area = height * width
@@ -483,9 +542,9 @@ def _find_tone_candidates(
             for _, _, w, h, area, stable, chg, _ in rows
         )
         if not has_strong_anchor:
-            return np.zeros_like(chosen), [], loss
+            return np.zeros_like(chosen), [], loss, (labels, stats)
 
-    return chosen, rows, loss
+    return chosen, rows, loss, (labels, stats)
 
 
 # A text line whose ink is mostly restored is restored whole: the small strokes
@@ -502,19 +561,25 @@ def _complete_text_lines(
     lines: list[dict],
     scale_x: float,
     scale_y: float,
+    core_cc: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> np.ndarray:
     """Add the unrestored ink of OCR lines whose ink is mostly restored already."""
     if not lines or not mask.any():
         return mask
     h, w = source_gray.shape
-    paper = float(np.percentile(source_gray, _PAPER_PERCENTILE))
-    core = cv2.GaussianBlur(source_gray.astype(np.float32), (3, 3), 0.65) < (paper - _CORE_PAPER_MARGIN)
-    core8 = cv2.morphologyEx(core.astype(np.uint8), cv2.MORPH_CLOSE, _ellipse(1))
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(core8)
+    if core_cc is not None:
+        labels, stats = core_cc
+        count = int(stats.shape[0])
+    else:
+        paper = float(np.percentile(source_gray, _PAPER_PERCENTILE))
+        core = cv2.GaussianBlur(source_gray.astype(np.float32), (3, 3), 0.65) < (paper - _CORE_PAPER_MARGIN)
+        core8 = cv2.morphologyEx(core.astype(np.uint8), cv2.MORPH_CLOSE, _ellipse(1))
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(core8)
     if count <= 1:
         return mask
     chosen_px = np.bincount(labels[mask > 0], minlength=count)
-    out = mask.copy()
+    add_label = np.zeros(count, dtype=bool)
+    sx, sy, sw, sh, area = (stats[1:, k] for k in range(5))
     for ln in lines:
         box = ln.get("box")
         if not box:
@@ -524,7 +589,6 @@ def _complete_text_lines(
         x0, y0, x1, y1 = max(0, x0 - pad), max(0, y0 - pad), min(w, x1 + pad), min(h, y1 + pad)
         if x1 - x0 < 2 or y1 - y0 < 2:
             continue
-        sx, sy, sw, sh, area = (stats[1:, k] for k in range(5))
         ix = np.clip(np.minimum(sx + sw, x1) - np.maximum(sx, x0), 0, None)
         iy = np.clip(np.minimum(sy + sh, y1) - np.maximum(sy, y0), 0, None)
         inside = ix * iy >= _LINE_INSIDE_FRAC * sw * sh
@@ -537,8 +601,12 @@ def _complete_text_lines(
             continue
         missing = ids[chosen_px[ids] == 0]
         if missing.size:
-            out[np.isin(labels, missing)] = 1
-    return out
+            add_label[missing] = True
+    if add_label.any():
+        out = mask.copy()
+        out[add_label[labels]] = 1
+        return out
+    return mask
 
 
 def _grow_diagrams(
@@ -555,6 +623,8 @@ def _grow_diagrams(
     rectangles = [(x, y, x + ww, y + hh) for x, y, ww, hh, *_ in zones]
     regions: list[tuple[int, int, int, int]] = []
     pending = list(rectangles)
+    paper: float | None = None
+    dark: np.ndarray | None = None
 
     while pending:
         group = [pending.pop(0)]
@@ -629,8 +699,14 @@ def _grow_diagrams(
         if any(_box_overlap_area(proposed, b) > _GROW_BODY_OVERLAP_FRAC * (b[2] - b[0]) * (b[3] - b[1]) for b, _ in body):
             continue
 
-        paper = float(np.percentile(source_gray[round(h * 0.08):round(h * 0.92), round(w * 0.08):round(w * 0.92)], _PAPER_PERCENTILE))
-        dark = source_gray < (paper - _INK_PAPER_MARGIN)
+        if dark is None:
+            paper = float(
+                np.percentile(
+                    source_gray[round(h * 0.08):round(h * 0.92), round(w * 0.08):round(w * 0.92)],
+                    _PAPER_PERCENTILE,
+                )
+            )
+            dark = source_gray < (paper - _INK_PAPER_MARGIN)
         pr = dark[lower:upper, xlow:xhigh].sum(axis=1)
         ink = np.flatnonzero(pr >= max(2, round(_INK_DENSITY_FRAC * (xhigh - xlow))))
         if not len(ink):
@@ -729,33 +805,30 @@ def detect_tone_restore(
     if aw < 150 or ah < 150:
         return ToneRestoreResult(reason="too_small")
 
-    photo_mask_full = _build_photo_mask((h, w), photo_boxes)
-    if photo_mask_full is not None and (aw != w or ah != h):
-        photo_mask_small: np.ndarray | None = (
-            cv2.resize(photo_mask_full.astype(np.uint8), (aw, ah), interpolation=cv2.INTER_NEAREST) > 0
-        )
-    else:
-        photo_mask_small = photo_mask_full
+    photo_mask_small = _build_photo_mask_small((h, w), (ah, aw), photo_boxes)
 
-    src_gray_full = cv2.cvtColor(out_bgr, cv2.COLOR_BGR2GRAY) if out_bgr.ndim == 3 else out_bgr
-    cur_gray_full = cv2.cvtColor(current_bgr, cv2.COLOR_BGR2GRAY) if current_bgr.ndim == 3 else current_bgr
-
+    # Downsample BEFORE BGR2GRAY to avoid converting full-resolution buffers.
     if aw != w or ah != h:
-        src_gray = cv2.resize(src_gray_full, (aw, ah), interpolation=cv2.INTER_AREA)
-        cur_gray = cv2.resize(cur_gray_full, (aw, ah), interpolation=cv2.INTER_AREA)
-        src_bgr = cv2.resize(out_bgr, (aw, ah), interpolation=cv2.INTER_AREA) if out_bgr.ndim == 3 else None
+        if out_bgr.ndim == 3:
+            src_bgr: np.ndarray | None = cv2.resize(out_bgr, (aw, ah), interpolation=cv2.INTER_AREA)
+            src_gray = cv2.cvtColor(src_bgr, cv2.COLOR_BGR2GRAY)
+        else:
+            src_bgr = None
+            src_gray = cv2.resize(out_bgr, (aw, ah), interpolation=cv2.INTER_AREA)
+        cur_small = cv2.resize(current_bgr, (aw, ah), interpolation=cv2.INTER_AREA)
+        cur_gray = cv2.cvtColor(cur_small, cv2.COLOR_BGR2GRAY) if cur_small.ndim == 3 else cur_small
     else:
-        src_gray = src_gray_full
-        cur_gray = cur_gray_full
         src_bgr = out_bgr if out_bgr.ndim == 3 else None
+        src_gray = cv2.cvtColor(out_bgr, cv2.COLOR_BGR2GRAY) if out_bgr.ndim == 3 else out_bgr
+        cur_gray = cv2.cvtColor(current_bgr, cv2.COLOR_BGR2GRAY) if current_bgr.ndim == 3 else current_bgr
 
     body = extract_body_lines(lines, aw / float(w), ah / float(h), aw, ah)
-    mask, zones, loss = _find_tone_candidates(src_gray, cur_gray, body, original_bgr=src_bgr)
+    mask, zones, loss, core_cc = _find_tone_candidates(src_gray, cur_gray, body, original_bgr=src_bgr)
     if not zones:
         return ToneRestoreResult(loss_before=int(loss.sum()), loss_after=int(loss.sum()), reason="no_candidates")
 
     mask, expanded = _grow_diagrams(mask, zones, src_gray, body)
-    mask = _complete_text_lines(mask, src_gray, lines, aw / float(w), ah / float(h))
+    mask = _complete_text_lines(mask, src_gray, lines, aw / float(w), ah / float(h), core_cc=core_cc)
     alpha_small = _build_soft_alpha(mask)
     if photo_mask_small is not None:
         loss[photo_mask_small] = False
@@ -779,37 +852,29 @@ def detect_tone_restore(
     else:
         alpha_full = alpha_small
     alpha_full = np.clip(alpha_full, 0.0, 1.0).astype(np.float32)
-    if photo_mask_full is not None:
-        alpha_full[photo_mask_full] = 0.0
+    if photo_boxes:
+        for box in photo_boxes:
+            x0, y0, x1, y1 = box[:4]
+            x0i, y0i = max(0, int(x0)), max(0, int(y0))
+            x1i, y1i = min(w, int(x1)), min(h, int(y1))
+            if x1i - x0i < 4 or y1i - y0i < 4:
+                continue
+            alpha_full[y0i:y1i, x0i:x1i] = 0.0
     alpha_full[alpha_full < (1.0 / 255.0)] = 0.0
 
     if not np.any(alpha_full > 0):
         return ToneRestoreResult(reason="empty_alpha")
 
-    # Machine verification at full resolution: outside the active mask, the
-    # composited output must be pixel-identical to current_bgr.
-    active = alpha_full > 0
-    cand_bgr = out_bgr.copy()
-    if cand_bgr.ndim == 2:
-        cand_bgr = cv2.cvtColor(cand_bgr, cv2.COLOR_GRAY2BGR)
     # Restore in color only when the restored region itself has significant chroma;
     # otherwise keep grayscale so neutral pages remain byte-identical.
-    is_color = has_significant_color(cand_bgr, active)
-    if not is_color:
-        g = cv2.cvtColor(cand_bgr, cv2.COLOR_BGR2GRAY)
-        cand_bgr = cv2.cvtColor(g, cv2.COLOR_GRAY2BGR)
-    a3 = alpha_full[..., None]
-    verified_bgr = np.rint(
-        current_bgr.astype(np.float32) * (1.0 - a3) + cand_bgr.astype(np.float32) * a3
-    ).astype(np.uint8)
-    outside_diff = int(np.any(verified_bgr != current_bgr, axis=-1)[~active].sum())
-    if outside_diff != 0:
-        return ToneRestoreResult(
-            loss_before=loss_before,
-            loss_after=loss_after,
-            adopted=False,
-            reason=f"outside_diff_{outside_diff}",
-        )
+    # Use the already-downsampled 144 DPI src_bgr (excluding photo boxes).
+    if src_bgr is not None:
+        color_mask = alpha_small >= (1.0 / 255.0)
+        if photo_mask_small is not None:
+            color_mask = color_mask & ~photo_mask_small
+        is_color = has_significant_color(src_bgr, color_mask)
+    else:
+        is_color = False
 
     return ToneRestoreResult(
         alpha_mask=alpha_full,

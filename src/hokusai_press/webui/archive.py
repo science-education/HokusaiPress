@@ -1,13 +1,15 @@
 """Japanese archive review screens and their JSON endpoints."""
 
 import hashlib
+import inspect
 import json
+from collections import OrderedDict
 from dataclasses import replace
 from functools import lru_cache
 from html import escape
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
 from urllib.parse import quote, urlencode
 
 from fastapi import HTTPException
@@ -256,6 +258,31 @@ def page_link(doc_id, number):
 def register_archive(app, store, library, ocr_dir, out_dir):
     archive = Archive(store, library, ocr_dir, out_dir)
     render_slots = BoundedSemaphore(2)
+    feedback_has_fields = "fields" in inspect.signature(store.feedback).parameters
+    preview_lock = Lock()
+    preview_cache: OrderedDict[tuple, bytes] = OrderedDict()
+    preview_cache_max = 32
+    saved_cache: OrderedDict[tuple[str, int, str], bytes] = OrderedDict()
+    saved_cache_max = 32
+
+    def _lru_get(cache, key):
+        with preview_lock:
+            value = cache.get(key)
+            if value is not None:
+                cache.move_to_end(key)
+            return value
+
+    def _lru_put(cache, key, value, maxsize):
+        with preview_lock:
+            cache[key] = value
+            cache.move_to_end(key)
+            while len(cache) > maxsize:
+                cache.popitem(last=False)
+
+    def _params_digest(params) -> str:
+        return hashlib.sha256(
+            json.dumps(_page_to_dict(params), sort_keys=True).encode()
+        ).hexdigest()[:24]
 
     def find(doc_id, number):
         try:
@@ -278,7 +305,9 @@ def register_archive(app, store, library, ocr_dir, out_dir):
             f'<option value="{key}" {"selected" if key == status else ""}>{label}</option>'
             for key, label in [("", "すべて"), *list(STATES.items())[:3]])
         reports = {}
-        for event in store.feedback(doc or None):
+        events = (store.feedback(doc or None, fields=("report",))
+                  if feedback_has_fields else store.feedback(doc or None))
+        for event in events:
             if event["field"] == "report":
                 reports.setdefault((event["doc_id"], event["page_index"]), []).append(
                     json.loads(event["new_value"]))
@@ -336,16 +365,26 @@ def register_archive(app, store, library, ocr_dir, out_dir):
 """, INDEX_JS)
 
     def neighbors(row, number, numbers, slots=1):
-        return [(other, item) for step in range(-2 * slots, 2 * slots + 1, 2)
-                if step and (other := number + step) >= 1
-                and (item := neighbor(row, other, numbers)) is not None]
-
-    def neighbor(row, number, numbers):
-        try:
-            index = numbers.to_index(number)
-        except ValueError:
-            return None
-        return store.get_page(row.doc_id, index)
+        targets = []
+        for step in range(-2 * slots, 2 * slots + 1, 2):
+            if not step or (other := number + step) < 1:
+                continue
+            try:
+                index = numbers.to_index(other)
+            except ValueError:
+                continue
+            targets.append((other, index))
+        if not targets:
+            return []
+        if hasattr(store, "get_pages"):
+            pages = store.get_pages(row.doc_id, [idx for _, idx in targets])
+            return [(other, pages[idx]) for other, idx in targets if idx in pages]
+        result = []
+        for other, idx in targets:
+            item = store.get_page(row.doc_id, idx)
+            if item is not None:
+                result.append((other, item))
+        return result
 
     @app.get("/review/{doc_id}/{number}", response_class=HTMLResponse)
     def view(doc_id: str, number: int):
@@ -405,14 +444,20 @@ def register_archive(app, store, library, ocr_dir, out_dir):
         from ..preview import _deskew
 
         row = find(doc_id, number)
+        cache_control = "no-store"
         if kind == "original":
             image = _deskew(archive.original(row.params), row.params.deskew.angle_deg)
             png = output_png(image)
+            cache_control = "private, max-age=60"
         elif kind == "saved":
-            with render_slots, TemporaryDirectory(dir=_scratch()) as temp:
-                path = Path(temp) / "saved.pdf"
-                archive.build_pages(doc_id, [row.params], path)
-                png = output_png(pdf_raster(path, 0), placement(row.params))
+            saved_key = (doc_id, number, _params_digest(row.params))
+            png = _lru_get(saved_cache, saved_key)
+            if png is None:
+                with render_slots, TemporaryDirectory(dir=_scratch()) as temp:
+                    path = Path(temp) / "saved.pdf"
+                    archive.build_pages(doc_id, [row.params], path)
+                    png = output_png(pdf_raster(path, 0), placement(row.params))
+                _lru_put(saved_cache, saved_key, png, saved_cache_max)
         else:
             if kind.startswith("neighbor-") and kind[9:].isdigit():
                 row = find(doc_id, int(kind[9:]))
@@ -429,7 +474,7 @@ def register_archive(app, store, library, ocr_dir, out_dir):
                 if before:
                     params = _decode_page(before)
             png = output_png(archive.published(row), placement(params))
-        return Response(png, media_type="image/png", headers={"Cache-Control": "no-store"})
+        return Response(png, media_type="image/png", headers={"Cache-Control": cache_control})
 
     def _scratch():
         directory = archive.out_dir.parent
@@ -511,19 +556,32 @@ def register_archive(app, store, library, ocr_dir, out_dir):
                 raise ValueError
         except ValueError as error:
             raise HTTPException(400, "図版領域を指定し直してください。") from error
-        _, candidate, _ = choose(doc_id, number, rev, key, bounds)
-        with render_slots, TemporaryDirectory(dir=_scratch()) as temp:
-            path = Path(temp) / "preview.pdf"
-            archive.build_pages(doc_id, [candidate.params], path)
-            png = output_png(pdf_raster(path, 0), placement(candidate.params))
-        return Response(png, media_type="image/png", headers={"Cache-Control": "no-store"})
+        cache_key = (doc_id, number, rev, key, bounds)
+        png = _lru_get(preview_cache, cache_key)
+        if png is None:
+            _, candidate, _ = choose(doc_id, number, rev, key, bounds)
+            with render_slots, TemporaryDirectory(dir=_scratch()) as temp:
+                path = Path(temp) / "preview.pdf"
+                archive.build_pages(doc_id, [candidate.params], path)
+                png = output_png(pdf_raster(path, 0), placement(candidate.params))
+            _lru_put(preview_cache, cache_key, png, preview_cache_max)
+        return Response(png, media_type="image/png",
+                        headers={"Cache-Control": "private, max-age=300"})
 
     @app.post("/api/archive/{doc_id}/{number}/save")
     def save(doc_id: str, number: int, body: SaveBody):
         row, candidate, rank = choose(doc_id, number, body.revision, body.candidate, body.box)
         params = replace(candidate.params, review_status=ReviewStatus.CORRECTED)
-        with render_slots, TemporaryDirectory(dir=_scratch()) as temp:
-            archive.build_pages(doc_id, [params], Path(temp) / "saved.pdf")
+        # Reuse the already-rendered preview PNG when available (review_status
+        # does not affect PDF rendering); otherwise render once and cache it so
+        # the post-save reload's saved.png does not rebuild the PDF.
+        preview_key = (doc_id, number, body.revision, body.candidate, body.box)
+        saved_png = _lru_get(preview_cache, preview_key)
+        if saved_png is None:
+            with render_slots, TemporaryDirectory(dir=_scratch()) as temp:
+                path = Path(temp) / "saved.pdf"
+                archive.build_pages(doc_id, [params], path)
+                saved_png = output_png(pdf_raster(path, 0), placement(params))
         result = {"id": candidate.id, "rank": rank, "pdf_page": number,
                   "detail": candidate.detail, "before": _page_to_dict(row.params),
                   "after": _page_to_dict(params)}
@@ -531,6 +589,7 @@ def register_archive(app, store, library, ocr_dir, out_dir):
             store.record_feedback([(row, params, "candidate", result, page_features(row.params))])
         except ValueError as error:
             raise HTTPException(409, str(error)) from error
+        _lru_put(saved_cache, (doc_id, number, _params_digest(params)), saved_png, saved_cache_max)
         return {"status": "corrected"}
 
     @app.post("/api/archive/{doc_id}/{number}/approve")

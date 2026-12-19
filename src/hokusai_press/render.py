@@ -234,6 +234,9 @@ def _warp_page(img: np.ndarray, M: np.ndarray, out_size: tuple[int, int]) -> np.
         return cv2.warpAffine(img, M, out_size, flags=cv2.INTER_LINEAR,
                               borderValue=(255, 255, 255))
     k = max(1, int(round(1.0 / scale)))
+    if k <= 1:
+        return cv2.warpAffine(img, M, out_size, flags=cv2.INTER_LINEAR,
+                              borderValue=(255, 255, 255))
     ow, oh = out_size
     # big pixel f covers output pixel o = floor(f / k): f = k*o + (k-1)/2 at centres
     T = np.array([[k, 0.0, (k - 1) / 2], [0.0, k, (k - 1) / 2], [0.0, 0.0, 1.0]])
@@ -287,14 +290,16 @@ def render_page_image(
     keep_page = settings.margin_mode == "none" or not stages.normalize_margins
     tinted = bool(params.margin and getattr(params.margin, "tinted", False))
     raw = original_bgr
+    region_cleaned = False
     if params.source.spread_side and stages.remove_shadows and settings.margin_mode != "none":
         # Analysis uses this pass even on tinted paper. Apply it to the saved
         # crop here so run and rebuild start with the same pixels.
         original_bgr = remove_region_shadows(original_bgr, params.regions)
+        region_cleaned = True
     if settings.margin_mode == "none" or not stages.remove_shadows or tinted:
         clean = original_bgr          # no shadow removal: the page as scanned
     else:
-        clean = remove_region_shadows(original_bgr, params.regions)
+        clean = original_bgr if region_cleaned else remove_region_shadows(original_bgr, params.regions)
         margin = params.margin
         protected = None
         if margin and margin.nombre_box and margin.nombre_source in ("folio", "ocr", "manual"):
@@ -593,8 +598,25 @@ def _paper_p80(gray: np.ndarray) -> float:
     """80th percentile of the page's own pixels, without the pure white the
     renderer paints (margin fill, whitened shadows). A page that is mostly that
     white keeps the plain percentile."""
-    own = gray[gray < 255]
-    return float(np.percentile(own if own.size >= gray.size // 2 else gray, 80))
+    hist = np.bincount(gray.ravel(), minlength=256)
+    n_own = gray.size - int(hist[255])
+    if n_own >= gray.size // 2:
+        hist_use = hist[:255]
+        n = n_own
+    else:
+        hist_use = hist
+        n = gray.size
+    if n == 0:
+        return 255.0
+    cdf = np.cumsum(hist_use)
+    pos = 0.8 * (n - 1)
+    lo = int(np.floor(pos))
+    hi = int(np.ceil(pos))
+    v_lo = int(np.searchsorted(cdf, lo + 1))
+    if lo == hi:
+        return float(v_lo)
+    v_hi = int(np.searchsorted(cdf, hi + 1))
+    return v_lo + (v_hi - v_lo) * (pos - lo)
 
 
 def _cut_soft_boxes(bw: np.ndarray, gray: np.ndarray, thr: int,
@@ -664,13 +686,17 @@ def _compose_bilevel_canvas(
     tint_zones: list,
     tone_alpha: np.ndarray | None = None,
     soft_boxes: "list[tuple[int, int, int, int]] | None" = None,
+    precomputed_binary: np.ndarray | None = None,
 ) -> np.ndarray:
     """Composite bilevel base + photo overlays + vector fills + tone restore."""
     from .mrc import _despeckle_bilevel, _is_grayish, apply_vector_fills_to_bilevel
 
     h, w = out_bgr.shape[:2]
-    binary = binarize_bw(out_bgr, settings.ink_valley, params.review_binarize,
-                         soft_edge=settings.soft_edge_ink, soft_boxes=soft_boxes)
+    if precomputed_binary is not None:
+        binary = precomputed_binary.copy()
+    else:
+        binary = binarize_bw(out_bgr, settings.ink_valley, params.review_binarize,
+                             soft_edge=settings.soft_edge_ink, soft_boxes=soft_boxes)
     valid_photos = []
     for (x0, y0, x1, y1, tone) in photo_boxes:
         x0i, y0i = max(0, int(x0)), max(0, int(y0))
@@ -745,16 +771,30 @@ def _prepare_bilevel_layers(
     lines: list[dict],
     photo_boxes: list[tuple],
     original_shape: tuple[int, int],
-) -> tuple[list[dict], list, np.ndarray | None, np.ndarray, object]:
+    *,
+    need_final_canvas: bool = True,
+    precomputed_binary: np.ndarray | None = None,
+) -> tuple[list[dict], list, np.ndarray | None, np.ndarray | None, object]:
     """Compute vecfills, tint_zones, and automatic tone restoration consistently
     for both output preview and PDF encoding."""
     from .tone_restore import detect_tone_restore, filter_overlapping_fills
 
     soft_boxes = folio_boxes_px(original_shape, params, settings)
+    if precomputed_binary is None and (
+        need_final_canvas or not (params.output_stages and not params.output_stages.restore_tone)
+    ):
+        precomputed_binary = binarize_bw(
+            out_bgr, settings.ink_valley, params.review_binarize,
+            soft_edge=settings.soft_edge_ink, soft_boxes=soft_boxes,
+        )
 
     if params.output_stages and not params.output_stages.tone_overlays:
-        canvas = _compose_bilevel_canvas(out_bgr, params, settings, [], [], [], tone_alpha=None,
-                                        soft_boxes=soft_boxes)
+        if not need_final_canvas:
+            return [], [], None, None, None
+        canvas = _compose_bilevel_canvas(
+            out_bgr, params, settings, [], [], [], tone_alpha=None,
+            soft_boxes=soft_boxes, precomputed_binary=precomputed_binary,
+        )
         return [], [], None, canvas, None
     tinted = bool(params.margin and getattr(params.margin, "tinted", False))
     vecfills = [] if tinted else _figure_vecfills(out_bgr, params, settings, original_shape)
@@ -766,12 +806,18 @@ def _prepare_bilevel_layers(
         _raster_tint_zones(out_bgr, vecfills, text_boxes)
         if (settings.tint_overlay and not tinted) else []
     )
+    if params.output_stages and not params.output_stages.restore_tone:
+        if not need_final_canvas:
+            return vecfills, tint_zones, None, None, None
+        baseline_canvas = _compose_bilevel_canvas(
+            out_bgr, params, settings, photo_boxes, vecfills, tint_zones, tone_alpha=None,
+            soft_boxes=soft_boxes, precomputed_binary=precomputed_binary,
+        )
+        return vecfills, tint_zones, None, baseline_canvas, None
     baseline_canvas = _compose_bilevel_canvas(
         out_bgr, params, settings, photo_boxes, vecfills, tint_zones, tone_alpha=None,
-        soft_boxes=soft_boxes,
+        soft_boxes=soft_boxes, precomputed_binary=precomputed_binary,
     )
-    if params.output_stages and not params.output_stages.restore_tone:
-        return vecfills, tint_zones, None, baseline_canvas, None
     restore = detect_tone_restore(
         out_bgr,
         baseline_canvas,
@@ -786,12 +832,16 @@ def _prepare_bilevel_layers(
         vecfills, tint_zones = filter_overlapping_fills(
             restore.alpha_mask, vecfills, tint_zones
         )
-        final_canvas = _compose_bilevel_canvas(
-            out_bgr, params, settings, photo_boxes, vecfills, tint_zones,
-            tone_alpha=restore.alpha_mask, soft_boxes=soft_boxes,
-        )
+        if need_final_canvas:
+            final_canvas = _compose_bilevel_canvas(
+                out_bgr, params, settings, photo_boxes, vecfills, tint_zones,
+                tone_alpha=restore.alpha_mask, soft_boxes=soft_boxes,
+                precomputed_binary=precomputed_binary,
+            )
+        else:
+            final_canvas = None
         return vecfills, tint_zones, restore.alpha_mask, final_canvas, restore
-    return vecfills, tint_zones, None, baseline_canvas, restore
+    return vecfills, tint_zones, None, (baseline_canvas if need_final_canvas else None), restore
 
 
 def render_output_preview(
@@ -849,16 +899,24 @@ def _render_and_encode_page(args) -> dict:
             soft_edge_ink=settings.soft_edge_ink,
         )
     vecfills, tint_zones, tone_alpha = [], [], None
+    soft_boxes = folio_boxes_px(original.shape, params, settings)
+    precomputed_binary = None
     if mode == "bw":
+        precomputed_binary = binarize_bw(
+            out_bgr, settings.ink_valley, params.review_binarize,
+            soft_edge=settings.soft_edge_ink, soft_boxes=soft_boxes,
+        )
         vecfills, tint_zones, tone_alpha, _, _ = _prepare_bilevel_layers(
-            out_bgr, params, settings, lines, photo_boxes, original.shape
+            out_bgr, params, settings, lines, photo_boxes, original.shape,
+            need_final_canvas=False, precomputed_binary=precomputed_binary,
         )
     return encoder.encode_page(
         out_bgr, lines if stages.text_layer else [], photo_boxes, mode,
         vecfills, tint_zones, tone_alpha=tone_alpha,
         despeckle=settings.despeckle and stages.despeckle,
         binarization=params.review_binarize,
-        soft_boxes=folio_boxes_px(original.shape, params, settings),
+        soft_boxes=soft_boxes,
+        precomputed_binary=precomputed_binary,
     )
 
 
@@ -903,12 +961,23 @@ def build_pdf(
         ink_valley=getattr(document.render, "ink_valley", None),
         soft_edge_ink=getattr(document.render, "soft_edge_ink", False),
     )
+    insert_set = set(getattr(document, "blank_insert_before", None) or [])
+    drop_set = set(getattr(document, "drop_pages", None) or [])
+    drop_blank_set = set(getattr(document, "drop_blanks_before", None) or [])
+
     by_index = dict(versos or {})
     by_index.update((params.source.page_index, original)
                     for params, original in zip(document.pages, originals))
-    worker_args = [(params, original, document.render, builder,
-                    by_index.get(params.show_through.verso) if params.show_through else None)
-                   for params, original in zip(document.pages, originals)]
+    worker_pos: dict[int, int] = {}
+    worker_args = []
+    for pos, (params, original) in enumerate(zip(document.pages, originals)):
+        if params.source.page_index in drop_set:
+            continue
+        worker_pos[pos] = len(worker_args)
+        worker_args.append((
+            params, original, document.render, builder,
+            by_index.get(params.show_through.verso) if params.show_through else None,
+        ))
     if max_workers > 1 and len(worker_args) > 1:
         from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 
@@ -917,16 +986,23 @@ def build_pdf(
             encoded_pages = list(ex.map(_render_and_encode_page, worker_args))
     else:
         encoded_pages = [_render_and_encode_page(args) for args in worker_args]
-    insert_set = set(getattr(document, "blank_insert_before", None) or [])
-    drop_set = set(getattr(document, "drop_pages", None) or [])
-    drop_blank_set = set(getattr(document, "drop_blanks_before", None) or [])
+    orig_shapes = [original.shape for original in originals]
+    del worker_args, by_index
+
     blank_pages = {}
     page_sources = []
-    for params, encoded in zip(document.pages, encoded_pages):
+    for pos, params in enumerate(document.pages):
         stages = params.output_stages or OutputStages()
         idx = params.source.page_index
+        encoded = encoded_pages[worker_pos[pos]] if pos in worker_pos else None
         if idx in insert_set and stages.insert_blanks and idx not in drop_blank_set:
-            size = (encoded["h"], encoded["w"])
+            if encoded is not None:
+                size = (encoded["h"], encoded["w"])
+            else:
+                _, (out_w, out_h), _ = compose_transform(
+                    orig_shapes[pos], params, _page_render_settings(params, document.render)
+                )
+                size = (out_h, out_w)
             if size not in blank_pages:
                 white = np.full((*size, 3), 255, dtype=np.uint8)
                 blank_pages[size] = builder.encode_page(white, [], [], "bw", [], [])
@@ -941,6 +1017,7 @@ def build_pdf(
                 and document.source_path.lower().endswith(".pdf"))
             else None
         )
+    del encoded_pages, worker_pos, orig_shapes
     if any(info is not None for info in page_sources):
         import os
         from pathlib import Path
@@ -958,10 +1035,22 @@ def build_pdf(
                 document.render.target_dpi,
             )
             os.replace(assembled, out_path)
+        _write_navigation(out_path, document)
     else:
-        builder.save(out_path, source_path=document.source_path or None)
-        _set_physical_page_size(out_path, document.render.target_dpi)
-    _write_navigation(out_path, document)
+        from .navigation import apply_navigation, navigation_for, output_slots
+
+        slots = output_slots(document)
+        nav = navigation_for(slots)
+        has_nav = nav.labels is not None or nav.first_recto is not None or nav.direction is not None
+        target_dpi = document.render.target_dpi
+
+        def _postprocess(pdf) -> None:
+            for page in pdf.pages:
+                _scale_page_to_dpi(pdf, page, target_dpi)
+            if has_nav and len(pdf.pages) == len(slots):
+                apply_navigation(pdf, nav)
+
+        builder.save(out_path, source_path=document.source_path or None, postprocess=_postprocess)
     return out_path
 
 

@@ -77,6 +77,202 @@ def _downscale_for_ocr(img: np.ndarray, src_dpi: float | None) -> tuple[np.ndarr
     return ocr, scale
 
 
+def _convert_raw_to_bgr(raw: np.ndarray, mode: str, is_rgb: bool) -> np.ndarray:
+    """Convert raw extracted/rendered pixel buffer to contiguous 3-channel BGR."""
+    if is_rgb:
+        return cv2.cvtColor(raw, cv2.COLOR_RGB2BGR)
+    if mode == "BGR":
+        return raw if raw.flags.c_contiguous else np.ascontiguousarray(raw)
+    if mode in ("BGRX", "BGRA"):
+        return cv2.cvtColor(raw, cv2.COLOR_BGRA2BGR)
+    if mode == "L":
+        return cv2.cvtColor(raw[..., 0] if raw.ndim == 3 else raw, cv2.COLOR_GRAY2BGR)
+    return raw
+
+
+def _read_bitmap_raw(bitmap) -> tuple[np.ndarray, str, bool]:
+    """Copy pixel data out of a pdfium bitmap and close it cleanly.
+
+    Must be called while holding _PDFIUM_LOCK. Returns (raw, mode, is_rgb)
+    so channel conversion and rotation can run after releasing the lock.
+    """
+    try:
+        mode = bitmap.mode
+        if mode in ("BGR", "BGRX", "BGRA", "L"):
+            raw = np.array(bitmap.to_numpy(), copy=True)
+            return raw, mode, False
+        # Exotic modes (e.g. CMYK) fall back to PIL conversion while the
+        # bitmap buffer is still alive.
+        pil = bitmap.to_pil()
+        rgb = np.array(pil.convert("RGB"), copy=True)
+        return rgb, "RGB", True
+    finally:
+        bitmap.close()
+
+
+def _finalize_original(
+    raw: np.ndarray,
+    mode: str,
+    is_rgb: bool,
+    total_rot: int,
+    page_w_pt: float,
+    img_id: str | None,
+    dpi: float | None,
+) -> tuple[np.ndarray, float | None, str | None]:
+    """Pure-numpy/OpenCV conversion and rotation (safe outside _PDFIUM_LOCK)."""
+    bgr = _convert_raw_to_bgr(raw, mode, is_rgb)
+    cv2_rot = _ROTATE_CV2.get(total_rot % 360)
+    if cv2_rot is not None:
+        bgr = cv2.rotate(bgr, cv2_rot)
+    if img_id is not None:
+        # dpi from embedded pixel size vs page point size (both now in
+        # the same, rotation-applied orientation)
+        dpi = bgr.shape[1] / (page_w_pt / 72.0) if page_w_pt else None
+    return bgr, dpi, img_id
+
+
+def _resize_to_max_width(
+    img: np.ndarray, dpi: float | None, max_width: int | None
+) -> tuple[np.ndarray, float | None]:
+    if not max_width or max_width <= 0 or img.shape[1] <= max_width:
+        return img, dpi
+    scale = max_width / img.shape[1]
+    new_h = max(1, int(round(img.shape[0] * scale)))
+    resized = cv2.resize(img, (max_width, new_h), interpolation=cv2.INTER_AREA)
+    return resized, (dpi * scale if dpi is not None else None)
+
+
+class PdfSource:
+    """Context manager keeping a pdfium.PdfDocument open across multi-page reads.
+
+    All pdfium calls are serialized with _PDFIUM_LOCK; channel conversion,
+    rotation, and OCR downscaling run outside the lock. Also accepts non-PDF
+    image paths so callers don't need to branch on extension.
+    """
+
+    def __init__(self, path: str):
+        self.path = path
+        self.is_pdf = os.path.splitext(path)[1].lower() == ".pdf"
+        self._doc = None
+        self._num_pages = 1
+        if not os.path.exists(path):
+            raise ValueError(f"source file not found: '{path}'")
+        if self.is_pdf:
+            import pypdfium2 as pdfium
+
+            with _PDFIUM_LOCK:
+                try:
+                    self._doc = pdfium.PdfDocument(path)
+                except Exception as e:
+                    raise ValueError(f"cannot open source PDF '{path}': {e}") from e
+                self._num_pages = len(self._doc)
+
+    def __enter__(self) -> "PdfSource":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._doc is not None:
+            with _PDFIUM_LOCK:
+                doc = self._doc
+                self._doc = None
+                if doc is not None:
+                    doc.close()
+
+    def __len__(self) -> int:
+        return self._num_pages
+
+    def page_sizes(self) -> list[tuple[float, float]]:
+        """Return (width_pt, height_pt) for each page (or [] for non-PDFs)."""
+        if not self.is_pdf:
+            return []
+        with _PDFIUM_LOCK:
+            if self._doc is None:
+                raise ValueError(f"source PDF '{self.path}' is closed")
+            return [self._doc[i].get_size() for i in range(self._num_pages)]
+
+    def _extract_page_raw(
+        self, page_index: int, *, exact_frame: bool = False,
+        max_width: int | None = None,
+    ) -> tuple[np.ndarray, str, bool, int, float, str | None, float | None]:
+        """Extract raw bitmap payload under _PDFIUM_LOCK."""
+        with _PDFIUM_LOCK:
+            if self._doc is None:
+                raise ValueError(f"source PDF '{self.path}' is closed")
+            n = self._num_pages
+            if page_index < 0 or page_index >= n:
+                raise ValueError(
+                    f"source PDF '{self.path}' has only {n} page(s), but DB expects "
+                    f"page {page_index + 1} (index {page_index}); re-run "
+                    f"`hokusai-press run` on '{self.path}' to update the DB"
+                )
+            page = self._doc[page_index]
+            try:
+                return _extract_original_locked(
+                    page, self._doc, page_index,
+                    exact_frame=exact_frame, max_width=max_width,
+                )
+            finally:
+                page.close()
+
+    def load_single(
+        self, page_index: int, *, exact_frame: bool = False,
+        max_width: int | None = None,
+    ) -> tuple[np.ndarray, float | None]:
+        """Extract one page's BGR image (and DPI) from the open source."""
+        if not self.is_pdf:
+            if page_index != 0:
+                raise ValueError(
+                    f"cannot read page {page_index + 1} (index {page_index}) from "
+                    f"single-page image '{self.path}'"
+                )
+            img = _imread_unicode(self.path)
+            dpi = _read_image_dpi(self.path)
+            return _resize_to_max_width(img, dpi, max_width)
+        payload = self._extract_page_raw(
+            page_index, exact_frame=exact_frame, max_width=max_width,
+        )
+        bgr, dpi, _ = _finalize_original(*payload)
+        return bgr, dpi
+
+    def load_page(
+        self, pages: "set[int] | None" = None, *, exact_frame: bool = False,
+        prepare_ocr: bool = True, max_width: int | None = None,
+    ) -> Iterator[tuple[SourceRef, np.ndarray, np.ndarray, float | None]]:
+        """Yield (SourceRef, original_bgr, ocr_bgr, dpi) for selected pages."""
+        if not self.is_pdf:
+            if pages is not None and 0 not in pages:
+                return
+            img = _imread_unicode(self.path)
+            dpi = _read_image_dpi(self.path)
+            img, dpi = _resize_to_max_width(img, dpi, max_width)
+            ocr, scale = _downscale_for_ocr(img, dpi) if prepare_ocr else (img, 1.0)
+            yield SourceRef(path=self.path, ocr_scale=scale), img, ocr, dpi
+            return
+        for i in range(self._num_pages):
+            if pages is not None and i not in pages:
+                continue
+            payload = self._extract_page_raw(
+                i, exact_frame=exact_frame, max_width=max_width,
+            )
+            original, dpi, img_id = _finalize_original(*payload)
+            ocr, scale = _downscale_for_ocr(original, dpi) if prepare_ocr else (original, 1.0)
+            yield (
+                SourceRef(path=self.path, page_index=i, embedded_image_id=img_id,
+                          ocr_scale=scale),
+                original,
+                ocr,
+                dpi,
+            )
+
+
+def open_source(path: str) -> PdfSource:
+    """Open a PDF or single-image file as a reusable PdfSource context manager."""
+    return PdfSource(path)
+
+
 def pdf_page_sizes(path: str) -> list[tuple[float, float]]:
     """Return (width_pt, height_pt) for each page of a PDF without decoding or
     rendering pixels (via pypdfium2 page.get_size()). Returns [] for non-PDFs
@@ -84,19 +280,13 @@ def pdf_page_sizes(path: str) -> list[tuple[float, float]]:
     ext = os.path.splitext(path)[1].lower()
     if ext != ".pdf" or not os.path.exists(path):
         return []
-    import pypdfium2 as pdfium
-
-    with _PDFIUM_LOCK:
-        doc = pdfium.PdfDocument(path)
-        try:
-            return [doc[i].get_size() for i in range(len(doc))]
-        finally:
-            doc.close()
+    with PdfSource(path) as src:
+        return src.page_sizes()
 
 
 def load_page(
     path: str, pages: "set[int] | None" = None, *, exact_frame: bool = False,
-    prepare_ocr: bool = True,
+    prepare_ocr: bool = True, max_width: int | None = None,
 ) -> Iterator[tuple[SourceRef, np.ndarray, np.ndarray, float | None]]:
     """Yield (SourceRef, original_bgr, ocr_bgr, dpi) for each page.
 
@@ -104,6 +294,10 @@ def load_page(
     rasterized and yielded -- so debugging a few pages is fast. The yielded
     SourceRef.page_index keeps the TRUE pdf index, so re-extraction and the
     review UI still line up.
+
+    If `max_width` is given, PDF pages are rendered directly at reduced
+    resolution (<= `max_width` px wide, capped at OCR_DPI) without decoding
+    high-DPI embedded originals.
     """
     ext = os.path.splitext(path)[1].lower()
     if ext != ".pdf":
@@ -111,67 +305,27 @@ def load_page(
             return
         img = _imread_unicode(path)
         dpi = _read_image_dpi(path)
+        img, dpi = _resize_to_max_width(img, dpi, max_width)
         ocr, scale = _downscale_for_ocr(img, dpi) if prepare_ocr else (img, 1.0)
         yield SourceRef(path=path, ocr_scale=scale), img, ocr, dpi
         return
 
-    import pypdfium2 as pdfium
-
-    with _PDFIUM_LOCK:
-        doc = pdfium.PdfDocument(path)
-        n = len(doc)
-    try:
-        for i in range(n):
-            if pages is not None and i not in pages:
-                continue
-            # extract under the lock; downscale (pure numpy) outside it
-            with _PDFIUM_LOCK:
-                original, dpi, img_id = _extract_original(doc[i], doc, i, exact_frame=exact_frame)
-            ocr, scale = _downscale_for_ocr(original, dpi) if prepare_ocr else (original, 1.0)
-            yield (
-                SourceRef(path=path, page_index=i, embedded_image_id=img_id,
-                          ocr_scale=scale),
-                original,
-                ocr,
-                dpi,
-            )
-    finally:
-        with _PDFIUM_LOCK:
-            doc.close()
+    with PdfSource(path) as src:
+        yield from src.load_page(
+            pages=pages, exact_frame=exact_frame,
+            prepare_ocr=prepare_ocr, max_width=max_width,
+        )
 
 
-def load_single(path: str, page_index: int, *, exact_frame: bool = False) -> tuple[np.ndarray, float | None]:
+def load_single(
+    path: str, page_index: int, *, exact_frame: bool = False,
+    max_width: int | None = None,
+) -> tuple[np.ndarray, float | None]:
     """Re-extract one page's original image (for the review UI / re-render)."""
-    if not os.path.exists(path):
-        raise ValueError(f"source file not found: '{path}'")
-    ext = os.path.splitext(path)[1].lower()
-    if ext != ".pdf":
-        if page_index != 0:
-            raise ValueError(
-                f"cannot read page {page_index + 1} (index {page_index}) from "
-                f"single-page image '{path}'"
-            )
-        return _imread_unicode(path), _read_image_dpi(path)
-    import pypdfium2 as pdfium
-
-    with _PDFIUM_LOCK:
-        try:
-            doc = pdfium.PdfDocument(path)
-        except Exception as e:
-            raise ValueError(f"cannot open source PDF '{path}': {e}") from e
-        try:
-            n = len(doc)
-            if page_index < 0 or page_index >= n:
-                raise ValueError(
-                    f"source PDF '{path}' has only {n} page(s), but DB expects "
-                    f"page {page_index + 1} (index {page_index}); re-run "
-                    f"`hokusai-press run` on '{path}' to update the DB"
-                )
-            original, dpi, _ = _extract_original(
-                doc[page_index], doc, page_index, exact_frame=exact_frame)
-        finally:
-            doc.close()
-    return original, dpi
+    with PdfSource(path) as src:
+        return src.load_single(
+            page_index, exact_frame=exact_frame, max_width=max_width,
+        )
 
 
 _ROTATE_CV2 = {
@@ -280,9 +434,17 @@ def _can_extract_single_image(page, *, exact_frame: bool = False) -> tuple[objec
     return img_obj, ctm_rot
 
 
-def _extract_original(page, doc, index: int, *, exact_frame: bool = False) -> tuple[np.ndarray, float | None, str | None]:
-    """Prefer the single embedded full-page image (lossless original). Fall
-    back to a 300 dpi rasterization when a page is not a simple scan."""
+def _extract_original_locked(
+    page, doc, index: int, *, exact_frame: bool = False,
+    max_width: int | None = None,
+) -> tuple[np.ndarray, str, bool, int, float, str | None, float | None]:
+    """Extract raw pixel buffer from a PDF page while holding _PDFIUM_LOCK.
+
+    When `max_width` is None, prefers the single embedded full-page image
+    (lossless original) and falls back to OCR_DPI rasterization. When
+    `max_width` is set, renders directly at reduced scale without decoding
+    high-DPI embedded originals.
+    """
     # get_size() already reflects /Rotate (it's the page's DISPLAY size), but
     # the embedded image bytes are in the page's own unrotated frame -- e.g. a
     # wide table scanned sideways and tagged /Rotate=270 so it displays as a
@@ -294,28 +456,38 @@ def _extract_original(page, doc, index: int, *, exact_frame: bool = False) -> tu
     page_w_pt, _ = page.get_size()
     rotation = page.get_rotation() % 360
 
-    cand = _can_extract_single_image(page, exact_frame=exact_frame)
-    if cand is not None:
-        img_obj, ctm_rot = cand
-        try:
-            pil = img_obj.get_bitmap(render=False).to_pil()
-            arr = np.array(pil.convert("RGB"))
-            bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
-            total_rot = (rotation + ctm_rot) % 360
-            cv2_rot = _ROTATE_CV2.get(total_rot)
-            if cv2_rot is not None:
-                bgr = cv2.rotate(bgr, cv2_rot)
-            # dpi from embedded pixel size vs page point size (both now in
-            # the same, rotation-applied orientation)
-            dpi = bgr.shape[1] / (page_w_pt / 72.0) if page_w_pt else None
-            return bgr, dpi, "img0"
-        except Exception:
-            pass
+    if max_width is None or max_width <= 0:
+        cand = _can_extract_single_image(page, exact_frame=exact_frame)
+        if cand is not None:
+            img_obj, ctm_rot = cand
+            try:
+                bitmap = img_obj.get_bitmap(render=False)
+                raw, mode, is_rgb = _read_bitmap_raw(bitmap)
+                total_rot = (rotation + ctm_rot) % 360
+                return raw, mode, is_rgb, total_rot, page_w_pt, "img0", None
+            except Exception:
+                pass
+        scale = OCR_DPI / 72
+    else:
+        scale = min(max_width / page_w_pt, OCR_DPI / 72) if page_w_pt > 0 else OCR_DPI / 72
 
     # pypdfium2's default render output is BGR(A/X) when rev_byteorder=False.
-    bitmap = page.render(scale=OCR_DPI / 72, rev_byteorder=False)
-    bgr = np.ascontiguousarray(bitmap.to_numpy()[..., :3])
-    return bgr, float(OCR_DPI), None
+    # page.render already applies /Rotate, so total_rot is 0.
+    bitmap = page.render(scale=scale, rev_byteorder=False)
+    raw, mode, is_rgb = _read_bitmap_raw(bitmap)
+    return raw, mode, is_rgb, 0, page_w_pt, None, float(scale * 72.0)
+
+
+def _extract_original(
+    page, doc, index: int, *, exact_frame: bool = False,
+    max_width: int | None = None,
+) -> tuple[np.ndarray, float | None, str | None]:
+    """Prefer the single embedded full-page image (lossless original). Fall
+    back to a 300 dpi rasterization when a page is not a simple scan."""
+    payload = _extract_original_locked(
+        page, doc, index, exact_frame=exact_frame, max_width=max_width,
+    )
+    return _finalize_original(*payload)
 
 
 # --- paper and orientation ----------------------------------------------------
@@ -355,12 +527,76 @@ def _white_pad(gray: np.ndarray, axis: int) -> tuple[int, int]:
     return min(n, lo + fade if lo else 0), max(0, hi - fade if hi < n else n)
 
 
+def _line_mean_std(gray: np.ndarray, axis: int, chunk: int = 256) -> tuple[np.ndarray, np.ndarray]:
+    """Compute exact 1D mean and std along `axis` without allocating a full 2D
+    float32/float64 copy of a high-DPI image."""
+    if gray.dtype != np.uint8:
+        g = gray.astype(np.float64)
+        return g.mean(axis=axis), g.std(axis=axis)
+    h, w = gray.shape
+    if axis == 0:
+        s1 = np.zeros(w, dtype=np.int64)
+        s2 = np.zeros(w, dtype=np.int64)
+        for i in range(0, h, chunk):
+            c = gray[i:i + chunk].astype(np.uint16)
+            s1 += c.sum(axis=0, dtype=np.int64)
+            s2 += (c * c).sum(axis=0, dtype=np.int64)
+        n = float(h)
+    else:
+        s1 = np.empty(h, dtype=np.int64)
+        s2 = np.empty(h, dtype=np.int64)
+        for i in range(0, h, chunk):
+            c = gray[i:i + chunk].astype(np.uint16)
+            s1[i:i + chunk] = c.sum(axis=1, dtype=np.int64)
+            s2[i:i + chunk] = (c * c).sum(axis=1, dtype=np.int64)
+        n = float(w)
+    mean = s1 / n
+    var = np.maximum(s2 / n - mean * mean, 0.0)
+    return mean, np.sqrt(var)
+
+
+def _line_diff_std(
+    gray: np.ndarray, axis: int, bed_gray: float, chunk: int = 256
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute 1D mean(|gray - bed_gray|) and std along `axis` without
+    allocating a full 2D float copy of the image."""
+    if gray.dtype != np.uint8:
+        g = gray.astype(np.float64)
+        return np.abs(g - bed_gray).mean(axis=axis), g.std(axis=axis)
+    lut = np.abs(np.arange(256, dtype=np.float64) - bed_gray)
+    h, w = gray.shape
+    if axis == 0:
+        d1 = np.zeros(w, dtype=np.float64)
+        s1 = np.zeros(w, dtype=np.int64)
+        s2 = np.zeros(w, dtype=np.int64)
+        for i in range(0, h, chunk):
+            row = gray[i:i + chunk]
+            d1 += lut[row].sum(axis=0, dtype=np.float64)
+            c = row.astype(np.uint16)
+            s1 += c.sum(axis=0, dtype=np.int64)
+            s2 += (c * c).sum(axis=0, dtype=np.int64)
+        n = float(h)
+    else:
+        d1 = np.empty(h, dtype=np.float64)
+        s1 = np.empty(h, dtype=np.int64)
+        s2 = np.empty(h, dtype=np.int64)
+        for i in range(0, h, chunk):
+            row = gray[i:i + chunk]
+            d1[i:i + chunk] = lut[row].sum(axis=1, dtype=np.float64)
+            c = row.astype(np.uint16)
+            s1[i:i + chunk] = c.sum(axis=1, dtype=np.int64)
+            s2[i:i + chunk] = (c * c).sum(axis=1, dtype=np.int64)
+        n = float(w)
+    diff = d1 / n
+    mean = s1 / n
+    var = np.maximum(s2 / n - mean * mean, 0.0)
+    return diff, np.sqrt(var)
+
+
 def _bed_span(gray: np.ndarray, axis: int, bed_gray: "float | None" = None):
     """[a, b) of the sheet along one axis of an unpadded image (axis 0 =
     columns), or None if there is no uniform bed on both sides."""
-    g = gray.astype(np.float32)
-    mean = g.mean(axis=axis)
-    std = g.std(axis=axis)
+    mean, std = _line_mean_std(gray, axis)
     n = mean.size
     k = max(3, int(0.01 * n))
     bed_l = float(np.median(mean[k:2 * k]))
@@ -457,12 +693,16 @@ def scanner_bed_mask(gray: np.ndarray) -> "np.ndarray | None":
     # within the outer band of the image -- never the paper, never print
     # inside the page
     dark = gray < BED_EDGE_PAPER
+    allowed = (dark | mask).astype(np.uint8)
+    k3 = np.ones((3, 3), np.uint8)
     grown = mask.astype(np.uint8)
+    nxt = np.empty_like(grown)
     for _ in range(max(3, int(BED_EDGE_GROW * min(h, w)))):   # along the edge
-        nxt = cv2.dilate(grown, np.ones((3, 3), np.uint8)) & (dark | mask).astype(np.uint8)
+        cv2.dilate(grown, k3, dst=nxt)
+        cv2.bitwise_and(nxt, allowed, dst=nxt)
         if np.array_equal(nxt, grown):
             break
-        grown = nxt
+        grown, nxt = nxt, grown
     mask = grown.astype(bool)
     bx, by = int(BED_EDGE_BAND * w), int(BED_EDGE_BAND * h)
     band = np.ones((h, w), bool)
@@ -470,7 +710,7 @@ def scanner_bed_mask(gray: np.ndarray) -> "np.ndarray | None":
     reach = (dark & band) | mask                                # out to the tips
     n, lbl = cv2.connectedComponents(reach.astype(np.uint8), connectivity=8)
     hit = np.zeros(n, bool)
-    hit[np.unique(lbl[mask])] = True
+    hit[lbl[mask]] = True
     hit[0] = False
     return hit[lbl] | mask
 
@@ -576,9 +816,7 @@ def _find_window_1d(inner: np.ndarray, axis: int, win_len: int) -> tuple[int, in
     if bed_gray is None:
         return None
 
-    g = inner.astype(np.float32)
-    diff = np.abs(g - bed_gray).mean(axis=axis)
-    sd = g.std(axis=axis)
+    diff, sd = _line_diff_std(inner, axis, bed_gray)
     score = diff + sd
 
     cs = np.concatenate([[0.0], np.cumsum(score, dtype=np.float64)])

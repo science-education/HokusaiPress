@@ -20,15 +20,20 @@ AUTO_COLOR_CHROMA_STD = 16.0
 
 def is_bilevel(img_bgr: np.ndarray) -> bool:
     """True if the image only contains pure black and pure white pixels."""
-    vals = np.unique(img_bgr)
-    return len(vals) <= 2 and bool(np.isin(vals, (0, 255)).all())
+    if img_bgr.size == 0:
+        return True
+    if img_bgr.dtype != np.uint8:
+        vals = np.unique(img_bgr)
+        return len(vals) <= 2 and bool(np.isin(vals, (0, 255)).all())
+    flat = img_bgr.reshape(-1, 1) if img_bgr.ndim == 3 else img_bgr
+    return cv2.countNonZero(cv2.inRange(flat, 1, 254)) == 0
 
 
-def binarize(img_bgr: np.ndarray) -> np.ndarray:
+def binarize(img_bgr: np.ndarray, *, copy: bool = True) -> np.ndarray:
     """Return a {0,255} uint8 single-channel image (Otsu; bilevel passthrough)."""
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if img_bgr.ndim == 3 else img_bgr
     if is_bilevel(gray):
-        return gray.copy()
+        return gray.copy() if copy else gray
     _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     return binary
 
@@ -64,9 +69,8 @@ def _has_photo(img_bgr: np.ndarray, lines: list) -> bool:
 def _is_color(img_bgr: np.ndarray) -> bool:
     """True when the page has real color content, not just paper tint."""
     lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB)
-    chroma_std = (
-        lab[..., 1].astype(np.float32).std() + lab[..., 2].astype(np.float32).std()
-    )
+    _, std = cv2.meanStdDev(lab)
+    chroma_std = float(std[1, 0] + std[2, 0])
     return chroma_std > AUTO_COLOR_CHROMA_STD
 
 
@@ -89,7 +93,8 @@ def _encode_g4(binary: np.ndarray) -> bytes:
         raise ValueError("binary must be an HxW uint8 array")
 
     h, w = binary.shape
-    pil = Image.fromarray(binary).convert("1")
+    packed = np.packbits(binary > 0, axis=1)
+    pil = Image.frombytes("1", (w, h), packed.tobytes())
     buf = BytesIO()
     pil.save(
         buf, format="TIFF", compression="group4",
@@ -192,7 +197,7 @@ def encode_page_pdf(img_bgr: np.ndarray, mode: str, compress: str, jpeg_quality:
         raise UnsupportedCodecError(f"Unsupported PDF mode: {mode}")
 
     if mode == "bw":
-        binary = binarize(img_bgr)
+        binary = binarize(img_bgr, copy=False)
         if compress == "jbig2":
             try:
                 from pyjbig2.api import page_pdf_jbig2

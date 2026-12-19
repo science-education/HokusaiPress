@@ -68,11 +68,15 @@ def _deskew(img: np.ndarray, angle: float) -> np.ndarray:
 
 
 def analysis_overlay(original_bgr: np.ndarray, params: PageParams) -> bytes:
-    canvas = _deskew(original_bgr, params.deskew.angle_deg)
+    oh, ow = original_bgr.shape[:2]
+    small = _downscale(original_bgr)
+    canvas = _deskew(small, params.deskew.angle_deg)
+    sx = small.shape[1] / ow if ow else 1.0
+    sy = small.shape[0] / oh if oh else 1.0
 
     def rect(box, color, thick):
-        cv2.rectangle(canvas, (int(box.x0), int(box.y0)),
-                      (int(box.x1), int(box.y1)), color, thick)
+        cv2.rectangle(canvas, (round(box.x0 * sx), round(box.y0 * sy)),
+                      (round(box.x1 * sx), round(box.y1 * sy)), color, thick)
 
     for r in params.regions:
         rect(r.box, _COLORS.get(r.kind, (128, 128, 128)), 2)
@@ -84,7 +88,7 @@ def analysis_overlay(original_bgr: np.ndarray, params: PageParams) -> bytes:
         if params.margin.nombre_box:
             rect(params.margin.nombre_box, _NOMBRE_COLOR, 3)  # magenta
 
-    ok, buf = cv2.imencode(".png", _downscale(canvas))
+    ok, buf = cv2.imencode(".png", canvas)
     return buf.tobytes()
 
 
