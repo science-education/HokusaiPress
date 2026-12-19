@@ -1,7 +1,7 @@
 """Find book spreads and describe their halves in original raster coordinates."""
 
+from bisect import bisect_left
 from collections.abc import Iterable, Iterator
-from contextlib import closing
 from dataclasses import dataclass, replace
 from math import isfinite
 from statistics import median
@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 
 from .model import SourceRef
-from .source import _downscale_for_ocr, load_page, orient, pdf_page_sizes
+from .source import _downscale_for_ocr, load_page, open_source, orient, pdf_page_sizes
 
 AUTO_MIN_ASPECT = 1.25
 LEAF_MAX_ASPECT = 0.95
@@ -333,24 +333,29 @@ def probe_scan_layout(
     mode = options.layout_mode
     if mode in ("single", "spread"):
         return LayoutDecision(layout=mode, method="forced")
-    sizes = pdf_page_sizes(path)
-    if sizes:
-        n_probe = min(options.probe_pages, len(sizes))
-        wide_indices = {
-            i for i in range(n_probe)
-            if sizes[i][1] > 0 and (sizes[i][0] / sizes[i][1]) >= AUTO_MIN_ASPECT
-        }
-        votes = 0
-        if wide_indices:
-            for ref, orig, _, dpi in load_page(
-                path, pages=wide_indices, exact_frame=exact_frame, prepare_ocr=False,
-            ):
-                if is_spread_frame(measure(ref, orig, dpi)):
-                    votes += 1
-    else:
-        frames = list(load_page(path, pages={0}, exact_frame=exact_frame, prepare_ocr=False))
-        n_probe = len(frames)
-        votes = sum(1 for ref, orig, _, dpi in frames if is_spread_frame(measure(ref, orig, dpi)))
+    with open_source(path) as src:
+        sizes = src.page_sizes()
+        if sizes:
+            n_probe = min(options.probe_pages, len(sizes))
+            wide_indices = {
+                i for i in range(n_probe)
+                if sizes[i][1] > 0 and (sizes[i][0] / sizes[i][1]) >= AUTO_MIN_ASPECT
+            }
+            votes = 0
+            if wide_indices:
+                for ref, orig, _, dpi in src.load_page(
+                    pages=wide_indices, exact_frame=exact_frame, prepare_ocr=False,
+                    max_width=ANALYSIS_WIDTH,
+                ):
+                    if is_spread_frame(measure(ref, orig, dpi)):
+                        votes += 1
+        else:
+            frames = list(src.load_page(
+                pages={0}, exact_frame=exact_frame, prepare_ocr=False,
+                max_width=ANALYSIS_WIDTH,
+            ))
+            n_probe = len(frames)
+            votes = sum(1 for ref, orig, _, dpi in frames if is_spread_frame(measure(ref, orig, dpi)))
     is_spread = n_probe > 0 and (2 * votes >= n_probe)
     return LayoutDecision(
         layout="spread" if is_spread else "single",
@@ -402,7 +407,8 @@ def plan_spreads(measurements: list[Measurement], options: SpreadOptions, *,
     order = options.order if options.order != "auto" else (
         "rtl" if not votes or median(votes) >= 0 else "ltr")
     floor = max(4.0, float(np.percentile([m.confidence for m in pairs], 20))) if pairs else 4.0
-    anchors = [m for m in pairs if m.confidence >= floor]
+    anchors = sorted((m for m in pairs if m.confidence >= floor), key=lambda a: a.raw_index)
+    anchor_indices = [a.raw_index for a in anchors]
     # Use the dark-sheet boxes only when most frames show a white bed. A frame
     # whose box is off the book's usual width (a blank white page reads as bed,
     # 937956 p3) takes the book's median box instead.
@@ -414,8 +420,13 @@ def plan_spreads(measurements: list[Measurement], options: SpreadOptions, *,
 
     result = []
     for m, (excluded, reason, chart_side) in zip(measurements, decisions):
-        nearest = sorted(anchors, key=lambda a: abs(a.raw_index - m.raw_index))[:9]
-        local = median(a.gutter for a in nearest) if nearest else .5
+        if anchors:
+            pos = bisect_left(anchor_indices, m.raw_index)
+            window = anchors[max(0, pos - 9):min(len(anchors), pos + 9)]
+            nearest = sorted(window, key=lambda a: abs(a.raw_index - m.raw_index))[:9]
+            local = median(a.gutter for a in nearest)
+        else:
+            local = .5
         repaired = m.confidence < 6 or (m.confidence < 12 and abs(m.gutter - local) > .035)
         gutter = local if repaired else m.gutter
         w, h = m.width, m.height
@@ -498,6 +509,30 @@ def plan_spreads(measurements: list[Measurement], options: SpreadOptions, *,
     return result
 
 
+def _rescale_box(box: tuple[int, int, int, int], sx: float, sy: float) -> tuple[int, int, int, int]:
+    return (round(box[0] * sx), round(box[1] * sy), round(box[2] * sx), round(box[3] * sy))
+
+
+def _rescale_measurement(m: Measurement, w: int, h: int, dpi: float | None) -> Measurement:
+    """Scale analysis-resolution coordinates back to the original raster size."""
+    if m.width == w and m.height == h:
+        return m if m.dpi == dpi else replace(m, dpi=dpi)
+    if m.width <= 0 or m.height <= 0:
+        return replace(m, width=w, height=h, dpi=dpi)
+    sx, sy = w / m.width, h / m.height
+    return replace(
+        m,
+        width=w,
+        height=h,
+        dpi=dpi,
+        sheet=_rescale_box(m.sheet, sx, sy),
+        left=replace(m.left, box=_rescale_box(m.left.box, sx, sy)),
+        right=replace(m.right, box=_rescale_box(m.right.box, sx, sy)),
+        light_sheet=_rescale_box(m.light_sheet, sx, sy) if m.light_sheet is not None else None,
+        white_sheet=_rescale_box(m.white_sheet, sx, sy) if m.white_sheet is not None else None,
+    )
+
+
 def inspect_source(path: str, options: SpreadOptions, *, exact_frame: bool = False) -> list[Spread]:
     """Build a whole-document plan without retaining the source rasters."""
     mode = options.layout_mode
@@ -509,18 +544,55 @@ def inspect_source(path: str, options: SpreadOptions, *, exact_frame: bool = Fal
             return []
     ndl_stamp = False
     if sizes:
-        import pypdfium2 as pdfium
+        from .source import OCR_DPI, _PDFIUM_LOCK, _can_extract_single_image
 
-        from .source import _PDFIUM_LOCK
+        orig_meta: dict[int, tuple[int, int, float | None]] = {}
+        with open_source(path) as src:
+            with _PDFIUM_LOCK:
+                metadata = src._doc.get_metadata_dict()
+                ndl_stamp = "dl.ndl.go.jp/pid/" in metadata.get("Keywords", "")
+                for i in range(len(src)):
+                    page = src._doc[i]
+                    try:
+                        pw_pt, ph_pt = page.get_size()
+                        rotation = page.get_rotation() % 360
+                        cand = _can_extract_single_image(page, exact_frame=exact_frame)
+                        dims = None
+                        if cand is not None:
+                            img_obj, ctm_rot = cand
+                            try:
+                                iw, ih = img_obj.get_size()
+                                if (rotation + ctm_rot) % 180 == 90:
+                                    iw, ih = ih, iw
+                                if iw > 0 and ih > 0:
+                                    odpi = (iw / (pw_pt / 72.0)) if pw_pt else None
+                                    dims = (iw, ih, odpi)
+                            except Exception:
+                                pass
+                        if dims is None:
+                            scale = OCR_DPI / 72.0
+                            dims = (
+                                max(1, round(pw_pt * scale)),
+                                max(1, round(ph_pt * scale)),
+                                float(OCR_DPI),
+                            )
+                        orig_meta[i] = dims
+                    finally:
+                        page.close()
+            # These NDL downloads wrap the pixel raster at 96 DPI for screen viewing
+            # without recording scanner resolution. A nominal 300 DPI yields a book
+            # sized PDF and avoids treating a single leaf as a poster at export.
+            measurements = []
+            for ref, original, _, _ in src.load_page(
+                prepare_ocr=False, max_width=ANALYSIS_WIDTH,
+            ):
+                ow, oh, odpi = orig_meta[ref.raw_page_index]
+                eff_dpi = 300.0 if ndl_stamp and odpi == 96 else odpi
+                m = measure(ref, original, eff_dpi)
+                measurements.append(_rescale_measurement(m, ow, oh, eff_dpi))
+        return plan_spreads(measurements, options, ndl_stamp=ndl_stamp)
 
-        with _PDFIUM_LOCK, closing(pdfium.PdfDocument(path)) as pdf:
-            metadata = pdf.get_metadata_dict()
-        ndl_stamp = "dl.ndl.go.jp/pid/" in metadata.get("Keywords", "")
-
-    # These NDL downloads wrap the pixel raster at 96 DPI for screen viewing
-    # without recording scanner resolution. A nominal 300 DPI yields a book
-    # sized PDF and avoids treating a single leaf as a poster at export.
-    measurements = [measure(ref, original, 300.0 if ndl_stamp and dpi == 96 else dpi)
+    measurements = [measure(ref, original, dpi)
                     for ref, original, _, dpi in
                     load_page(path, exact_frame=exact_frame, prepare_ocr=False)]
     return plan_spreads(measurements, options, ndl_stamp=ndl_stamp)
@@ -543,62 +615,84 @@ def detect_fore_edge_trims(img: np.ndarray, spread_side: str) -> tuple[int, int,
         return (0, 0, 0, 0)
 
     interior = gray[int(0.1 * h):int(0.9 * h), int(0.1 * w):int(0.9 * w)]
-    paper_med = float(np.percentile(interior, 75))
+    if interior.dtype == np.uint8:
+        cs = np.cumsum(np.bincount(interior.ravel(), minlength=256))
+        pos = 0.75 * (interior.size - 1)
+        lo_idx = int(pos)
+        frac = pos - lo_idx
+        v_lo = int(np.searchsorted(cs, lo_idx + 1))
+        if frac == 0.0 or lo_idx + 1 >= interior.size:
+            paper_med = float(v_lo)
+        else:
+            v_hi = int(np.searchsorted(cs, lo_idx + 2))
+            paper_med = v_lo + frac * (v_hi - v_lo)
+    else:
+        paper_med = float(np.percentile(interior, 75))
     thr = min(ink_threshold(gray), max(120, int(paper_med - 28)))
-    dark = (gray <= thr).astype(np.uint8)
 
     def _scan_side(axis: int, from_end: bool, max_trim: int) -> int:
         if max_trim <= 0:
             return 0
-        if axis == 0:
-            band = dark[:, w - max_trim:w] if from_end else dark[:, :max_trim]
-            if from_end:
-                band = band[:, ::-1]
-            cross_len = h
-        else:
-            band = dark[h - max_trim:h, :] if from_end else dark[:max_trim, :]
-            if from_end:
-                band = band[::-1, :]
-            cross_len = w
-
-        is_stripe = np.zeros(max_trim, dtype=bool)
-        for d in range(max_trim):
-            line = band[:, d] if axis == 0 else band[d, :]
-            nz = np.flatnonzero(line)
-            if nz.size == 0:
-                continue
-            df = nz.size / cross_len
-            sf = (int(nz[-1]) - int(nz[0]) + 1) / cross_len
-            if (df >= 0.005 and sf >= 0.25) or df >= 0.08:
-                is_stripe[d] = True
-
         scan_w = min(max_trim * 2, w if axis == 0 else h)
         if axis == 0:
-            ext_band = dark[:, w - scan_w:w] if from_end else dark[:, :scan_w]
+            raw_ext = gray[:, w - scan_w:w] if from_end else gray[:, :scan_w]
             if from_end:
-                ext_band = ext_band[:, ::-1]
+                raw_ext = raw_ext[:, ::-1]
+            cross_len = h
         else:
-            ext_band = dark[h - scan_w:h, :] if from_end else dark[:scan_w, :]
+            raw_ext = gray[h - scan_w:h, :] if from_end else gray[:scan_w, :]
             if from_end:
-                ext_band = ext_band[::-1, :]
+                raw_ext = raw_ext[::-1, :]
+            cross_len = w
+
+        # Threshold only the outer strip instead of the entire full-res page.
+        ext_band = np.ascontiguousarray((raw_ext <= thr).astype(np.uint8))
+        band = ext_band[:, :max_trim] if axis == 0 else ext_band[:max_trim, :]
+
+        if axis == 0:
+            counts = band.sum(axis=0)
+            has_any = counts > 0
+            first = np.argmax(band, axis=0)
+            last = cross_len - 1 - np.argmax(band[::-1, :], axis=0)
+        else:
+            counts = band.sum(axis=1)
+            has_any = counts > 0
+            first = np.argmax(band, axis=1)
+            last = cross_len - 1 - np.argmax(band[:, ::-1], axis=1)
+        df = counts / cross_len
+        sf = np.where(has_any, (last - first + 1) / cross_len, 0.0)
+        is_stripe = has_any & (((df >= 0.005) & (sf >= 0.25)) | (df >= 0.08))
 
         n_cc, _, stats, _ = cv2.connectedComponentsWithStats(ext_band, connectivity=8)
         barrier = max_trim
-        min_glyph = max(7, round(0.003 * max(h, w)))
-        for i in range(1, n_cc):
-            cx, cy, cw, ch, area = stats[i]
-            depth0 = cx if axis == 0 else cy
-            depth_span = cw if axis == 0 else ch
-            along_span = ch if axis == 0 else cw
-            if depth0 <= 2:
-                continue
-            d_end = min(max_trim, depth0 + depth_span)
-            if depth0 < max_trim and np.all(is_stripe[depth0:d_end]):
-                continue
-            if along_span >= min_glyph and depth_span >= min_glyph and area >= 50:
-                aspect = depth_span / max(1, along_span)
-                if 0.25 <= aspect <= 4.0:
-                    barrier = min(barrier, max(0, depth0 - 4))
+        if n_cc > 1:
+            st = stats[1:]
+            depth0 = st[:, cv2.CC_STAT_LEFT if axis == 0 else cv2.CC_STAT_TOP]
+            depth_span = st[:, cv2.CC_STAT_WIDTH if axis == 0 else cv2.CC_STAT_HEIGHT]
+            along_span = st[:, cv2.CC_STAT_HEIGHT if axis == 0 else cv2.CC_STAT_WIDTH]
+            area = st[:, cv2.CC_STAT_AREA]
+            min_glyph = max(7, round(0.003 * max(h, w)))
+            aspect = depth_span / np.maximum(1, along_span)
+            cand_mask = (
+                (depth0 > 2)
+                & (along_span >= min_glyph)
+                & (depth_span >= min_glyph)
+                & (area >= 50)
+                & (aspect >= 0.25)
+                & (aspect <= 4.0)
+            )
+            if cand_mask.any():
+                non_stripe_cs = np.concatenate(([0], np.cumsum(~is_stripe)))
+                c_d0 = depth0[cand_mask]
+                c_dend = np.minimum(max_trim, c_d0 + depth_span[cand_mask])
+                c_d0_clamped = np.minimum(c_d0, max_trim)
+                all_stripe = (
+                    (c_d0 < max_trim)
+                    & ((non_stripe_cs[c_dend] - non_stripe_cs[c_d0_clamped]) == 0)
+                )
+                blocking = c_d0[~all_stripe]
+                if blocking.size:
+                    barrier = min(barrier, max(0, int(blocking.min()) - 4))
 
         limit = min(max_trim, barrier)
         if limit <= 0:
@@ -651,7 +745,17 @@ def split_spreads(loaded: Iterable[LoadedPage], plan: list[Spread]) -> Iterator[
                 trimmed = (x0 + tl, y0 + tt, x1 - tr, y1 - tb)
                 if trimmed[2] - trimmed[0] >= 2 and trimmed[3] - trimmed[1] >= 2:
                     split_ref = replace(split_ref, paper=list(trimmed))
-                    page = orient(original, split_ref)
+                    if (
+                        not split_ref.rotate
+                        and x0 >= 0
+                        and y0 >= 0
+                        and x1 <= original.shape[1]
+                        and y1 <= original.shape[0]
+                    ):
+                        ph, pw = page.shape[:2]
+                        page = np.ascontiguousarray(page[tt:ph - tb, tl:pw - tr])
+                    else:
+                        page = orient(original, split_ref)
             # Downsample after cropping so pixels outside the paper cannot
             # bleed into the raster passed to the OCR engine.
             ocr, split_ref.ocr_scale = _downscale_for_ocr(page, dpi)

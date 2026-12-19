@@ -9,8 +9,10 @@ from .exceptions import (
     BackendUnavailableError,
 )
 from .backend import (
+    _append_image_page,
     decide_page_mode as _internal_decide_page_mode,
     encode_page_pdf as _internal_encode_page_pdf,
+    encode_page_stream as _internal_encode_page_stream,
     build_text_overlay as _internal_build_text_overlay,
     _encode_gray_flate_page_pdf,
 )
@@ -116,9 +118,9 @@ class InternalSearchablePdfBuilder:
         mode = mode or self.mode
         if mode == "auto":
             mode = _internal_decide_page_mode(img_bgr, lines)
-        pdf_bytes = _internal_encode_page_pdf(img_bgr, mode, self.compress)
+        stream = _internal_encode_page_stream(img_bgr, mode, self.compress)
         h, w = img_bgr.shape[:2]
-        self._pages.append({"pdf": pdf_bytes, "w": w, "h": h, "lines": lines})
+        self._pages.append({"stream": stream, "w": w, "h": h, "lines": lines})
         return mode
 
     def save(self, output_path: str):
@@ -130,18 +132,23 @@ class InternalSearchablePdfBuilder:
         overlay_bytes = _internal_build_text_overlay(
             [(p["w"], p["h"], p["lines"]) for p in self._pages], self.font_path
         )
-        out = pikepdf.new()
-        sources = [pikepdf.open(BytesIO(p["pdf"])) for p in self._pages]
-        try:
-            for src in sources:
-                out.pages.extend(src.pages)
+        with pikepdf.new() as out:
+            for p in self._pages:
+                _append_image_page(out, p["stream"])
             with pikepdf.open(BytesIO(overlay_bytes)) as text_pdf:
-                for page, tpage in zip(out.pages, text_pdf.pages):
-                    page.add_overlay(tpage)
-                out.save(output_path)
-        finally:
-            for src in sources:
-                src.close()
+                for i, (page, tpage) in enumerate(zip(out.pages, text_pdf.pages)):
+                    form = tpage.as_form_xobject()
+                    placed = page.add_resource(
+                        form, pikepdf.Name.XObject, name=pikepdf.Name(f"/HPText{i}")
+                    )
+                    rect = pikepdf.Rectangle(page.trimbox)
+                    content = page.calc_form_xobject_placement(
+                        form, placed, rect, allow_shrink=True, allow_expand=True
+                    )
+                    page.contents_add(b"q\n", prepend=True)
+                    page.contents_add(b"Q\n", prepend=False)
+                    page.contents_add(content, prepend=False)
+                out.save(output_path, deterministic_id=True)
 
 
 @dataclass

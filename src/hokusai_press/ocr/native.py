@@ -146,6 +146,25 @@ def _ndl_args(base_dir: Path, device: str) -> argparse.Namespace:
     )
 
 
+def _detections_to_layout_boxes(detections: list[dict[str, Any]]) -> list[LayoutBox]:
+    layout_boxes: list[LayoutBox] = []
+    for item in detections:
+        class_id = int(item["class_index"])
+        label = _NDL_LAYOUT_LABELS.get(class_id)
+        if label is None:
+            continue
+        x0, y0, x1, y1 = (float(v) for v in item["box"])
+        layout_boxes.append({
+            "box": (x0, y0, x1, y1),
+            "label": label,
+            "raw_label": str(item.get("class_name", "")),
+            "class_id": class_id,
+            "score": float(item.get("confidence", 0.0)),
+            "source": "ndlocr-lite",
+        })
+    return layout_boxes
+
+
 class NdlocrLiteEngine:
     """Official NDL-OCR Lite DEIMv2 detector plus PARSeq cascade."""
 
@@ -195,25 +214,17 @@ class NdlocrLiteEngine:
                 "source": "ndlocr-lite",
             })
 
-        layout_boxes: list[LayoutBox] = []
-        for item in detections:
-            class_id = int(item["class_index"])
-            label = _NDL_LAYOUT_LABELS.get(class_id)
-            if label is None:
-                continue
-            x0, y0, x1, y1 = (float(v) for v in item["box"])
-            layout_boxes.append({
-                "box": (x0, y0, x1, y1),
-                "label": label,
-                "raw_label": str(item.get("class_name", "")),
-                "class_id": class_id,
-                "score": float(item.get("confidence", 0.0)),
-                "source": "ndlocr-lite",
-            })
-        return {"lines": lines, "layout_boxes": layout_boxes, "raw": result}
+        return {
+            "lines": lines,
+            "layout_boxes": _detections_to_layout_boxes(detections),
+            "raw": result,
+        }
 
     def recognize_text(self, image_bgr) -> list[OCRLine]:
         return self(image_bgr).get("lines", [])
 
     def analyze_layout(self, image_bgr) -> list[LayoutBox]:
-        return self(image_bgr).get("layout_boxes", [])
+        image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+        with self._lock:
+            detections = [dict(item) for item in self._detector.detect(image_rgb)]
+        return _detections_to_layout_boxes(detections)

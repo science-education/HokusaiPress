@@ -1,6 +1,8 @@
 import logging
 import os
+from dataclasses import dataclass
 from importlib import resources
+from typing import Any
 import cv2
 import numpy as np
 from PIL import Image
@@ -20,15 +22,20 @@ AUTO_COLOR_CHROMA_STD = 16.0
 
 def is_bilevel(img_bgr: np.ndarray) -> bool:
     """True if the image only contains pure black and pure white pixels."""
-    vals = np.unique(img_bgr)
-    return len(vals) <= 2 and bool(np.isin(vals, (0, 255)).all())
+    if img_bgr.size == 0:
+        return True
+    if img_bgr.dtype != np.uint8:
+        vals = np.unique(img_bgr)
+        return len(vals) <= 2 and bool(np.isin(vals, (0, 255)).all())
+    flat = img_bgr.reshape(-1, 1) if img_bgr.ndim == 3 else img_bgr
+    return cv2.countNonZero(cv2.inRange(flat, 1, 254)) == 0
 
 
-def binarize(img_bgr: np.ndarray) -> np.ndarray:
+def binarize(img_bgr: np.ndarray, *, copy: bool = True) -> np.ndarray:
     """Return a {0,255} uint8 single-channel image (Otsu; bilevel passthrough)."""
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if img_bgr.ndim == 3 else img_bgr
     if is_bilevel(gray):
-        return gray.copy()
+        return gray.copy() if copy else gray
     _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     return binary
 
@@ -64,9 +71,8 @@ def _has_photo(img_bgr: np.ndarray, lines: list) -> bool:
 def _is_color(img_bgr: np.ndarray) -> bool:
     """True when the page has real color content, not just paper tint."""
     lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB)
-    chroma_std = (
-        lab[..., 1].astype(np.float32).std() + lab[..., 2].astype(np.float32).std()
-    )
+    _, std = cv2.meanStdDev(lab)
+    chroma_std = float(std[1, 0] + std[2, 0])
     return chroma_std > AUTO_COLOR_CHROMA_STD
 
 
@@ -79,17 +85,80 @@ def decide_page_mode(img_bgr: np.ndarray, lines: list) -> str:
     return "bw"
 
 
-def _encode_g4(binary: np.ndarray) -> bytes:
-    """Encode binary image to CCITT G4 PDF Stream and return PDF bytes."""
+@dataclass(frozen=True, slots=True)
+class _EncodedImageStream:
+    """Compressed image bytes and PDF Image XObject metadata."""
+
+    data: bytes
+    filter_name: str
+    width: int
+    height: int
+    colorspace: str
+    bits_per_component: int
+    decode_parms: dict[str, Any] | None = None
+    smask: "_EncodedImageStream | None" = None
+    page_size: tuple[int, int] | None = None
+
+
+def _build_image_xobject(pdf, spec: _EncodedImageStream):
+    """Construct a pikepdf Image XObject Stream directly inside ``pdf``."""
     import pikepdf
 
+    kwargs: dict[str, Any] = {
+        "Filter": pikepdf.Name(spec.filter_name),
+        "Type": pikepdf.Name("/XObject"),
+        "Subtype": pikepdf.Name("/Image"),
+        "Width": spec.width,
+        "Height": spec.height,
+        "ColorSpace": pikepdf.Name(spec.colorspace),
+        "BitsPerComponent": spec.bits_per_component,
+    }
+    if spec.decode_parms is not None:
+        kwargs["DecodeParms"] = pikepdf.Dictionary(**spec.decode_parms)
+    if spec.smask is not None:
+        smask_stream = _build_image_xobject(pdf, spec.smask)
+        kwargs["SMask"] = pdf.make_indirect(smask_stream)
+    return pikepdf.Stream(pdf, spec.data, **kwargs)
+
+
+def _append_image_page(pdf, spec: _EncodedImageStream):
+    """Append a single image page backed by ``spec`` directly to ``pdf``."""
+    import pikepdf
+
+    image = _build_image_xobject(pdf, spec)
+    content = pikepdf.Stream(
+        pdf, f"q {spec.width} 0 0 {spec.height} 0 0 cm /Im0 Do Q".encode()
+    )
+    page_size = spec.page_size if spec.page_size is not None else (spec.width, spec.height)
+    page = pdf.add_blank_page(page_size=page_size)
+    page.obj.Resources = pikepdf.Dictionary(
+        XObject=pikepdf.Dictionary(Im0=pdf.make_indirect(image))
+    )
+    page.obj.Contents = pdf.make_indirect(content)
+    return page
+
+
+def _wrap_stream_as_pdf(spec: _EncodedImageStream) -> bytes:
+    """Serialize a single ``_EncodedImageStream`` as a standalone PDF byte string."""
+    import pikepdf
+
+    with pikepdf.new() as pdf:
+        _append_image_page(pdf, spec)
+        out_buf = BytesIO()
+        pdf.save(out_buf, deterministic_id=True)
+        return out_buf.getvalue()
+
+
+def _encode_g4_stream(binary: np.ndarray) -> _EncodedImageStream:
+    """Encode binary image to raw CCITT G4 stream payload and metadata."""
     if not isinstance(binary, np.ndarray):
         raise TypeError("binary must be a numpy.ndarray")
     if binary.ndim != 2 or binary.dtype != np.uint8:
         raise ValueError("binary must be an HxW uint8 array")
 
     h, w = binary.shape
-    pil = Image.fromarray(binary).convert("1")
+    packed = np.packbits(binary > 0, axis=1)
+    pil = Image.frombytes("1", (w, h), packed.tobytes())
     buf = BytesIO()
     pil.save(
         buf, format="TIFF", compression="group4",
@@ -104,41 +173,67 @@ def _encode_g4(binary: np.ndarray) -> bytes:
         byte_count = t.tag_v2[279][0]
         g4_data = tiff_bytes[offset:offset+byte_count]
 
-    pdf = pikepdf.new()
-    decode_parms = pikepdf.Dictionary(
-        K=-1,
-        Columns=w,
-        Rows=h,
-        BlackIs1=True
+    return _EncodedImageStream(
+        data=g4_data,
+        filter_name="/CCITTFaxDecode",
+        width=w,
+        height=h,
+        colorspace="/DeviceGray",
+        bits_per_component=1,
+        decode_parms={
+            "K": -1,
+            "Columns": w,
+            "Rows": h,
+            "BlackIs1": True,
+        },
     )
-    image = pikepdf.Stream(
-        pdf,
-        g4_data,
-        Filter=pikepdf.Name("/CCITTFaxDecode"),
-        DecodeParms=decode_parms,
-        Type=pikepdf.Name("/XObject"),
-        Subtype=pikepdf.Name("/Image"),
-        Width=w,
-        Height=h,
-        ColorSpace=pikepdf.Name("/DeviceGray"),
-        BitsPerComponent=1
+
+
+def _encode_g4(binary: np.ndarray) -> bytes:
+    """Encode binary image to CCITT G4 PDF Stream and return PDF bytes."""
+    return _wrap_stream_as_pdf(_encode_g4_stream(binary))
+
+
+def _encode_jbig2_stream(binary: np.ndarray) -> _EncodedImageStream:
+    """Encode binary image (0=black, 255=white) to raw JBIG2 stream payload."""
+    try:
+        from pyjbig2.api import encode_generic
+    except ImportError as e:
+        raise UnsupportedCodecError(
+            "jbig2 compression requested but 'pyjbig2' package is not available."
+        ) from e
+
+    if not isinstance(binary, np.ndarray) or binary.ndim != 2:
+        raise ValueError("binary must be a non-empty 2D numpy array")
+    h, w = binary.shape
+    if h == 0 or w == 0:
+        raise ValueError("binary dimensions must be non-zero")
+
+    # Input bitmap: 0 = black, 255 = white (HokusaiPress / OpenCV convention).
+    # JBIG2 polarity: 1 = black (foreground), 0 = white (background).
+    if binary.dtype == bool:
+        binary_map = binary.astype(np.uint8)
+    else:
+        binary_map = (binary == 0).astype(np.uint8)
+
+    data = encode_generic(binary_map)
+    return _EncodedImageStream(
+        data=data,
+        filter_name="/JBIG2Decode",
+        width=w,
+        height=h,
+        colorspace="/DeviceGray",
+        bits_per_component=1,
+        page_size=(min(max(3, w), 14400), min(max(3, h), 14400)),
     )
-    content = pikepdf.Stream(pdf, f"q {w} 0 0 {h} 0 0 cm /Im0 Do Q".encode())
-    page = pdf.add_blank_page(page_size=(w, h))
-    page.obj.Resources = pikepdf.Dictionary(
-        XObject=pikepdf.Dictionary(Im0=pdf.make_indirect(image))
-    )
-    page.obj.Contents = pdf.make_indirect(content)
-
-    out_buf = BytesIO()
-    pdf.save(out_buf)
-    return out_buf.getvalue()
 
 
-def _encode_jpeg(img_bgr: np.ndarray, color_mode: str, jpeg_quality: int = 85) -> bytes:
-    """Encode grayscale/color image to JPEG PDF Stream and return PDF bytes."""
-    import pikepdf
-
+def _encode_jpeg_stream(
+    img_bgr: np.ndarray,
+    color_mode: str,
+    jpeg_quality: int = 85,
+) -> _EncodedImageStream:
+    """Encode grayscale/color image to raw JPEG stream payload and metadata."""
     if not isinstance(img_bgr, np.ndarray):
         raise TypeError("img_bgr must be a numpy.ndarray")
     if img_bgr.ndim not in (2, 3) or img_bgr.dtype != np.uint8:
@@ -160,84 +255,98 @@ def _encode_jpeg(img_bgr: np.ndarray, color_mode: str, jpeg_quality: int = 85) -
     if not ok:
         raise RuntimeError("JPEG encoding failed")
 
-    jpg_bytes = jpg.tobytes()
-
-    pdf = pikepdf.new()
-    image = pikepdf.Stream(
-        pdf,
-        jpg_bytes,
-        Filter=pikepdf.Name("/DCTDecode"),
-        Type=pikepdf.Name("/XObject"),
-        Subtype=pikepdf.Name("/Image"),
-        Width=w,
-        Height=h,
-        ColorSpace=pikepdf.Name(colorspace),
-        BitsPerComponent=8
+    return _EncodedImageStream(
+        data=jpg.tobytes(),
+        filter_name="/DCTDecode",
+        width=w,
+        height=h,
+        colorspace=colorspace,
+        bits_per_component=8,
     )
-    content = pikepdf.Stream(pdf, f"q {w} 0 0 {h} 0 0 cm /Im0 Do Q".encode())
-    page = pdf.add_blank_page(page_size=(w, h))
-    page.obj.Resources = pikepdf.Dictionary(
-        XObject=pikepdf.Dictionary(Im0=pdf.make_indirect(image))
-    )
-    page.obj.Contents = pdf.make_indirect(content)
-
-    out_buf = BytesIO()
-    pdf.save(out_buf)
-    return out_buf.getvalue()
 
 
-def encode_page_pdf(img_bgr: np.ndarray, mode: str, compress: str, jpeg_quality: int = 85) -> bytes:
-    """Encode one page image as a single-page PDF (no text layer) using internal backend."""
+def _encode_jpeg(img_bgr: np.ndarray, color_mode: str, jpeg_quality: int = 85) -> bytes:
+    """Encode grayscale/color image to JPEG PDF Stream and return PDF bytes."""
+    return _wrap_stream_as_pdf(_encode_jpeg_stream(img_bgr, color_mode, jpeg_quality))
+
+
+def encode_page_stream(
+    img_bgr: np.ndarray,
+    mode: str,
+    compress: str,
+    jpeg_quality: int = 85,
+) -> _EncodedImageStream:
+    """Encode one page image as a raw PDF Image XObject stream specification."""
     if mode not in ("bw", "gray", "color"):
         raise UnsupportedCodecError(f"Unsupported PDF mode: {mode}")
 
     if mode == "bw":
-        binary = binarize(img_bgr)
+        binary = binarize(img_bgr, copy=False)
         if compress == "jbig2":
-            try:
-                from pyjbig2.api import page_pdf_jbig2
-            except ImportError as e:
-                raise UnsupportedCodecError(
-                    "jbig2 compression requested but 'pyjbig2' package is not available."
-                ) from e
-            return page_pdf_jbig2(binary)
+            return _encode_jbig2_stream(binary)
         elif compress == "g4":
-            return _encode_g4(binary)
+            return _encode_g4_stream(binary)
         else:
             raise UnsupportedCodecError(f"Unsupported compression codec for bw mode: {compress}")
 
     # mode in ("gray", "color")
-    return _encode_jpeg(img_bgr, mode, jpeg_quality)
+    return _encode_jpeg_stream(img_bgr, mode, jpeg_quality)
+
+
+def encode_page_pdf(img_bgr: np.ndarray, mode: str, compress: str, jpeg_quality: int = 85) -> bytes:
+    """Encode one page image as a single-page PDF (no text layer) using internal backend."""
+    return _wrap_stream_as_pdf(encode_page_stream(img_bgr, mode, compress, jpeg_quality))
+
+
+def _encode_gray_flate_stream(gray: np.ndarray) -> _EncodedImageStream:
+    """Encode an 8-bit DeviceGray image to a raw FlateDecode stream payload."""
+    if gray.dtype != np.uint8 or gray.ndim != 2:
+        raise ValueError("gray must be an HxW uint8 array")
+    h, w = gray.shape
+    return _EncodedImageStream(
+        data=zlib.compress(np.ascontiguousarray(gray).tobytes()),
+        filter_name="/FlateDecode",
+        width=w,
+        height=h,
+        colorspace="/DeviceGray",
+        bits_per_component=8,
+    )
 
 
 def _encode_gray_flate_page_pdf(gray: np.ndarray) -> bytes:
     """Single-page PDF containing an 8-bit DeviceGray FlateDecode image."""
-    import pikepdf
+    return _wrap_stream_as_pdf(_encode_gray_flate_stream(gray))
 
-    if gray.dtype != np.uint8 or gray.ndim != 2:
-        raise ValueError("gray must be an HxW uint8 array")
-    h, w = gray.shape
-    pdf = pikepdf.new()
-    image = pikepdf.Stream(
-        pdf,
-        zlib.compress(np.ascontiguousarray(gray).tobytes()),
-        Filter=pikepdf.Name("/FlateDecode"),
+
+def _encode_masked_image_stream(
+    img_bgr: np.ndarray,
+    alpha_u8: np.ndarray,
+    color_mode: str,
+    jpeg_quality: int = 85,
+) -> _EncodedImageStream:
+    """Encode a JPEG image paired with an 8-bit FlateDecode SMask stream payload."""
+    if img_bgr.ndim not in (2, 3) or img_bgr.dtype != np.uint8:
+        raise ValueError("img_bgr must be uint8 2D or 3D")
+    if alpha_u8.ndim != 2 or alpha_u8.dtype != np.uint8:
+        raise ValueError("alpha_u8 must be HxW uint8")
+    h, w = img_bgr.shape[:2]
+    if alpha_u8.shape != (h, w):
+        raise ValueError("alpha_u8 shape must match img_bgr")
+
+    if color_mode not in ("gray", "color"):
+        raise UnsupportedCodecError(f"Unsupported color mode for masked JPEG: {color_mode}")
+
+    base = _encode_jpeg_stream(img_bgr, color_mode, jpeg_quality)
+    smask = _encode_gray_flate_stream(alpha_u8)
+    return _EncodedImageStream(
+        data=base.data,
+        filter_name=base.filter_name,
+        width=base.width,
+        height=base.height,
+        colorspace=base.colorspace,
+        bits_per_component=base.bits_per_component,
+        smask=smask,
     )
-    image.Type = pikepdf.Name("/XObject")
-    image.Subtype = pikepdf.Name("/Image")
-    image.Width = w
-    image.Height = h
-    image.ColorSpace = pikepdf.Name("/DeviceGray")
-    image.BitsPerComponent = 8
-    content = pikepdf.Stream(pdf, f"q {w} 0 0 {h} 0 0 cm /Im0 Do Q".encode())
-    page = pdf.add_blank_page(page_size=(w, h))
-    page.obj.Resources = pikepdf.Dictionary(
-        XObject=pikepdf.Dictionary(Im0=pdf.make_indirect(image))
-    )
-    page.obj.Contents = pdf.make_indirect(content)
-    buf = BytesIO()
-    pdf.save(buf)
-    return buf.getvalue()
 
 
 def encode_masked_image_pdf(
@@ -247,64 +356,9 @@ def encode_masked_image_pdf(
     jpeg_quality: int = 85,
 ) -> bytes:
     """Single-page PDF containing a JPEG image with an 8-bit FlateDecode SMask."""
-    import pikepdf
-
-    if img_bgr.ndim not in (2, 3) or img_bgr.dtype != np.uint8:
-        raise ValueError("img_bgr must be uint8 2D or 3D")
-    if alpha_u8.ndim != 2 or alpha_u8.dtype != np.uint8:
-        raise ValueError("alpha_u8 must be HxW uint8")
-    h, w = img_bgr.shape[:2]
-    if alpha_u8.shape != (h, w):
-        raise ValueError("alpha_u8 shape must match img_bgr")
-
-    if color_mode == "gray":
-        gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if img_bgr.ndim == 3 else img_bgr
-        ok, jpg = cv2.imencode(".jpg", gray, [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality])
-        colorspace = "/DeviceGray"
-    elif color_mode == "color":
-        if img_bgr.ndim != 3:
-            raise UnsupportedCodecError("Color mode requested but image is not 3-channel BGR")
-        ok, jpg = cv2.imencode(".jpg", img_bgr, [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality])
-        colorspace = "/DeviceRGB"
-    else:
-        raise UnsupportedCodecError(f"Unsupported color mode for masked JPEG: {color_mode}")
-
-    if not ok:
-        raise RuntimeError("JPEG encoding failed")
-
-    pdf = pikepdf.new()
-    smask = pikepdf.Stream(
-        pdf,
-        zlib.compress(np.ascontiguousarray(alpha_u8).tobytes()),
-        Filter=pikepdf.Name("/FlateDecode"),
-        Type=pikepdf.Name("/XObject"),
-        Subtype=pikepdf.Name("/Image"),
-        Width=w,
-        Height=h,
-        ColorSpace=pikepdf.Name("/DeviceGray"),
-        BitsPerComponent=8,
+    return _wrap_stream_as_pdf(
+        _encode_masked_image_stream(img_bgr, alpha_u8, color_mode, jpeg_quality)
     )
-    image = pikepdf.Stream(
-        pdf,
-        jpg.tobytes(),
-        Filter=pikepdf.Name("/DCTDecode"),
-        Type=pikepdf.Name("/XObject"),
-        Subtype=pikepdf.Name("/Image"),
-        Width=w,
-        Height=h,
-        ColorSpace=pikepdf.Name(colorspace),
-        BitsPerComponent=8,
-        SMask=pdf.make_indirect(smask),
-    )
-    content = pikepdf.Stream(pdf, f"q {w} 0 0 {h} 0 0 cm /Im0 Do Q".encode())
-    page = pdf.add_blank_page(page_size=(w, h))
-    page.obj.Resources = pikepdf.Dictionary(
-        XObject=pikepdf.Dictionary(Im0=pdf.make_indirect(image))
-    )
-    page.obj.Contents = pdf.make_indirect(content)
-    buf = BytesIO()
-    pdf.save(buf)
-    return buf.getvalue()
 
 
 def discover_font(font_path: str | None = None) -> str:

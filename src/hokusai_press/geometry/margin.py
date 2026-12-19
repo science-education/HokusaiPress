@@ -130,17 +130,47 @@ def paper_normalized(gray: np.ndarray) -> np.ndarray:
     return np.clip(gray.astype(np.float32) * (255.0 / np.maximum(bg, 1.0)), 0.0, 255.0)
 
 
+def _uint8_percentile(arr: np.ndarray, q: float) -> float:
+    """Exact-rank percentile for uint8 arrays via a 256-bin histogram."""
+    flat = arr.ravel()
+    n = flat.size
+    if n == 0:
+        return 0.0
+    hist = np.bincount(flat, minlength=256)
+    cdf = np.cumsum(hist)
+    pos = (q / 100.0) * (n - 1)
+    lo = int(np.floor(pos))
+    hi = int(np.ceil(pos))
+    v_lo = int(np.searchsorted(cdf, lo + 1))
+    if hi == lo:
+        return float(v_lo)
+    v_hi = int(np.searchsorted(cdf, hi + 1))
+    return v_lo + (pos - lo) * (v_hi - v_lo)
+
+
 def half_contrast_cut(norm: np.ndarray, min_ink_px: int = 0) -> "tuple[float, float] | None":
     """(half-contrast cut, Otsu) on a paper-normalized page, or None when the
     page has too little ink to locate its core (under SOFT_EDGE_MIN_INK_FRAC
     of the page, or under min_ink_px pixels when that is given)."""
-    otsu, _ = cv2.threshold(norm.astype(np.uint8), 0, 255,
+    norm_u8 = norm if norm.dtype == np.uint8 else norm.astype(np.uint8)
+    otsu, _ = cv2.threshold(norm_u8, 0, 255,
                             cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    dark = norm[norm <= otsu]
+    otsu_i = int(otsu)
+    hist = np.bincount(norm_u8.ravel(), minlength=256)
+    dark_count = int(hist[:otsu_i + 1].sum())
     need = min_ink_px if min_ink_px > 0 else SOFT_EDGE_MIN_INK_FRAC * norm.size
-    if dark.size < need:
+    if dark_count < need:
         return None
-    core = float(np.percentile(dark, 10))
+    cdf = np.cumsum(hist[:otsu_i + 1])
+    pos = 0.10 * (dark_count - 1)
+    lo = int(np.floor(pos))
+    hi = int(np.ceil(pos))
+    v_lo = int(np.searchsorted(cdf, lo + 1))
+    if hi == lo:
+        core = float(v_lo)
+    else:
+        v_hi = int(np.searchsorted(cdf, hi + 1))
+        core = v_lo + (pos - lo) * (v_hi - v_lo)
     return (core + 255.0) / 2.0, float(otsu)
 
 
@@ -156,11 +186,13 @@ def _edge_ramp(gray: np.ndarray) -> "float | None":
         return None
     half, otsu = cut
     core = (norm <= half).astype(np.uint8)
-    ring = cv2.dilate(core, np.ones((3, 3), np.uint8)) - core
-    perimeter = int(np.count_nonzero(ring))
+    k3 = np.ones((3, 3), np.uint8)
+    dil3 = cv2.dilate(core, k3)
+    perimeter = int(np.count_nonzero(dil3 - core))
     if perimeter == 0:
         return None
-    near = cv2.dilate(core, np.ones((5, 5), np.uint8)) > 0
+    # Two 3x3 square dilations equal one 5x5 square dilation.
+    near = cv2.dilate(dil3, k3) > 0
     ramp = int(np.count_nonzero((norm > half) & (norm <= otsu) & near))
     return ramp / perimeter
 
@@ -173,7 +205,8 @@ def document_ink_profile(grays, measure_soft_edge: bool = True) -> "tuple[int | 
     for g in grays:
         if g is None or g.ndim != 2 or not g.size:
             continue
-        if not np.any((g > 0) & (g < 255)):
+        sample = g[::8, ::8]
+        if not np.any((sample > 0) & (sample < 255)) and not np.any((g > 0) & (g < 255)):
             continue
         o, _ = cv2.threshold(g, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         otsus.append(int(o))
@@ -236,38 +269,55 @@ def remove_edge_shadows(img: np.ndarray, *, protected: Box | None = None) -> np.
     # Remove fragmented binding lines FIRST, from the pristine ink: the shadow
     # rule below would otherwise eat a line's solid core and leave short dashes
     # whose vertical extent no longer reads as a line (near-blank pages only).
-    img = whiten_scanner_bed(img)
-    img = _remove_fragmented_edge_lines(img)
+    from ..source import scanner_bed_mask
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    bed = scanner_bed_mask(gray)
+    if bed is not None:
+        img = img.copy()
+        img[bed] = 255
+        if img.ndim == 3:
+            gray = gray.copy()
+            gray[bed] = 255
+        else:
+            gray = img
+    img, gray, binv = _remove_fragmented_edge_lines_with_gray(img, gray)
     h, w = gray.shape
     # absolute-floored "ink" mask (not raw Otsu): on a near-blank page this keeps
     # only the genuinely dark edge line as a component, so it is whitened cleanly
     # instead of drowning in show-through noise.
-    binv = (gray <= ink_threshold(gray)).astype(np.uint8)
+    if binv is None:
+        binv = (gray <= ink_threshold(gray)).astype(np.uint8)
     n, lbl, stats, _ = cv2.connectedComponentsWithStats(binv, connectivity=8)
+    if n <= 1:
+        return img
     ew, eh = w * SHADOW_EDGE_FRAC, h * SHADOW_EDGE_FRAC
     xew, xeh = w * EXTREME_EDGE_FRAC, h * EXTREME_EDGE_FRAC
-    out = img.copy()
-    protected_labels = set()
+    xs, ys, cws, chs = stats[1:, 0], stats[1:, 1], stats[1:, 2], stats[1:, 3]
+    v = ((chs >= SHADOW_SIDE_FRAC * h) & (cws <= SHADOW_THIN_FRAC * w)
+         & ((xs <= ew) | (xs + cws >= w - ew)))
+    hsh = ((cws >= SHADOW_SIDE_FRAC * w) & (chs <= SHADOW_THIN_FRAC * h)
+           & ((ys <= eh) | (ys + chs >= h - eh)))
+    xv = ((chs >= EXTREME_SIDE_FRAC * h) & (cws <= EXTREME_THIN_FRAC * w)
+          & ((xs <= xew) | (xs + cws >= w - xew)))
+    xh = ((cws >= EXTREME_SIDE_FRAC * w) & (chs <= EXTREME_THIN_FRAC * h)
+          & ((ys <= xeh) | (ys + chs >= h - xeh)))
+    matched = np.flatnonzero(v | hsh | xv | xh) + 1
+    if matched.size == 0:
+        return img
     if protected is not None:
         x0 = max(0, int(np.floor(protected.x0)))
         y0 = max(0, int(np.floor(protected.y0)))
         x1 = min(w, int(np.ceil(protected.x1)))
         y1 = min(h, int(np.ceil(protected.y1)))
         if x0 < x1 and y0 < y1:
-            protected_labels.update(np.unique(lbl[y0:y1, x0:x1]))
-    for i in range(1, n):
-        x, y, cw, ch, _ = stats[i]
-        v = (ch >= SHADOW_SIDE_FRAC * h and cw <= SHADOW_THIN_FRAC * w
-             and (x <= ew or x + cw >= w - ew))
-        hsh = (cw >= SHADOW_SIDE_FRAC * w and ch <= SHADOW_THIN_FRAC * h
-               and (y <= eh or y + ch >= h - eh))
-        xv = (ch >= EXTREME_SIDE_FRAC * h and cw <= EXTREME_THIN_FRAC * w
-              and (x <= xew or x + cw >= w - xew))
-        xh = (cw >= EXTREME_SIDE_FRAC * w and ch <= EXTREME_THIN_FRAC * h
-              and (y <= xeh or y + ch >= h - xeh))
-        if (v or hsh or xv or xh) and i not in protected_labels:
-            out[lbl == i] = 255
+            protected_labels = set(np.unique(lbl[y0:y1, x0:x1]).tolist())
+            matched = np.array([i for i in matched.tolist() if i not in protected_labels], dtype=np.int32)
+            if matched.size == 0:
+                return img
+    out = img.copy()
+    for i in matched.tolist():
+        x, y, cw, ch = int(stats[i, 0]), int(stats[i, 1]), int(stats[i, 2]), int(stats[i, 3])
+        out[y:y + ch, x:x + cw][lbl[y:y + ch, x:x + cw] == i] = 255
     return out
 
 
@@ -311,16 +361,23 @@ def _dark_columns(gray: np.ndarray, axis: int) -> np.ndarray:
     """Boolean profile over `axis` (0=columns/x, 1=rows/y): True where the line
     has ink (<= ink_threshold) spanning >= SHADOW_BAND_MIN_H of the cross extent,
     restricted to the outer SHADOW_BAND_EDGE_FRAC at either end."""
-    binv = (gray <= ink_threshold(gray)).astype(np.uint8)
-    cross = binv.shape[0] if axis == 0 else binv.shape[1]
-    counts = binv.sum(axis=0 if axis == 0 else 1)
-    n = counts.size
-    dark = counts >= SHADOW_BAND_MIN_H * cross
-    ew = int(n * SHADOW_BAND_EDGE_FRAC)
-    mask = np.zeros(n, dtype=bool)
-    if ew > 0:
-        mask[:ew] = dark[:ew]
-        mask[n - ew:] = dark[n - ew:]
+    h, w = gray.shape
+    if axis == 0:
+        ew = int(w * SHADOW_BAND_EDGE_FRAC)
+        mask = np.zeros(w, dtype=bool)
+        if ew > 0:
+            thr = ink_threshold(gray)
+            need = SHADOW_BAND_MIN_H * h
+            mask[:ew] = (gray[:, :ew] <= thr).sum(axis=0) >= need
+            mask[w - ew:] = (gray[:, w - ew:] <= thr).sum(axis=0) >= need
+        return mask
+    eh = int(h * SHADOW_BAND_EDGE_FRAC)
+    mask = np.zeros(h, dtype=bool)
+    if eh > 0:
+        thr = ink_threshold(gray)
+        need = SHADOW_BAND_MIN_H * w
+        mask[:eh] = (gray[:eh, :] <= thr).sum(axis=1) >= need
+        mask[h - eh:] = (gray[h - eh:, :] <= thr).sum(axis=1) >= need
     return mask
 
 
@@ -470,7 +527,7 @@ def region_shadow_mask(gray: np.ndarray, regions) -> np.ndarray:
     # that page's crop -- the "page sizes aren't uniform" symptom.
     bands = ([(0, w)] if tb is None else
              ((0, max(0, int(tb.x0))), (min(w, int(tb.x1)), w)))
-    dark = (gray <= ink_threshold(gray)).astype(np.uint8)
+    thr = ink_threshold(gray)
     halo = SHADOW_COL_HALO_PX
     # Bridge tiny (a few px) vertical gaps before labeling components: a scan-
     # dust speck or anti-aliasing dip can break one physical stroke into 2-3
@@ -481,7 +538,7 @@ def region_shadow_mask(gray: np.ndarray, regions) -> np.ndarray:
     # smaller than the spacing between genuinely separate marginal marks (e.g.
     # sparse text dots, tens of px apart), so it never merges unrelated content.
     gap_kernel = np.ones((10, 1), np.uint8)
-    paper = float(np.percentile(gray, 90))
+    paper = _uint8_percentile(gray, 90)
     for a, b in bands:
         if b - a < 1:
             continue
@@ -494,19 +551,23 @@ def region_shadow_mask(gray: np.ndarray, regions) -> np.ndarray:
         guard = max(32, 2 * halo + 2)
         ea = max(0, a - guard) if a > 0 else a
         eb = min(w, b + guard) if b < w else b
-        band = cv2.dilate(dark[:, ea:eb], gap_kernel)
+        band_dark = (gray[:, ea:eb] <= thr).astype(np.uint8)
+        band = cv2.dilate(band_dark, gap_kernel)
         n, lbl, stats, _ = cv2.connectedComponentsWithStats(band, connectivity=8)
-        protected_labels: set[int] = set()
+        if n <= 1:
+            continue
+        heights = stats[1:, 3]
+        widths = stats[1:, 2]
+        cand = (heights >= SHADOW_MIN_HEIGHT_PX) & (heights >= SHADOW_ASPECT_MIN * widths)
+        if not np.any(cand):
+            continue
+        prot = np.zeros(n, dtype=bool)
         if a > ea:  # right margin: protect components reaching left into content
-            protected_labels.update(int(v) for v in np.unique(lbl[:, :a - ea]) if v)
+            prot[lbl[:, :a - ea]] = True
         if eb > b:  # left margin: protect components reaching right into content
-            protected_labels.update(int(v) for v in np.unique(lbl[:, b - ea:]) if v)
-        line_labels = [
-            i for i in range(1, n)
-            if stats[i, 3] >= SHADOW_MIN_HEIGHT_PX
-            and stats[i, 3] >= SHADOW_ASPECT_MIN * stats[i, 2]
-            and i not in protected_labels
-        ]
+            prot[lbl[:, b - ea:]] = True
+        prot[0] = False
+        line_labels = (np.flatnonzero(cand & ~prot[1:]) + 1).tolist()
         if not line_labels:
             continue
         # Vertical dilation can join a whole column of unrecognized type.
@@ -516,7 +577,7 @@ def region_shadow_mask(gray: np.ndarray, regions) -> np.ndarray:
         for i in line_labels:
             x, y, cw, ch, _ = stats[i]
             member = lbl[y:y + ch, x:x + cw] == i
-            ink = dark[y:y + ch, ea + x:ea + x + cw] * member
+            ink = band_dark[y:y + ch, x:x + cw] * member
             if _has_compact_glyphs(ink, cw):
                 continue
             # The dilated chain of a screen tint's dots is just as tall and
@@ -531,8 +592,10 @@ def region_shadow_mask(gray: np.ndarray, regions) -> np.ndarray:
             shadows.append(i)
         if not shadows:
             continue
-        comp = np.isin(lbl, shadows)
-        comp = cv2.dilate(comp.astype(np.uint8), np.ones((1, 2 * halo + 1), np.uint8)) > 0
+        lut = np.zeros(n, dtype=np.uint8)
+        lut[shadows] = 1
+        comp = lut[lbl]
+        comp = cv2.dilate(comp, np.ones((1, 2 * halo + 1), np.uint8)) > 0
         out[:, a:b] |= comp[:, a - ea:b - ea]
     # protect figures/photos: never whiten inside a non-text region
     for r in regions or []:
@@ -595,24 +658,17 @@ EDGE_LINE_MAX_GROUP = 0.05       # safety cap: a line group is < 5% of page widt
 EDGE_LINE_HALO_FRAC = 0.002      # whiten this many px BEYOND the group (penumbra)
 
 
-def _remove_fragmented_edge_lines(img: np.ndarray) -> np.ndarray:
-    """Whiten a thin binding/ADF line in the L/R margin of a near-blank page.
-
-    Detection is by column projection (a column whose ink spans >=25% of the page
-    height is a line column), and a grouped run of line columns is whitened (whole
-    column + halo) only when its average horizontal ink thickness is small -- a
-    slant-tolerant test that keeps a thin binding line while sparing a (much
-    thicker) 縦書き text column. Gated on near-blank so dense pages are untouched.
-    """
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+def _remove_fragmented_edge_lines_with_gray(
+    img: np.ndarray, gray: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Helper returning (img, gray, binv) where binv is None if edits were made."""
     thr = ink_threshold(gray)
     binv = (gray <= thr).astype(np.uint8)
     if binv.mean() > EDGE_LINE_TRIGGER_FRAC:        # not near-blank -> leave it
-        return img
+        return img, gray, binv
     h, w = gray.shape
     ew = int(w * EDGE_LINE_BAND_FRAC)
     halo = max(2, int(w * EDGE_LINE_HALO_FRAC))
-    out = img.copy()
     cols = list(range(0, ew)) + list(range(w - ew, w))
     line_cols = []
     for x in cols:
@@ -623,7 +679,7 @@ def _remove_fragmented_edge_lines(img: np.ndarray) -> np.ndarray:
         if span >= EDGE_LINE_MIN_H * h and ys.size >= EDGE_LINE_MIN_OCCUPANCY * span:
             line_cols.append(x)
     if not line_cols:
-        return out
+        return img, gray, binv
     # group consecutive line columns (bridge gaps up to the halo), whiten thin ones
     groups = []
     a = p = line_cols[0]
@@ -633,6 +689,7 @@ def _remove_fragmented_edge_lines(img: np.ndarray) -> np.ndarray:
         else:
             groups.append((a, p)); a = p = x
     groups.append((a, p))
+    slices = []
     for a, b in groups:
         width = b - a + 1
         if width > EDGE_LINE_MAX_GROUP * w:
@@ -642,7 +699,32 @@ def _remove_fragmented_edge_lines(img: np.ndarray) -> np.ndarray:
         guard = max(width, 2 * halo)
         if _has_compact_glyphs(binv[:, max(0, a - guard):min(w, b + 1 + guard)], width):
             continue
-        out[:, max(0, a - halo):min(w, b + 1 + halo)] = 255
+        slices.append((max(0, a - halo), min(w, b + 1 + halo)))
+    if not slices:
+        return img, gray, binv
+    out = img.copy()
+    for c0, c1 in slices:
+        out[:, c0:c1] = 255
+    if img.ndim == 3:
+        out_gray = gray.copy()
+        for c0, c1 in slices:
+            out_gray[:, c0:c1] = 255
+    else:
+        out_gray = out
+    return out, out_gray, None
+
+
+def _remove_fragmented_edge_lines(img: np.ndarray) -> np.ndarray:
+    """Whiten a thin binding/ADF line in the L/R margin of a near-blank page.
+
+    Detection is by column projection (a column whose ink spans >=25% of the page
+    height is a line column), and a grouped run of line columns is whitened (whole
+    column + halo) only when its average horizontal ink thickness is small -- a
+    slant-tolerant test that keeps a thin binding line while sparing a (much
+    thicker) 縦書き text column. Gated on near-blank so dense pages are untouched.
+    """
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    out, _, _ = _remove_fragmented_edge_lines_with_gray(img, gray)
     return out
 
 
@@ -683,18 +765,16 @@ def find_content_box(img_bgr: np.ndarray, deskew: Deskew, *, remove_shadows: boo
     h, w = binary.shape
     n, _, stats, _ = components
     min_area = SPECKLE_AREA_FRAC * h * w
-    xs0, ys0, xs1, ys1 = [], [], [], []
-    for i in range(1, n):
-        x, y, cw, ch, area = stats[i]
-        if area < min_area:
-            continue
-        # drop components touching the image border (scan surround)
-        if x == 0 or y == 0 or x + cw == w or y + ch == h:
-            continue
-        xs0.append(x); ys0.append(y); xs1.append(x + cw); ys1.append(y + ch)
-    if not xs0:
+    if n <= 1:
         return Margin(content=Box(0.0, 0.0, float(w), float(h)), confidence=0.0)
-    content = Box(float(min(xs0)), float(min(ys0)), float(max(xs1)), float(max(ys1)))
+    xs, ys, cws, chs, areas = stats[1:].T
+    # drop components touching the image border (scan surround)
+    keep = (areas >= min_area) & (xs > 0) & (ys > 0) & (xs + cws < w) & (ys + chs < h)
+    if not np.any(keep):
+        return Margin(content=Box(0.0, 0.0, float(w), float(h)), confidence=0.0)
+    kx, ky, kw, kh = xs[keep], ys[keep], cws[keep], chs[keep]
+    content = Box(float(kx.min()), float(ky.min()),
+                  float((kx + kw).max()), float((ky + kh).max()))
     # confidence: how much of the page the content fills (a sane scan fills a
     # large, central fraction; tiny or full-bleed boxes are suspicious)
     fill = (content.width * content.height) / (w * h)
@@ -789,24 +869,51 @@ def _marginal_text_rows(
     stats: np.ndarray, w: int, h: int, top: float, bottom: float, body_h: float = 0.0,
 ) -> list[Box]:
     """Find short horizontal runs of glyphs in the outer top or bottom band."""
+    if len(stats) <= 1:
+        return []
     x, y, cw, ch, area = stats[1:].T
     edges = ((y + ch <= top) & (y < 0.12 * h)) | ((y >= bottom) & (y + ch > 0.88 * h))
     valid = ((x > 0) & (x + cw < w) & (y > 0) & (y + ch < h)
              & (ch >= 0.003 * h) & (ch <= 0.035 * h)
              & (cw >= 0.18 * ch) & (cw <= 4.5 * ch) & (area >= 0.14 * cw * ch) & edges)
-    glyphs = [tuple(map(int, row)) for row in np.column_stack((x, y, x + cw, y + ch))[valid]]
+    if not np.any(valid):
+        return []
+    gx0 = x[valid].astype(np.int64)
+    gy0 = y[valid].astype(np.int64)
+    gx1 = (x[valid] + cw[valid]).astype(np.int64)
+    gy1 = (y[valid] + ch[valid]).astype(np.int64)
+    gh = gy1 - gy0
+
+    # Sort once by baseline y1 so each anchor queries only a local y1 window.
+    by_y1 = np.argsort(gy1, kind="stable")
+    gx0, gy0, gx1, gy1, gh = gx0[by_y1], gy0[by_y1], gx1[by_y1], gy1[by_y1], gh[by_y1]
     min_anchor_h = max(0.0075 * h, 0.55 * body_h)
     min_short_h = max(0.010 * h, 0.65 * body_h)
+
+    anchor_order = np.argsort(-gh, kind="stable")
+    used = np.zeros(gh.size, dtype=bool)
     rows = []
-    while glyphs:
-        anchor = max(glyphs, key=lambda g: g[3] - g[1])
-        height = anchor[3] - anchor[1]
+    for a_idx in anchor_order.tolist():
+        if used[a_idx]:
+            continue
+        height = int(gh[a_idx])
         if height < min_anchor_h:
             break
-        line = sorted(g for g in glyphs if abs(g[3] - anchor[3]) <= 0.35 * height
-                      and g[3] - g[1] >= 0.55 * height)
-        line_set = set(line)
-        glyphs = [g for g in glyphs if g not in line_set]
+        y1_a = int(gy1[a_idx])
+        tol = 0.35 * height
+        # Widen searchsorted bounds by 1 to preserve exact float boundary check.
+        lo = int(np.searchsorted(gy1, y1_a - tol - 1.0, side="left"))
+        hi = int(np.searchsorted(gy1, y1_a + tol + 1.0, side="right"))
+        min_h = 0.55 * height
+        sel = [
+            i for i in range(lo, hi)
+            if not used[i] and abs(int(gy1[i]) - y1_a) <= tol and gh[i] >= min_h
+        ]
+        for i in sel:
+            used[i] = True
+        line = sorted(
+            ((int(gx0[i]), int(gy0[i]), int(gx1[i]), int(gy1[i])) for i in sel)
+        )
         breaks = [i for i in range(1, len(line)) if line[i][0] - line[i - 1][2] > 4 * height]
         starts, ends = [0, *breaks], [*breaks, len(line)]
         for start, end in zip(starts, ends):
@@ -863,56 +970,112 @@ def content_ink_box(img_bgr: np.ndarray, deskew: Deskew, regions=(), *, remove_s
     tiny = TINY_AREA_FRAC * h * w
     ez_x, ez_y = EDGE_ZONE_FRAC * w, EDGE_ZONE_FRAC * h
     lz_x, lz_y = EDGE_LINE_ZONE_FRAC * w, EDGE_LINE_ZONE_FRAC * h
-    kept, dots = [], []
+    kept_arr = np.empty((0, 4), dtype=np.int64)
+    dots_arr = np.empty((0, 4), dtype=np.int64)
     broken = _page_stack_debris_ids(stats, w, h, speck)
     if broken:
         stats = stats.copy()
         stats[list(broken), cv2.CC_STAT_AREA] = 0     # nor a text row, nor halftone
-    for i in range(1, n):
-        x, y, cw, ch, area = (int(v) for v in stats[i])
-        x1, y1 = x + cw, y + ch
-        if area < speck:
-            continue
-        if x == 0 or y == 0 or x1 == w or y1 == h:
-            # scan surround / facing-page text, unless a bleed picture that
-            # reaches well into the page
-            reach = max(x1 if x == 0 else 0, w - x if x1 == w else 0,
-                        y1 if y == 0 else 0, h - y if y1 == h else 0)
-            limit = BLEED_INWARD_FRAC * (w if (x == 0 or x1 == w) else h)
-            if not (reach >= limit and min(cw, ch) >= BLEED_MIN_FRAC * side
-                    and area >= BLEED_MIN_FILL * cw * ch):
-                continue
-        in_edge = x1 <= ez_x or x >= w - ez_x or y1 <= ez_y or y >= h - ez_y
-        if in_edge and area < 4 * tiny:
-            continue                                  # dust in the outer band
-        long_, short = max(cw, ch), max(1, min(cw, ch))
-        in_line_zone = x1 <= lz_x or x >= w - lz_x or y1 <= lz_y or y >= h - lz_y
-        if in_line_zone and long_ / short > LINE_ASPECT_MAX and short < LINE_THIN_FRAC * side:
-            continue                                  # scan edge line
-        (dots if area < tiny else kept).append((x, y, x1, y1))
-    boxes = [Box(float(a), float(b), float(c), float(d)) for a, b, c, d in kept]
+    if n > 1:
+        xs, ys, cws, chs, areas = stats[1:].T
+        x1s = xs + cws
+        y1s = ys + chs
+        ok = areas >= speck
+        touches = (xs == 0) | (ys == 0) | (x1s == w) | (y1s == h)
+        if np.any(ok & touches):
+            reach = np.maximum.reduce([
+                np.where(xs == 0, x1s, 0),
+                np.where(x1s == w, w - xs, 0),
+                np.where(ys == 0, y1s, 0),
+                np.where(y1s == h, h - ys, 0),
+            ])
+            limit = BLEED_INWARD_FRAC * np.where((xs == 0) | (x1s == w), w, h)
+            is_bleed = ((reach >= limit)
+                        & (np.minimum(cws, chs) >= BLEED_MIN_FRAC * side)
+                        & (areas >= BLEED_MIN_FILL * cws.astype(np.float64) * chs))
+            ok &= (~touches) | is_bleed
+        in_edge = (x1s <= ez_x) | (xs >= w - ez_x) | (y1s <= ez_y) | (ys >= h - ez_y)
+        ok &= ~(in_edge & (areas < 4 * tiny))
+        long_ = np.maximum(cws, chs)
+        short = np.maximum(1, np.minimum(cws, chs))
+        in_line_zone = (x1s <= lz_x) | (xs >= w - lz_x) | (y1s <= lz_y) | (ys >= h - lz_y)
+        ok &= ~(in_line_zone & ((long_ / short) > LINE_ASPECT_MAX) & (short < LINE_THIN_FRAC * side))
+        is_dot = ok & (areas < tiny)
+        is_kept = ok & ~is_dot
+        if np.any(is_kept):
+            kept_arr = np.column_stack((xs[is_kept], ys[is_kept], x1s[is_kept], y1s[is_kept])).astype(np.int64)
+        if np.any(is_dot):
+            dots_arr = np.column_stack((xs[is_dot], ys[is_dot], x1s[is_dot], y1s[is_dot])).astype(np.int64)
+
+    boxes = [Box(float(a), float(b), float(c), float(d)) for a, b, c, d in kept_arr.tolist()]
     # OCR regions count only clipped to the image and over printed ink: NDL
     # can report a text line on a blank page that runs off the paper
     # (img20261121_0011 p30, a "0" 1759 px wide on a 1415 px page), which
     # pushed the crop past the paper edge
-    ink = np.zeros((h, w), np.uint8)
-    for a, b, c, d in kept + dots:
-        ink[b:d, a:c] = 1
+    if kept_arr.size and dots_arr.size:
+        all_boxes = np.vstack((kept_arr, dots_arr))
+    elif kept_arr.size:
+        all_boxes = kept_arr
+    else:
+        all_boxes = dots_arr
     regions = [r for r in (regions or ())
-               if _region_on_ink(r.box, ink) and not _is_edge_strip_region(r, w, h)]
-    if dots and kept:
+               if _region_overlaps_boxes(r.box, all_boxes, w, h)
+               and not _is_edge_strip_region(r, w, h)]
+    if dots_arr.size and kept_arr.size:
         # a dot counts only next to other print (punctuation, a diacritic,
-        # the dot of a dotted rule); a lone one is dust
-        mask = np.zeros((h, w), np.uint8)
-        for a, b, c, d in kept:
-            mask[b:d, a:c] = 1
-        for r in regions or ():
-            bx = r.box
-            mask[max(0, int(bx.y0)):max(0, int(bx.y1)), max(0, int(bx.x0)):max(0, int(bx.x1))] = 1
+        # the dot of a dotted rule); a lone one is dust.
+        # Use a coarse spatial hash grid of cell size g with exact inclusive
+        # box-to-box Chebyshev distance (<= g), equivalent to a (2g+1)x(2g+1) dilate.
         g = max(3, int(ISOLATED_FRAC * side))
-        near = cv2.dilate(mask, np.ones((2 * g + 1, 2 * g + 1), np.uint8))
-        for a, b, c, d in dots:
-            if near[b:d, a:c].any():
+        sources = kept_arr.tolist()
+        for r in regions:
+            bx = r.box
+            rx0 = max(0, int(bx.x0))
+            ry0 = max(0, int(bx.y0))
+            rx1 = min(w, max(0, int(bx.x1)))
+            ry1 = min(h, max(0, int(bx.y1)))
+            if rx1 > rx0 and ry1 > ry0:
+                sources.append((rx0, ry0, rx1, ry1))
+        grid: dict[tuple[int, int], list[tuple[int, int, int, int]]] = defaultdict(list)
+        large_sources: list[tuple[int, int, int, int]] = []
+        for a, b, c, d in sources:
+            # Convert half-open [a, c) x [b, d) to inclusive pixel bounds [a, c-1] x [b, d-1].
+            x0, y0, x1, y1 = a, b, c - 1, d - 1
+            cx0, cx1 = x0 // g, x1 // g
+            cy0, cy1 = y0 // g, y1 // g
+            if (cx1 - cx0 + 1) * (cy1 - cy0 + 1) > 16:
+                large_sources.append((x0, y0, x1, y1))
+            else:
+                entry = (x0, y0, x1, y1)
+                for cy in range(cy0, cy1 + 1):
+                    for cx in range(cx0, cx1 + 1):
+                        grid[(cx, cy)].append(entry)
+        for a, b, c, d in dots_arr.tolist():
+            x0_a, y0_a, x1_a, y1_a = a, b, c - 1, d - 1
+            hit = False
+            for x0_b, y0_b, x1_b, y1_b in large_sources:
+                if (max(0, max(x0_a - x1_b, x0_b - x1_a)) <= g
+                        and max(0, max(y0_a - y1_b, y0_b - y1_a)) <= g):
+                    hit = True
+                    break
+            if not hit:
+                cx0, cx1 = x0_a // g - 1, x1_a // g + 1
+                cy0, cy1 = y0_a // g - 1, y1_a // g + 1
+                for cy in range(cy0, cy1 + 1):
+                    for cx in range(cx0, cx1 + 1):
+                        bucket = grid.get((cx, cy))
+                        if not bucket:
+                            continue
+                        for x0_b, y0_b, x1_b, y1_b in bucket:
+                            if (max(0, max(x0_a - x1_b, x0_b - x1_a)) <= g
+                                    and max(0, max(y0_a - y1_b, y0_b - y1_a)) <= g):
+                                hit = True
+                                break
+                        if hit:
+                            break
+                    if hit:
+                        break
+            if hit:
                 boxes.append(Box(float(a), float(b), float(c), float(d)))
     boxes += [_clip_box(r.box, w, h) for r in regions]
     boxes += _halftone_boxes(stats, centroids, h, w)
@@ -954,44 +1117,37 @@ def _page_stack_debris_ids(stats, w: int, h: int, speck: float) -> set[int]:
     zone is that debris, not print. Left and right only: the stack shows at
     the fore-edge and gutter, while the top and bottom bands hold folios and
     running heads (13218131 p149 lost its folio to a bottom rule)."""
-    side = float(min(h, w))
-    lz_x, lz_y = EDGE_LINE_ZONE_FRAC * w, EDGE_LINE_ZONE_FRAC * h
-    sides = set()
-    for i in range(1, len(stats)):
-        x, y, cw, ch, area = (int(v) for v in stats[i])
-        if area < speck:
-            continue
-        x1, y1 = x + cw, y + ch
-        # a dark band down the outer band (the stack seen edge-on, 9541472
-        # p110: 50 x 1419 px), however thick, as long as it is a strip
-        long_, short = max(cw, ch), max(1, min(cw, ch))
-        # thick, not a rule: a table's ruled line across the page lies in the
-        # band too (13218120 p254, 10 px) and its row must stay
-        if (long_ / short >= LINE_ASPECT_MAX
-                and BLEED_MIN_FRAC * side <= short <= EDGE_STRIP_MAX_FRAC * side):
-            if ch >= STACK_MIN_SPAN * h and x1 <= lz_x:
-                sides.add("l")
-            if ch >= STACK_MIN_SPAN * h and x >= w - lz_x:
-                sides.add("r")
-        # sparse lines joined into a border blob that reaches far in (it may
-        # take a text column with it: 9523942 p98, 1160 px wide)
-        if area >= BLEED_MIN_FILL * cw * ch or min(cw, ch) < BLEED_MIN_FRAC * side:
-            continue
-        if ch >= STACK_MIN_SPAN * h:
-            if x == 0 and x1 >= BLEED_INWARD_FRAC * w:
-                sides.add("l")
-            if x1 == w and w - x >= BLEED_INWARD_FRAC * w:
-                sides.add("r")
-    if not sides:
+    if len(stats) <= 1:
         return set()
-    out = set()
-    for i in range(1, len(stats)):
-        x, y, cw, ch, area = (int(v) for v in stats[i])
-        if area < speck:
-            continue
-        if ("l" in sides and x + cw <= lz_x) or ("r" in sides and x >= w - lz_x):
-            out.add(i)
-    return out
+    side = float(min(h, w))
+    lz_x = EDGE_LINE_ZONE_FRAC * w
+    xs, _, cws, chs, areas = stats[1:].T
+    x1s = xs + cws
+    valid = areas >= speck
+    if not np.any(valid):
+        return set()
+    # a dark band down the outer band (the stack seen edge-on, 9541472
+    # p110: 50 x 1419 px), however thick, as long as it is a strip
+    long_ = np.maximum(cws, chs)
+    short = np.maximum(1, np.minimum(cws, chs))
+    # thick, not a rule: a table's ruled line across the page lies in the
+    # band too (13218120 p254, 10 px) and its row must stay
+    strip = (valid & (long_ / short >= LINE_ASPECT_MAX)
+             & (short >= BLEED_MIN_FRAC * side) & (short <= EDGE_STRIP_MAX_FRAC * side)
+             & (chs >= STACK_MIN_SPAN * h))
+    # sparse lines joined into a border blob that reaches far in (it may
+    # take a text column with it: 9523942 p98, 1160 px wide)
+    sparse_border = (valid & (areas < BLEED_MIN_FILL * cws.astype(np.float64) * chs)
+                     & (np.minimum(cws, chs) >= BLEED_MIN_FRAC * side)
+                     & (chs >= STACK_MIN_SPAN * h))
+    has_l = bool(np.any((strip & (x1s <= lz_x))
+                        | (sparse_border & (xs == 0) & (x1s >= BLEED_INWARD_FRAC * w))))
+    has_r = bool(np.any((strip & (xs >= w - lz_x))
+                        | (sparse_border & (x1s == w) & (w - xs >= BLEED_INWARD_FRAC * w))))
+    if not (has_l or has_r):
+        return set()
+    debris = valid & ((has_l & (x1s <= lz_x)) | (has_r & (xs >= w - lz_x)))
+    return set((np.flatnonzero(debris) + 1).tolist())
 
 
 def _clip_box(b: Box, w: int, h: int) -> Box:
@@ -1006,6 +1162,19 @@ def _region_on_ink(b: Box, ink: np.ndarray) -> bool:
     return x1 > x0 and y1 > y0 and bool(ink[y0:y1, x0:x1].any())
 
 
+def _region_overlaps_boxes(b: Box, boxes: np.ndarray, w: int, h: int) -> bool:
+    if boxes.size == 0:
+        return False
+    c = _clip_box(b, w, h)
+    x0, y0, x1, y1 = int(c.x0), int(c.y0), int(np.ceil(c.x1)), int(np.ceil(c.y1))
+    if x1 <= x0 or y1 <= y0:
+        return False
+    return bool(np.any(
+        (boxes[:, 0] < x1) & (boxes[:, 2] > x0)
+        & (boxes[:, 1] < y1) & (boxes[:, 3] > y0)
+    ))
+
+
 def _detect_nombre(binary: np.ndarray, content: Box, components=None) -> Box | None:
     """Small isolated text component in the top or bottom margin band."""
     h, w = binary.shape
@@ -1014,20 +1183,18 @@ def _detect_nombre(binary: np.ndarray, content: Box, components=None) -> Box | N
     if components is None:
         components = cv2.connectedComponentsWithStats(binary, connectivity=8)
     n, _, stats, _ = components
-    best = None
-    for i in range(1, n):
-        x, y, cw, ch, area = stats[i]
-        if ch > max_h or cw > w * 0.25 or area < 10:
-            continue
-        in_top = y < band
-        in_bottom = y + ch > h - band
-        if not (in_top or in_bottom):
-            continue
-        cx = x + cw / 2
-        dist = abs(cx - w / 2)  # nombre is usually centered or in an outer corner
-        if best is None or dist < best[0]:
-            best = (dist, Box(float(x), float(y), float(x + cw), float(y + ch)))
-    return best[1] if best else None
+    if n <= 1:
+        return None
+    xs, ys, cws, chs, areas = stats[1:].T
+    keep = ((chs <= max_h) & (cws <= w * 0.25) & (areas >= 10)
+            & ((ys < band) | (ys + chs > h - band)))
+    if not np.any(keep):
+        return None
+    kx, ky, kw, kh = xs[keep], ys[keep], cws[keep], chs[keep]
+    dist = np.abs(kx + kw / 2.0 - w / 2.0)  # nombre is usually centered or in an outer corner
+    idx = int(np.argmin(dist))
+    bx, by, bcw, bch = int(kx[idx]), int(ky[idx]), int(kw[idx]), int(kh[idx])
+    return Box(float(bx), float(by), float(bx + bcw), float(by + bch))
 
 
 LINE_ASPECT = 1.5          # a text region this elongated is a line (else a lone glyph)
@@ -1127,26 +1294,34 @@ TINTED_EDGE_DARK_SIDES = 3
 def compute_page_tint_stats(image_bgr: np.ndarray) -> tuple[float, float, np.ndarray, tuple[float, ...]]:
     """Return (median_level, flatness_sd, tile_medians, edge_levels) of the sheet.
 
-    Blurs with a 15px box filter to average out halftone dots, then takes
-    medians over 32x32 non-overlapping tiles inside the outer 6% trim.
-    edge_levels are the blurred medians of the left, right, top and bottom
-    bands at TINTED_EDGE_BAND_FRAC of the sheet.
+    Downsamples 4x (when large enough) and blurs once to average out halftone
+    dots, then takes medians over scaled non-overlapping tiles inside the outer
+    6% trim. edge_levels are the blurred medians of the left, right, top and
+    bottom bands at TINTED_EDGE_BAND_FRAC of the sheet.
     """
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY) if image_bgr.ndim == 3 else image_bgr
     h, w = gray.shape[:2]
-    edge = _edge_band_levels(gray)
-    y0, y1 = int(h * TINTED_EDGE_TRIM_FRAC), int(h * (1.0 - TINTED_EDGE_TRIM_FRAC))
-    x0, x1 = int(w * TINTED_EDGE_TRIM_FRAC), int(w * (1.0 - TINTED_EDGE_TRIM_FRAC))
-    core = gray[y0:y1, x0:x1] if (y1 > y0 and x1 > x0) else gray
-    blurred = cv2.blur(core, (TINTED_BLUR_PX, TINTED_BLUR_PX))
-    t = TINTED_TILE_PX
-    ny = blurred.shape[0] // t
-    nx = blurred.shape[1] // t
+    if min(h, w) >= 4 * TINTED_TILE_PX:
+        work = cv2.resize(gray, (max(1, w // 4), max(1, h // 4)), interpolation=cv2.INTER_AREA)
+        k = max(3, round(TINTED_BLUR_PX / 4))
+        t = max(2, TINTED_TILE_PX // 4)
+    else:
+        work = gray
+        k = TINTED_BLUR_PX
+        t = TINTED_TILE_PX
+    blurred = cv2.blur(work, (k, k))
+    edge = _edge_band_levels(work, blurred=blurred)
+    wh, ww = blurred.shape[:2]
+    y0, y1 = int(wh * TINTED_EDGE_TRIM_FRAC), int(wh * (1.0 - TINTED_EDGE_TRIM_FRAC))
+    x0, x1 = int(ww * TINTED_EDGE_TRIM_FRAC), int(ww * (1.0 - TINTED_EDGE_TRIM_FRAC))
+    core = blurred[y0:y1, x0:x1] if (y1 > y0 and x1 > x0) else blurred
+    ny = core.shape[0] // t
+    nx = core.shape[1] // t
     if ny <= 0 or nx <= 0:
-        lvl = float(np.median(blurred)) if blurred.size else 255.0
+        lvl = _uint8_percentile(core, 50) if core.size else 255.0
         return lvl, 0.0, np.empty(0, dtype=np.float32), edge
     tiles = (
-        blurred[:ny * t, :nx * t]
+        core[:ny * t, :nx * t]
         .reshape(ny, t, nx, t)
         .transpose(0, 2, 1, 3)
         .reshape(ny * nx, t * t)
@@ -1158,14 +1333,15 @@ def compute_page_tint_stats(image_bgr: np.ndarray) -> tuple[float, float, np.nda
     return lvl, flat_sd, tm, edge
 
 
-def _edge_band_levels(gray: np.ndarray) -> tuple[float, ...]:
+def _edge_band_levels(gray: np.ndarray, blurred: np.ndarray | None = None) -> tuple[float, ...]:
     """Blurred median levels of the left, right, top and bottom edge bands."""
-    h, w = gray.shape[:2]
+    if blurred is None:
+        blurred = cv2.blur(gray, (TINTED_BLUR_PX, TINTED_BLUR_PX))
+    h, w = blurred.shape[:2]
     a, b = TINTED_EDGE_BAND_FRAC
     xa, xb, ya, yb = int(w * a), max(int(w * a) + 1, int(w * b)), int(h * a), max(int(h * a) + 1, int(h * b))
-    blurred = cv2.blur(gray, (TINTED_BLUR_PX, TINTED_BLUR_PX))
     bands = (blurred[:, xa:xb], blurred[:, w - xb:w - xa], blurred[ya:yb, :], blurred[h - yb:h - ya, :])
-    return tuple(float(np.median(band)) if band.size else 255.0 for band in bands)
+    return tuple(_uint8_percentile(band, 50) if band.size else 255.0 for band in bands)
 
 
 def detect_tinted_pages(
@@ -1809,42 +1985,58 @@ def _ornament_boxes(
     if len(cands) < 3:
         return []
 
-    # Every pair of marks is compared, so this runs on whole arrays: a text
-    # page has thousands of marks and a Python double loop over them was the
-    # slowest step of margin detection. The tests are the same as one by one.
+    # Sort marks by `centre` so only neighbours within ±3.9 * unit are compared
+    # (thick <= 6.0 * unit => 0.65 * max(thick) <= 3.9 * unit).
     box = np.asarray(cands, dtype=np.float64)
     bx, by, bw, bh = box.T
     bx1, by1 = bx + bw, by + bh
     reach = 4.5 * unit
+    max_dc = 0.65 * 6.0 * unit + 1e-9
     g = np.asarray(glyph_px, dtype=np.float64)
     gx, gy, gw, gh = g.T
     gx1, gy1 = gx + gw, gy + gh
     n = len(cands)
-    order = np.arange(n)
-    rows = 512
     accepted: set[int] = set()
     for vertical in (False, True):
         if not vertical:
             centre, along0, along1, thick = by + bh / 2, bx, bx1, bh
         else:
             centre, along0, along1, thick = bx + bw / 2, by, by1, bw
+        c_ord = np.argsort(centre, kind="mergesort")
+        c_s = centre[c_ord]
+        a0_s = along0[c_ord]
+        a1_s = along1[c_ord]
+        t_s = thick[c_ord]
         pairs_i, pairs_j = [], []
-        for s0 in range(0, n, rows):
-            s1 = min(n, s0 + rows)
-            t_max = np.maximum(thick[s0:s1, None], thick[None, :])
-            gap = np.maximum(0.0, np.maximum(along0[s0:s1, None], along0[None, :])
-                             - np.minimum(along1[s0:s1, None], along1[None, :]))
-            aligned = ((np.abs(centre[s0:s1, None] - centre[None, :]) <= 0.65 * t_max)
-                       & (gap <= np.maximum(reach, 2.2 * t_max))
-                       & (order[None, :] > order[s0:s1, None]))
-            ii, jj = np.nonzero(aligned)
-            pairs_i.append(ii + s0)
-            pairs_j.append(jj)
+        k = 1
+        while k < n:
+            dc = c_s[k:] - c_s[:-k]
+            active = dc <= max_dc
+            if not np.any(active):
+                break
+            idx = np.flatnonzero(active)
+            j_idx = idx + k
+            t_max = np.maximum(t_s[idx], t_s[j_idx])
+            gap = np.maximum(0.0, np.maximum(a0_s[idx], a0_s[j_idx])
+                             - np.minimum(a1_s[idx], a1_s[j_idx]))
+            ok = ((dc[idx] <= 0.65 * t_max)
+                  & (gap <= np.maximum(reach, 2.2 * t_max)))
+            if np.any(ok):
+                pairs_i.append(c_ord[idx[ok]])
+                pairs_j.append(c_ord[j_idx[ok]])
+            k += 1
+        if not pairs_i:
+            continue
         label = _component_labels(n, np.concatenate(pairs_i), np.concatenate(pairs_j))
-        for lab in np.unique(label):
-            comp = np.flatnonzero(label == lab)
-            if len(comp) < 3:
+        ord_l = np.argsort(label)
+        sorted_l = label[ord_l]
+        splits = np.flatnonzero(np.diff(sorted_l)) + 1
+        starts = np.concatenate(([0], splits))
+        ends = np.concatenate((splits, [n]))
+        for s, e in zip(starts.tolist(), ends.tolist()):
+            if e - s < 3:
                 continue
+            comp = ord_l[s:e]
             x0, y0 = bx[comp].min(), by[comp].min()
             x1, y1 = bx1[comp].max(), by1[comp].max()
             bw_band, bh_band = x1 - x0, y1 - y0
@@ -2026,12 +2218,7 @@ def detect_predicted_folio_box(
         m.crop.y0 + float(med[3]),
     )
 
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
-    h, w = gray.shape
-    if p.deskew and abs(p.deskew.angle_deg) > 1e-3:
-        matrix = cv2.getRotationMatrix2D((w / 2, h / 2), p.deskew.angle_deg, 1)
-        gray = cv2.warpAffine(gray, matrix, (w, h), borderValue=255)
-
+    h, w = image.shape[:2]
     unit = dpi / 25.4
     pad_x, pad_y = 5.0 * unit, 4.0 * unit
     edge = 1.5 * unit
@@ -2042,7 +2229,31 @@ def detect_predicted_folio_box(
     if rx1 - rx0 < 4 or ry1 - ry0 < 4:
         return None
 
-    roi = gray[ry0:ry1, rx0:rx1]
+    if p.deskew and abs(p.deskew.angle_deg) > 1e-3:
+        matrix = cv2.getRotationMatrix2D((w / 2, h / 2), p.deskew.angle_deg, 1)
+        inv = cv2.invertAffineTransform(matrix)
+        corners = np.array([
+            [rx0, ry0, 1.0],
+            [rx1, ry0, 1.0],
+            [rx0, ry1, 1.0],
+            [rx1, ry1, 1.0],
+        ], dtype=np.float64)
+        src_pts = corners @ inv.T
+        sx0 = max(0, int(np.floor(src_pts[:, 0].min())) - 2)
+        sy0 = max(0, int(np.floor(src_pts[:, 1].min())) - 2)
+        sx1 = min(w, int(np.ceil(src_pts[:, 0].max())) + 2)
+        sy1 = min(h, int(np.ceil(src_pts[:, 1].max())) + 2)
+        if sx1 <= sx0 or sy1 <= sy0:
+            return None
+        patch = image[sy0:sy1, sx0:sx1]
+        patch_gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY) if patch.ndim == 3 else patch
+        m_roi = matrix.copy()
+        m_roi[0, 2] = matrix[0, 0] * sx0 + matrix[0, 1] * sy0 + matrix[0, 2] - rx0
+        m_roi[1, 2] = matrix[1, 0] * sx0 + matrix[1, 1] * sy0 + matrix[1, 2] - ry0
+        roi = cv2.warpAffine(patch_gray, m_roi, (rx1 - rx0, ry1 - ry0), borderValue=255)
+    else:
+        patch = image[ry0:ry1, rx0:rx1]
+        roi = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY) if patch.ndim == 3 else patch
     if roi.min() >= 150:
         return None
     _, mask = cv2.threshold(roi, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)

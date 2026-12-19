@@ -70,51 +70,84 @@ def create_app(db_path: str, *, library=None, ocr_dir=None, out_dir=None):
 
     register_archive(app, store, library, ocr_dir, out_dir)
 
-    # Small cache of extracted originals: a single page view fires analysis.png
-    # and output.png back to back, both needing the same original. Re-extracting
-    # (a pdfium render) twice per view is wasteful. The same raw frame also
-    # serves both halves of a spread.
+    # Bounded LRU cache of extracted raw originals: a single page view fires
+    # analysis.png and output.png back to back, both needing the same original,
+    # and the same raw frame also serves both halves of a spread or verso lookup.
+    from collections import OrderedDict
     from threading import Lock
 
     _orig_lock = Lock()
-    _orig_key, _orig_image = None, None
+    _orig_cache: "OrderedDict[tuple[str, int, bool], object]" = OrderedDict()
+    _ORIG_CACHE_MAX = 6
 
-    def _load_original(params):
+    def _load_original(params, *, cache: bool = True):
         from ..source import load_single, orient
 
-        nonlocal _orig_key, _orig_image
         src = params.source
         exact = bool(src.spread_side and params.output_stages
                      and params.output_stages.corrected_input)
         key = (src.path, src.raw_page_index, exact)
-        with _orig_lock:
-            if key != _orig_key:
-                _orig_image = (load_single(src.path, src.raw_page_index, exact_frame=True)[0]
-                               if exact else load_single(src.path, src.raw_page_index)[0])
-                _orig_key = key
-            original = _orig_image
+        if cache:
+            with _orig_lock:
+                original = _orig_cache.get(key)
+                if original is not None:
+                    _orig_cache.move_to_end(key)
+                    return orient(original, src)
+        original = (load_single(src.path, src.raw_page_index, exact_frame=True)[0]
+                    if exact else load_single(src.path, src.raw_page_index)[0])
+        if cache:
+            with _orig_lock:
+                _orig_cache[key] = original
+                _orig_cache.move_to_end(key)
+                while len(_orig_cache) > _ORIG_CACHE_MAX:
+                    _orig_cache.popitem(last=False)
         return orient(original, src)
 
+    _ink_valley_lock = Lock()
     _ink_valley_cache: "dict[tuple[str, int], tuple[Optional[int], bool]]" = {}
+    _ink_valley_inflight: "dict[tuple[str, int], Lock]" = {}
 
     def _doc_ink_profile(doc_id: str) -> "tuple[Optional[int], bool]":
         rows = store.list_pages(doc_id)
         key = (doc_id, len(rows))
-        if key in _ink_valley_cache:
-            return _ink_valley_cache[key]
-        import cv2
-        from ..geometry.margin import document_ink_profile
+        with _ink_valley_lock:
+            cached = _ink_valley_cache.get(key)
+            if cached is not None:
+                return cached
+            key_lock = _ink_valley_inflight.get(key)
+            if key_lock is None:
+                key_lock = Lock()
+                _ink_valley_inflight[key] = key_lock
+        with key_lock:
+            with _ink_valley_lock:
+                cached = _ink_valley_cache.get(key)
+                if cached is not None:
+                    return cached
+            import cv2
+            import numpy as np
+            from ..geometry.margin import document_ink_profile
 
-        def _grays():
-            for r in rows:
-                img = _load_original(r.params)
-                yield cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+            # Sample evenly across the book (matching review.py) to avoid
+            # rasterizing every page of a long volume.
+            sample = np.linspace(0, len(rows) - 1, min(16, len(rows)), dtype=int) if rows else ()
 
-        profile = document_ink_profile(_grays())
-        _ink_valley_cache[key] = profile
-        return profile
+            def _grays():
+                for i in sample:
+                    img = _load_original(rows[int(i)].params, cache=False)
+                    yield cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+
+            profile = document_ink_profile(_grays())
+            with _ink_valley_lock:
+                _ink_valley_cache[key] = profile
+                _ink_valley_inflight.pop(key, None)
+            return profile
 
     def _next_queue_url(current_doc_id: str, current_page_index: int) -> str:
+        if hasattr(store, "next_review_page"):
+            nxt = store.next_review_page(current_doc_id, current_page_index)
+            if nxt is None:
+                return "/"
+            return f"/page/{nxt[0]}/{nxt[1] + 1}"
         rows = store.review_queue()
         if not rows:
             return "/"
@@ -403,16 +436,19 @@ setMode(localStorage.getItem('hp_mode') || 'gray');   // restore last mode
         show = row.params.show_through
         other = store.get_page(doc_id, show.verso) if show is not None else None
         if other is not None:
-            from ..source import load_single, orient
-
-            verso = orient(load_single(other.params.source.path,
-                                       other.params.source.raw_page_index)[0], other.params.source)
+            verso = _load_original(other.params)
         png = output_preview(_load_original(row.params), row.params, settings, verso)
         return Response(content=png, media_type="image/png",
                         headers={"Cache-Control": "no-store"})
 
     @app.get("/api/queue")
     def queue():
+        if hasattr(store, "review_queue_summary"):
+            return [
+                {"doc_id": doc_id, "page": page_index + 1,
+                 "page_index": page_index, "flags": flags}
+                for doc_id, page_index, flags in store.review_queue_summary()
+            ]
         return [
             {"doc_id": r.doc_id, "page": r.page_index + 1,
              "page_index": r.page_index, "flags": r.flags}

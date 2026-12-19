@@ -66,7 +66,7 @@ _TINT_TEXT_DELTA: int = 40  # local_bg(tint pix) - 40 → local ink threshold
 _LOCAL_BG_WINDOW_PX: int = 25
 _LOCAL_BG_WINDOW_SMALL_PX: int = 10
 _LOCAL_BG_SMALL_ZONE_DIM: int = 600  # zones with both dims <= this use the small window
-_LOCAL_BG_MAX_DIM: int = 2400  # downscale ceiling so filtering a page-sized zone stays cheap
+_LOCAL_BG_MAX_DIM: int = 1200  # downscale ceiling so filtering a page-sized zone stays cheap
 
 # Tint overlays downsample less aggressively than photo overlays
 # (self.scale, tied to photo_dpi).  A real photograph's own texture hides
@@ -192,7 +192,8 @@ class MrcPageBuilder:
                     tint_zones: list | None = None,
                     tone_alpha: np.ndarray | None = None, *, despeckle: bool = True,
                     binarization: str | None = None,
-                    soft_boxes: "list[tuple[int, int, int, int]] | None" = None) -> dict:
+                    soft_boxes: "list[tuple[int, int, int, int]] | None" = None,
+                    precomputed_binary: np.ndarray | None = None) -> dict:
         """Pure per-page encode (G4/JPEG/posterize): reads only this call's
         arguments plus read-only config set in __init__ (self.compress/scale/
         tint_scale/jpeg_quality/ink_valley, never mutated after construction).
@@ -217,8 +218,11 @@ class MrcPageBuilder:
             base_pdf = encode_page_pdf(out_bgr, mode, self.compress)
             overlays = []
         else:
-            binary = binarize_bw(out_bgr, self.ink_valley, binarization,
-                                 soft_edge=self.soft_edge_ink, soft_boxes=soft_boxes)
+            if precomputed_binary is not None:
+                binary = precomputed_binary.copy()
+            else:
+                binary = binarize_bw(out_bgr, self.ink_valley, binarization,
+                                     soft_edge=self.soft_edge_ink, soft_boxes=soft_boxes)
             overlays = []
             for box in photo_boxes_px:
                 x0, y0, x1, y1 = box[:4]
@@ -250,7 +254,7 @@ class MrcPageBuilder:
                 crop = out_bgr[y0i:y1i, x0i:x1i]
                 ds = cv2.resize(crop, (ds_w, ds_h), interpolation=cv2.INTER_AREA)
                 # explicit per-region override wins; else decide from chroma
-                cmode = tone or ("gray" if _is_grayish(crop) else "color")
+                cmode = tone or ("gray" if _is_grayish(ds) else "color")
                 overlays.append({
                     "pdf": encode_page_pdf(ds, cmode, self.compress),
                     "rect": (x0i, h - y1i, x1i, h - y0i),  # PDF y-up
@@ -278,24 +282,39 @@ class MrcPageBuilder:
                 crop_gray = cv2.cvtColor(
                     out_bgr[y0i:y1i, x0i:x1i], cv2.COLOR_BGR2GRAY
                 )
-                # Build polygon mask: only modify pixels inside the contour shape.
-                # Holes (e.g. the body-text cavity enclosed by a header/column/
-                # footer frame) are punched out so they're left untouched.
+                # Build polygon mask ONCE with _BASE_WHITEOUT_DILATE_PX padding
+                # (clamped to page bounds) so the inner shape, dilated whiteout
+                # mask, and outer fringe all share one fillPoly + dilate pass.
                 zone_h, zone_w = y1i - y0i, x1i - x0i
+                fringe_pad = None
+                px0 = py0 = px1 = py1 = 0
                 if zone.page_contour is not None:
-                    outer_mask = np.zeros((zone_h, zone_w), dtype=np.uint8)
-                    cnt_crop = zone.page_contour.copy()
-                    cnt_crop[:, 0, 0] -= x0i
-                    cnt_crop[:, 0, 1] -= y0i
-                    cv2.fillPoly(outer_mask, [cnt_crop], 255)
-                    hole_mask = np.zeros((zone_h, zone_w), dtype=np.uint8)
+                    pad = max(0, _BASE_WHITEOUT_DILATE_PX)
+                    bx, by, bw, bh = cv2.boundingRect(zone.page_contour)
+                    px0 = max(0, min(x0i, bx) - pad)
+                    py0 = max(0, min(y0i, by) - pad)
+                    px1 = min(w, max(x1i, bx + bw) + pad)
+                    py1 = min(h, max(y1i, by + bh) + pad)
+                    outer_pad = np.zeros((py1 - py0, px1 - px0), dtype=np.uint8)
+                    cnt_pad = zone.page_contour.copy()
+                    cnt_pad[:, 0, 0] -= px0
+                    cnt_pad[:, 0, 1] -= py0
+                    cv2.fillPoly(outer_pad, [cnt_pad], 255)
+                    hole_pad = np.zeros_like(outer_pad)
                     for hole in zone.hole_contours:
                         hole_crop = hole.copy()
-                        hole_crop[:, 0, 0] -= x0i
-                        hole_crop[:, 0, 1] -= y0i
-                        cv2.fillPoly(hole_mask, [hole_crop], 255)
-                    in_shape = (outer_mask > 0) & (hole_mask == 0)
-                    base_shape = _base_whiteout_mask(outer_mask, hole_mask)
+                        hole_crop[:, 0, 0] -= px0
+                        hole_crop[:, 0, 1] -= py0
+                        cv2.fillPoly(hole_pad, [hole_crop], 255)
+                    in_shape_pad = (outer_pad > 0) & (hole_pad == 0)
+                    base_pad = _base_whiteout_mask(outer_pad, hole_pad)
+                    fringe_pad = base_pad & ~in_shape_pad
+                    iy0, ix0 = y0i - py0, x0i - px0
+                    inner_s = np.s_[iy0:iy0 + zone_h, ix0:ix0 + zone_w]
+                    outer_mask = outer_pad[inner_s]
+                    hole_mask = hole_pad[inner_s]
+                    in_shape = in_shape_pad[inner_s]
+                    base_shape = base_pad[inner_s]
                 else:
                     outer_mask = np.full((zone_h, zone_w), 255, dtype=np.uint8)
                     hole_mask = np.zeros((zone_h, zone_w), dtype=np.uint8)
@@ -306,7 +325,7 @@ class MrcPageBuilder:
                     (crop_gray >= _TINT_LO) & (crop_gray <= _TINT_HI) & in_shape
                 ]
                 edge_fill_value = (
-                    int(round(float(np.median(tint_pix)))) if tint_pix.size else 255
+                    int(round(_uint8_percentile(tint_pix, 50.0))) if tint_pix.size else 255
                 )
                 if tint_pix.size >= 100:
                     # The zone's bounding RECT is not the zone's own shape --
@@ -327,7 +346,7 @@ class MrcPageBuilder:
                     knockout_text = _knockout_text_mask(
                         crop_gray, lines, x0i, y0i, in_shape
                     )
-                    ink = _tint_ink_mask(masked_crop, knockout_text)
+                    ink = _tint_ink_mask(masked_crop, knockout_text, fill_value=edge_fill_value)
                 else:
                     ink = binary[y0i:y1i, x0i:x1i] == 0  # fallback
                 edge_dirt = _tint_overlay_edge_dirt_mask(crop_gray, outer_mask, hole_mask)
@@ -346,14 +365,9 @@ class MrcPageBuilder:
                 # bilevel base: whiten the base so the Multiply overlay shows.
                 if gray_text.any():
                     region[gray_text] = 255
-                if zone.page_contour is not None:
-                    fx0, fy0, fringe = _base_edge_fringe_mask(
-                        zone.page_contour, zone.hole_contours, h, w
-                    )
-                    if fringe.size:
-                        edge_region = binary[fy0:fy0 + fringe.shape[0],
-                                             fx0:fx0 + fringe.shape[1]]
-                        edge_region[fringe] = 255
+                if fringe_pad is not None and fringe_pad.any():
+                    edge_region = binary[py0:py1, px0:px1]
+                    edge_region[fringe_pad] = 255
                 # Overlay: greyscale, downsampled to _TINT_OVERLAY_DPI (less
                 # aggressively than photo overlays -- see that constant).
                 #
@@ -417,13 +431,15 @@ class MrcPageBuilder:
             apply_vector_fills_to_bilevel(binary, out_bgr, vector_fills)
             if tone_alpha is not None:
                 active_mask = tone_alpha > 0
-                if np.any(active_mask):
-                    ys, xs = np.nonzero(active_mask)
-                    tx0, ty0 = int(xs.min()), int(ys.min())
-                    tx1, ty1 = int(xs.max()) + 1, int(ys.max()) + 1
+                row_any = np.flatnonzero(active_mask.any(axis=1))
+                if row_any.size:
+                    col_any = np.flatnonzero(active_mask.any(axis=0))
+                    ty0, ty1 = int(row_any[0]), int(row_any[-1]) + 1
+                    tx0, tx1 = int(col_any[0]), int(col_any[-1]) + 1
                     ds_w = max(3, int(round((tx1 - tx0) * self.scale)))
                     ds_h = max(3, int(round((ty1 - ty0) * self.scale)))
-                    binary[ty0:ty1, tx0:tx1][active_mask[ty0:ty1, tx0:tx1]] = 255
+                    active_crop = active_mask[ty0:ty1, tx0:tx1]
+                    binary[ty0:ty1, tx0:tx1][active_crop] = 255
                     crop = out_bgr[ty0:ty1, tx0:tx1]
                     alpha_crop = tone_alpha[ty0:ty1, tx0:tx1]
                     ds_crop = cv2.resize(crop, (ds_w, ds_h), interpolation=cv2.INTER_AREA)
@@ -433,7 +449,7 @@ class MrcPageBuilder:
                     ).astype(np.uint8)
                     from .tone_restore import has_significant_color
 
-                    cmode = "color" if has_significant_color(out_bgr, active_mask) else "gray"
+                    cmode = "color" if has_significant_color(crop, active_crop) else "gray"
                     tone_overlays.append({
                         "pdf": encode_masked_image_pdf(ds_crop, ds_alpha, cmode, self.jpeg_quality),
                         "rect": (tx0, h - ty1, tx1, h - ty0),
@@ -460,7 +476,8 @@ class MrcPageBuilder:
         thread pool and must preserve page order on append."""
         self._pages.append(encoded)
 
-    def save(self, output_path: str, source_path: str | None = None) -> None:
+    def save(self, output_path: str, source_path: str | None = None,
+             postprocess=None) -> None:
         import pikepdf
         from .model import refuse_overwrite
         from .pdf_export import build_text_overlay
@@ -490,9 +507,10 @@ class MrcPageBuilder:
                         ovpdf.pages[0],
                         pikepdf.Rectangle(*ov["rect"]),
                         f"/HPPhoto{i}_{j}",
+                        coalesce=False,
                     )
                 if page.get("tint_overlays"):
-                    _add_tint_overlays(out, dest, page["tint_overlays"], i, sources)
+                    _add_tint_overlays(out, dest, page["tint_overlays"], i, sources, coalesce=False)
                 if page.get("vector_tint_fills"):
                     _add_vector_tint_fills(out, dest, page["vector_tint_fills"], page["h"])
                 if page["vector_fills"]:
@@ -505,8 +523,12 @@ class MrcPageBuilder:
                         tovpdf.pages[0],
                         pikepdf.Rectangle(*tov["rect"]),
                         f"/HPTone{i}_{j}",
+                        coalesce=False,
                     )
-                _add_overlay_named(dest, text_pdf.pages[i], None, f"/HPText{i}")
+                _add_overlay_named(dest, text_pdf.pages[i], None, f"/HPText{i}", coalesce=False)
+                pikepdf.Page(dest).contents_coalesce()
+            if postprocess is not None:
+                postprocess(out)
             from .model import ensure_parent_dir
 
             ensure_parent_dir(output_path)
@@ -539,6 +561,31 @@ def apply_vector_fills_to_bilevel(
         region[ink] = 0
 
 
+def _hist_percentile(hist: np.ndarray, q: float, total: int | None = None) -> float:
+    """Exact percentile from a 256-bin histogram (matches _uint8_percentile)."""
+    n = int(hist.sum()) if total is None else int(total)
+    if n == 0:
+        return 0.0
+    cdf = np.cumsum(hist)
+    pos = (q / 100.0) * (n - 1)
+    lo = int(np.floor(pos))
+    hi = int(np.ceil(pos))
+    v_lo = int(np.searchsorted(cdf, lo + 1))
+    if lo == hi:
+        return float(v_lo)
+    v_hi = int(np.searchsorted(cdf, hi + 1))
+    return v_lo + (v_hi - v_lo) * (pos - lo)
+
+
+def _uint8_percentile(arr: np.ndarray, q: float) -> float:
+    """Fast exact percentile for uint8 arrays via a 256-bin histogram."""
+    n = arr.size
+    if n == 0:
+        return 0.0
+    hist = np.bincount(arr.ravel(), minlength=256)
+    return _hist_percentile(hist, q, n)
+
+
 def _despeckle_bilevel(binary: np.ndarray) -> np.ndarray:
     """Remove isolated ink specks below _GLOBAL_DESPECKLE_MIN_PX from a
     bilevel ({0, 255}) page.  See that constant's docstring for why this is
@@ -548,12 +595,13 @@ def _despeckle_bilevel(binary: np.ndarray) -> np.ndarray:
     """
     ink = (binary == 0).astype(np.uint8)
     n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
-    sizes = stats[1:, cv2.CC_STAT_AREA]  # skip background label 0
-    tiny = np.flatnonzero(sizes < _GLOBAL_DESPECKLE_MIN_PX) + 1
-    if tiny.size:
-        out = binary.copy()
-        out[np.isin(labels, tiny)] = 255
-        return out
+    if n_labels > 1:
+        drop = stats[:, cv2.CC_STAT_AREA] < _GLOBAL_DESPECKLE_MIN_PX
+        drop[0] = False
+        if drop.any():
+            out = binary.copy()
+            out[drop[labels]] = 255
+            return out
     return binary
 
 
@@ -661,7 +709,10 @@ def _rect_edge_dirt_mask(gray: np.ndarray) -> np.ndarray:
     return (gray <= _TINT_STRONG_ABS_MAX) & edge
 
 
-def _local_tint_background(crop_gray: np.ndarray) -> np.ndarray:
+def _local_tint_background(
+    crop_gray: np.ndarray,
+    fill_value: int | None = None,
+) -> np.ndarray:
     """Per-pixel local background estimate via a median filter.
 
     See _LOCAL_BG_WINDOW_PX docstring for why a median (not morphological
@@ -681,9 +732,11 @@ def _local_tint_background(crop_gray: np.ndarray) -> np.ndarray:
     # tint would be here", not to the visible foreground currently occupying
     # the pixel.
     tint = (crop_gray >= _TINT_LO) & (crop_gray <= _TINT_HI)
-    if int(tint.sum()) >= 4:
-        fill_value = int(round(float(np.median(crop_gray[tint]))))
-        work_src = np.where(tint, crop_gray, fill_value).astype(np.uint8)
+    if fill_value is not None:
+        work_src = np.where(tint, crop_gray, np.uint8(max(0, min(255, int(fill_value)))))
+    elif int(tint.sum()) >= 4:
+        fv = int(round(_uint8_percentile(crop_gray[tint], 50.0)))
+        work_src = np.where(tint, crop_gray, np.uint8(fv))
     else:
         work_src = crop_gray
 
@@ -883,7 +936,7 @@ def _tint_text_holes(
         # Mid-gray text: strokes sit a clear distance from the box's own tint
         # background but are neither ink-black nor knockout-white.  Estimate the
         # stroke colour and render it directly from the overlay.
-        bg = float(np.median(sub[valid]))
+        bg = _uint8_percentile(sub[valid], 50.0)
         gdark = (sub.astype(np.int16) <= bg - _TINT_GRAY_TEXT_DELTA) & valid & ~darkabs
         gbright = (sub.astype(np.int16) >= bg + _TINT_GRAY_TEXT_DELTA) & valid & ~bright
         gdark_frac = float(gdark.sum()) / valid_px
@@ -896,7 +949,7 @@ def _tint_text_holes(
             continue
         if int(cand.sum()) < 4:
             continue
-        color = int(round(float(np.median(sub[cand]))))
+        color = int(round(_uint8_percentile(sub[cand], 50.0)))
         strokes = (cv2.dilate(cand.astype(np.uint8), kernel) > 0) & valid
         # Do not override a black-ink hole that the dilation may reach into.
         sub_hole = hole[y0:y1, x0:x1]
@@ -911,6 +964,7 @@ def _tint_text_holes(
 def _tint_ink_mask(
     crop_gray: np.ndarray,
     knockout_text_mask: np.ndarray | None = None,
+    fill_value: int | None = None,
 ) -> np.ndarray:
     """Boolean ink mask using a per-pixel local background threshold.
 
@@ -922,7 +976,7 @@ def _tint_ink_mask(
     altogether: they are text semantically, but not black bilevel strokes
     visually.  Weak ink pixels are kept only if they connect to a strong core.
     """
-    local_bg = _local_tint_background(crop_gray)
+    local_bg = _local_tint_background(crop_gray, fill_value=fill_value)
     gray_f = crop_gray.astype(np.float32)
 
     weak_t = np.maximum(_TINT_LO, local_bg - float(_TINT_TEXT_DELTA))
@@ -938,55 +992,60 @@ def _tint_ink_mask(
     )
     ink = np.zeros_like(weak, dtype=np.uint8)
     if n_labels > 1:
-        strong_labels = np.unique(labels[strong & weak])
-        strong_labels = strong_labels[strong_labels != 0]
-        if strong_labels.size:
-            ink[np.isin(labels, strong_labels)] = 1
+        keep = np.zeros(n_labels, dtype=bool)
+        keep[labels[strong & weak]] = True
+        keep[0] = False
+        if keep.any():
+            ink[keep[labels]] = 1
 
     if knockout_text_mask is not None:
         ink[knockout_text_mask] = 0
 
     n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
-        ink.astype(np.uint8), connectivity=8
+        ink, connectivity=8
     )
-    for label in range(1, n_labels):
-        area = int(stats[label, cv2.CC_STAT_AREA])
-        if area > _TINT_EDGE_NOISE_MAX_AREA:
-            continue
-        component = labels == label
-        if int(crop_gray[component].min()) <= _TINT_EDGE_NOISE_DARK_CORE_MAX:
-            continue
-        x = int(stats[label, cv2.CC_STAT_LEFT])
-        y = int(stats[label, cv2.CC_STAT_TOP])
-        ww = int(stats[label, cv2.CC_STAT_WIDTH])
-        hh = int(stats[label, cv2.CC_STAT_HEIGHT])
-        pad = _TINT_EDGE_NOISE_NEIGHBOR_PX
-        x0 = max(0, x - pad)
-        y0 = max(0, y - pad)
-        x1 = min(crop_gray.shape[1], x + ww + pad)
-        y1 = min(crop_gray.shape[0], y + hh + pad)
-        neighbourhood = crop_gray[y0:y1, x0:x1]
-        if (
-            int(neighbourhood.max()) - int(neighbourhood.min())
-            >= _TINT_EDGE_NOISE_NEIGHBOR_RANGE_MIN
-        ):
-            ink[component] = 0
+    if n_labels > 1:
+        areas = stats[:, cv2.CC_STAT_AREA]
+        drop = np.zeros(n_labels, dtype=bool)
 
-    knockout = crop_gray >= _KNOCKOUT_WHITE_MIN
-    if knockout.any():
-        k = 2 * _KNOCKOUT_DILATE_PX + 1
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
-        knockout_near = cv2.dilate(knockout.astype(np.uint8), kernel) > 0
-        n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
-            ink.astype(np.uint8), connectivity=8
-        )
-        for label in range(1, n_labels):
-            area = int(stats[label, cv2.CC_STAT_AREA])
-            if area > _KNOCKOUT_NOISE_MAX_AREA:
-                continue
-            component = labels == label
-            if np.any(component & knockout_near):
-                ink[component] = 0
+        edge_candidates = np.flatnonzero(areas <= _TINT_EDGE_NOISE_MAX_AREA)
+        edge_candidates = edge_candidates[edge_candidates != 0]
+        if edge_candidates.size:
+            min_gray = np.full(n_labels, 255, dtype=np.uint8)
+            np.minimum.at(min_gray, labels, crop_gray)
+            pad = _TINT_EDGE_NOISE_NEIGHBOR_PX
+            img_h, img_w = crop_gray.shape[:2]
+            for label in edge_candidates:
+                if int(min_gray[label]) <= _TINT_EDGE_NOISE_DARK_CORE_MAX:
+                    continue
+                x = int(stats[label, cv2.CC_STAT_LEFT])
+                y = int(stats[label, cv2.CC_STAT_TOP])
+                ww = int(stats[label, cv2.CC_STAT_WIDTH])
+                hh = int(stats[label, cv2.CC_STAT_HEIGHT])
+                x0 = max(0, x - pad)
+                y0 = max(0, y - pad)
+                x1 = min(img_w, x + ww + pad)
+                y1 = min(img_h, y + hh + pad)
+                neighbourhood = crop_gray[y0:y1, x0:x1]
+                if (
+                    int(neighbourhood.max()) - int(neighbourhood.min())
+                    >= _TINT_EDGE_NOISE_NEIGHBOR_RANGE_MIN
+                ):
+                    drop[label] = True
+
+        # Knockout-near noise check reuses the same connected-component labels.
+        knockout = crop_gray >= _KNOCKOUT_WHITE_MIN
+        if knockout.any():
+            k = 2 * _KNOCKOUT_DILATE_PX + 1
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+            knockout_near = cv2.dilate(knockout.astype(np.uint8), kernel) > 0
+            near_labels = np.zeros(n_labels, dtype=bool)
+            near_labels[labels[knockout_near]] = True
+            drop |= near_labels & (areas <= _KNOCKOUT_NOISE_MAX_AREA)
+
+        drop[0] = False
+        if drop.any():
+            ink[drop[labels]] = 0
 
     dk = 2 * _INK_DESPECKLE_PX + 1
     despeckle_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dk, dk))
@@ -1035,29 +1094,31 @@ def _try_posterized_tint_overlay_pdf(
     if pixels.size < _TINT_POSTERIZE_K:
         return None
 
-    sample = pixels
-    if sample.size > _TINT_POSTERIZE_SAMPLE_MAX:
-        step = int(np.ceil(sample.size / _TINT_POSTERIZE_SAMPLE_MAX))
-        sample = sample[::step]
-    data = sample.astype(np.float32).reshape(-1, 1)
-    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 0.5)
-    try:
-        _, _, centers = cv2.kmeans(
-            data, _TINT_POSTERIZE_K, None, criteria, 5, cv2.KMEANS_PP_CENTERS
-        )
-    except Exception:
+    from .tint_zone import _ckmeans_1d_hist, _gray_quant_lut
+
+    counts = np.bincount(pixels, minlength=256)
+    center_vals = _ckmeans_1d_hist(counts, _TINT_POSTERIZE_K)
+    if center_vals.size == 0:
         return None
 
-    center_vals = centers.flatten().astype(np.float32)
-    labels = _nearest_gray_centers(smoothed[valid].astype(np.float32), center_vals)
+    _, idx_lut = _gray_quant_lut(center_vals)
+    cluster_idx = idx_lut[pixels]
     source_pixels = overlay_gray[valid]
+    n_clusters = int(center_vals.size)
+    # Single-pass joint histogram to compute exact per-cluster medians in uint8.
+    joint_idx = (cluster_idx.astype(np.int32) << 8) | source_pixels
+    cluster_hists = np.bincount(joint_idx, minlength=n_clusters * 256).reshape(
+        n_clusters, 256
+    )
     representative_vals = center_vals.copy()
-    for idx in range(center_vals.size):
-        members = source_pixels[labels == idx]
-        if members.size:
-            representative_vals[idx] = float(np.median(members))
-    labels = _nearest_gray_centers(source_pixels.astype(np.float32), representative_vals)
-    quant_vals = np.clip(np.round(representative_vals[labels]), 0, 255).astype(np.uint8)
+    for idx in range(n_clusters):
+        row_hist = cluster_hists[idx]
+        row_total = int(row_hist.sum())
+        if row_total:
+            representative_vals[idx] = _hist_percentile(row_hist, 50.0, row_total)
+
+    val_lut, _ = _gray_quant_lut(representative_vals)
+    quant_vals = val_lut[source_pixels]
 
     quantized = np.full_like(overlay_gray, 255)
     quantized[valid] = quant_vals
@@ -1069,12 +1130,19 @@ def _try_posterized_tint_overlay_pdf(
     if hole_in.any():
         quantized[hole_in] = text_fill[hole_in]
 
-    diff = np.abs(
-        overlay_gray[valid].astype(np.int16) - quantized[valid].astype(np.int16)
+    # Exact error distribution via 256-bin histogram over source_pixels -> val_lut.
+    src_hist = np.bincount(source_pixels, minlength=256)
+    lut_err = np.abs(np.arange(256, dtype=np.int16) - val_lut.astype(np.int16))
+    diff_hist = np.zeros(256, dtype=np.int64)
+    np.add.at(diff_hist, lut_err, src_hist)
+    n_diff = int(valid_count)
+    mae = float(np.dot(diff_hist, np.arange(256, dtype=np.float64)) / n_diff) if n_diff else 0.0
+    p95 = _hist_percentile(diff_hist, 95.0, n_diff) if n_diff else 0.0
+    bad_frac = (
+        float(diff_hist[_TINT_POSTERIZE_BAD_DELTA + 1:].sum() / n_diff)
+        if n_diff
+        else 0.0
     )
-    mae = float(diff.mean()) if diff.size else 0.0
-    p95 = float(np.percentile(diff, 95)) if diff.size else 0.0
-    bad_frac = float((diff > _TINT_POSTERIZE_BAD_DELTA).mean()) if diff.size else 0.0
     if (
         mae > _TINT_POSTERIZE_MAE_MAX
         or p95 > _TINT_POSTERIZE_P95_MAX
@@ -1105,8 +1173,8 @@ def _smooth_tint_for_posterize(overlay_gray: np.ndarray, valid: np.ndarray) -> n
     """Median-smooth tint background without letting ink/paper dominate."""
     h, w = overlay_gray.shape[:2]
     vals = overlay_gray[valid]
-    fill_value = int(round(float(np.median(vals)))) if vals.size else 255
-    work_src = np.where(valid, overlay_gray, fill_value).astype(np.uint8)
+    fill_value = int(round(_uint8_percentile(vals, 50.0))) if vals.size else 255
+    work_src = np.where(valid, overlay_gray, np.uint8(fill_value))
 
     radius = (
         _LOCAL_BG_WINDOW_SMALL_PX
@@ -1138,7 +1206,7 @@ def _classify_tint_candidate(smoothed_gray: np.ndarray, valid: np.ndarray) -> st
     """Classify tint content using classify_patch on local valid tiles."""
     from .region_class import classify_patch
 
-    fill_value = int(round(float(np.median(smoothed_gray[valid])))) if valid.any() else 255
+    fill_value = int(round(_uint8_percentile(smoothed_gray[valid], 50.0))) if valid.any() else 255
     h, w = smoothed_gray.shape[:2]
     tile = 256
     classes: list[str] = []
@@ -1180,7 +1248,7 @@ def _nearest_gray_centers(values: np.ndarray, centers: np.ndarray) -> np.ndarray
 
 
 
-def _add_overlay_named(dest, overlay_page, rect, name: str) -> None:
+def _add_overlay_named(dest, overlay_page, rect, name: str, *, coalesce: bool = True) -> None:
     import pikepdf
 
     page = pikepdf.Page(dest)
@@ -1194,11 +1262,12 @@ def _add_overlay_named(dest, overlay_page, rect, name: str) -> None:
     page.contents_add(b"q\n", prepend=True)
     page.contents_add(b"Q\n", prepend=False)
     page.contents_add(content, prepend=False)
-    page.contents_coalesce()
+    if coalesce:
+        page.contents_coalesce()
 
 
 def _add_tint_overlays(
-    pdf, page, tint_ovs: list, page_idx: int, sources: list
+    pdf, page, tint_ovs: list, page_idx: int, sources: list, *, coalesce: bool = True
 ) -> None:
     """Place greyscale tint overlays with /BM /Multiply blend mode.
 
@@ -1262,6 +1331,7 @@ def _add_tint_overlays(
         else:
             content = b"q /HPVecFillMultiply gs\n" + inner + b"\nQ\n"
         p.contents_add(pikepdf.Stream(pdf, content), prepend=False)
+    if coalesce:
         p.contents_coalesce()
 
 

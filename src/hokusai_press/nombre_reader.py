@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+from bisect import bisect_left
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -34,6 +35,36 @@ IMG_W = 128
 CHARSET = "0123456789ivx一二三四五六七八九十〇"
 BLANK_IDX = 0
 IDX_TO_CHAR = {i + 1: c for i, c in enumerate(CHARSET)}
+_ONE_IDX = CHARSET.index("1") + 1
+_ROMAN_I_IDX = CHARSET.index("i") + 1
+_DIGIT_BLANK_IDX = np.array([BLANK_IDX] + [CHARSET.index(c) + 1 for c in "0123456789"], dtype=np.intp)
+
+
+def _uint8_percentiles(arr: np.ndarray, qs: tuple[float, ...]) -> tuple[float, ...]:
+    """Fast exact percentiles for uint8 arrays via a 256-bin histogram."""
+    if arr.size == 0:
+        return tuple(0.0 for _ in qs)
+    if arr.dtype != np.uint8:
+        return tuple(float(v) for v in np.percentile(arr, qs))
+    hist = np.bincount(arr.ravel(), minlength=256)
+    cdf = np.cumsum(hist)
+    last = arr.size - 1
+    out: list[float] = []
+    for q in qs:
+        pos = (q / 100.0) * last
+        lo_rank = int(pos)
+        hi_rank = lo_rank + 1 if lo_rank < last else lo_rank
+        lo_val = int(np.searchsorted(cdf, lo_rank, side="right"))
+        if hi_rank == lo_rank:
+            out.append(float(lo_val))
+        else:
+            hi_val = int(np.searchsorted(cdf, hi_rank, side="right"))
+            out.append(lo_val + (hi_val - lo_val) * (pos - lo_rank))
+    return tuple(out)
+
+
+def _uint8_percentile(arr: np.ndarray, q: float) -> float:
+    return _uint8_percentiles(arr, (q,))[0]
 
 
 @dataclass(frozen=True)
@@ -125,33 +156,28 @@ def _detect_candidate_boxes(
 
 
 def _detect_boxes_for_method(gray: np.ndarray, method: str | None) -> list[Box]:
-    if method:
-        binary = np.zeros(gray.shape, dtype=np.uint8)
-    else:
-        thr = ink_threshold(gray)
-        binary = (gray <= thr).astype(np.uint8)
-
-    h, w = binary.shape
+    h, w = gray.shape
     band_h = max(1, int(h * NOMBRE_BAND_FRAC))
     max_h = max(2, int(h * MAX_HEIGHT_FRAC))
     max_w = max(2, int(w * MAX_WIDTH_FRAC))
     min_area = max(6, int(h * w * MIN_AREA_FRAC))
+    thr = None if method else ink_threshold(gray)
+
+    kx = max(3, int(w * 0.006))
+    ky = max(2, int(h * 0.0025))
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (kx, ky))
 
     boxes: list[Box] = []
     for band_name, y0, y1 in (("top", 0, band_h), ("bottom", h - band_h, h)):
         if y1 <= y0:
             continue
+        band_gray = gray[y0:y1, :]
         if method:
-            band_bin = _binarize(gray[y0:y1, :], method)
-            band = (band_bin == 0).astype(np.uint8)
-            binary[y0:y1, :] = band
+            band = (_binarize(band_gray, method) == 0).astype(np.uint8)
         else:
-            band = binary[y0:y1, :]
+            band = (band_gray <= thr).astype(np.uint8)
         # Join adjacent glyph components inside one short folio token while
         # keeping running heads and page body out through size and band gates.
-        kx = max(3, int(w * 0.006))
-        ky = max(2, int(h * 0.0025))
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (kx, ky))
         joined = cv2.dilate(band, kernel, iterations=1)
         n, _, stats, _ = cv2.connectedComponentsWithStats(joined, connectivity=8)
         for i in range(1, n):
@@ -161,7 +187,7 @@ def _detect_boxes_for_method(gray: np.ndarray, method: str | None) -> list[Box]:
             if cw < 3 or ch < 3:
                 continue
             bx = Box(float(x), float(y0 + yy), float(x + cw), float(y0 + yy + ch))
-            boxes.append(_tighten_to_ink(binary, bx))
+            boxes.append(_tighten_to_ink(band, bx, y_offset=y0))
     return boxes
 
 
@@ -188,17 +214,17 @@ def _corner_probe_boxes(content: Box, page_h: int | float, page_w: int | float) 
     ]
 
 
-def _tighten_to_ink(binary: np.ndarray, box: Box) -> Box:
+def _tighten_to_ink(binary: np.ndarray, box: Box, y_offset: int = 0) -> Box:
     h, w = binary.shape
     x0 = max(0, int(np.floor(box.x0)))
-    y0 = max(0, int(np.floor(box.y0)))
+    y0 = max(0, int(np.floor(box.y0 - y_offset)))
     x1 = min(w, int(np.ceil(box.x1)))
-    y1 = min(h, int(np.ceil(box.y1)))
+    y1 = min(h, int(np.ceil(box.y1 - y_offset)))
     ys, xs = np.nonzero(binary[y0:y1, x0:x1])
     if xs.size == 0:
         return box
-    return Box(float(x0 + xs.min()), float(y0 + ys.min()),
-               float(x0 + xs.max() + 1), float(y0 + ys.max() + 1))
+    return Box(float(x0 + xs.min()), float(y_offset + y0 + ys.min()),
+               float(x0 + xs.max() + 1), float(y_offset + y0 + ys.max() + 1))
 
 
 def _clamp_box(box: Box, page_w: int | float, page_h: int | float) -> Box:
@@ -277,14 +303,14 @@ class _Recognizer:
         self.session = _session(self.model_path)
 
     def predict(self, image: np.ndarray, method: str | None, *,
-                page_label: str = "") -> tuple[str, float]:
-        probs = self.probabilities(image, method, page_label=page_label)
+                page_label: str = "", badge: np.ndarray | None = None) -> tuple[str, float]:
+        probs = self.probabilities(image, method, page_label=page_label, badge=badge)
         idx = np.argmax(probs, axis=1)
         return _ctc_decode(idx), _ctc_confidence(idx, probs)
 
     def probabilities(self, image: np.ndarray, method: str | None, *,
-                      page_label: str = "") -> np.ndarray:
-        x = _image_to_tensor(image, method, page_label=page_label)
+                      page_label: str = "", badge: np.ndarray | None = None) -> np.ndarray:
+        x = _image_to_tensor(image, method, page_label=page_label, badge=badge)
         logits = self.session.run(None, {"image": x})[0][0]
         return _softmax(logits, axis=1)
 
@@ -309,16 +335,18 @@ def _session(model_path: Path):
 
 
 def _image_to_tensor(image: np.ndarray, method: str | None, *,
-                     page_label: str = "") -> np.ndarray:
-    if image.ndim == 3:
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    else:
-        gray = image
+                     page_label: str = "", badge: np.ndarray | None = None) -> np.ndarray:
     if method == "badge":
-        inside = _badge_interior(gray)
-        gray = inside if inside is not None else gray
-    elif method:
-        gray = _binarize(gray, method, page_label=page_label)
+        if badge is not None:
+            gray = badge
+        else:
+            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+            inside = _badge_interior(gray)
+            gray = inside if inside is not None else gray
+    else:
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+        if method:
+            gray = _binarize(gray, method, page_label=page_label)
     im = _normalize_image(gray)
     arr = im.astype(np.float32) / 255.0
     arr = (arr - 0.5) / 0.5
@@ -360,7 +388,7 @@ def _badge_interior(gray: np.ndarray) -> np.ndarray | None:
         return None
     # Map the shape's own tone to paper and its light marks to ink.
     shade = float(np.median(gray[labels == k]))
-    light = float(np.percentile(gray[holes], 90)) if holes.any() else 255.0
+    light = _uint8_percentile(gray[holes], 90) if holes.any() else 255.0
     span = max(20.0, light - shade)
     level = np.clip((gray.astype(np.float32) - shade) / span, 0.0, 1.0)
     level[level < 0.25] = 0.0  # screen dots in the shape
@@ -376,10 +404,13 @@ def _badge_interior(gray: np.ndarray) -> np.ndarray | None:
     if n > 2:
         big_area = stats[1:, cv2.CC_STAT_AREA].max()
         big_h = stats[1:, cv2.CC_STAT_HEIGHT].max()
-        for j in range(1, n):
-            if (stats[j, cv2.CC_STAT_AREA] < 0.1 * big_area
-                    and stats[j, cv2.CC_STAT_HEIGHT] < 0.3 * big_h):
-                out[labels == j] = 255
+        remove_lut = np.zeros(n, dtype=np.bool_)
+        remove_lut[1:] = (
+            (stats[1:, cv2.CC_STAT_AREA] < 0.1 * big_area)
+            & (stats[1:, cv2.CC_STAT_HEIGHT] < 0.3 * big_h)
+        )
+        if remove_lut.any():
+            out[remove_lut[labels]] = 255
     return out
 
 
@@ -387,8 +418,7 @@ def _normalize_image(gray: np.ndarray) -> np.ndarray:
     arr = gray.astype(np.uint8)
     if arr.mean() < 128:
         arr = 255 - arr
-    bg = float(np.percentile(arr, 90))
-    fg = float(np.percentile(arr, 5))
+    fg, bg = _uint8_percentiles(arr, (5, 90))
     delta = max(14.0, min(36.0, (bg - fg) * 0.30))
     ink = arr < max(0.0, bg - delta)
     ys, xs = np.nonzero(ink)
@@ -399,8 +429,7 @@ def _normalize_image(gray: np.ndarray) -> np.ndarray:
         pad_y = max(1, int((b - t) * 0.25))
         arr = arr[max(0, t - pad_y):min(arr.shape[0], b + pad_y),
                   max(0, l - pad_x):min(arr.shape[1], r + pad_x)]
-        local_bg = float(np.percentile(arr, 90))
-        local_fg = float(np.percentile(arr, 5))
+        local_fg, local_bg = _uint8_percentiles(arr, (5, 90))
         local_delta = max(14.0, min(36.0, (local_bg - local_fg) * 0.30))
         local_ink = arr < max(0.0, local_bg - local_delta)
         arr = np.where(local_ink, arr, 255).astype(np.uint8)
@@ -451,24 +480,62 @@ def _ctc_targets(texts: tuple[str, ...]) -> tuple[np.ndarray, ...]:
     return parents, labels[1:], repeated, np.array(ends, dtype=np.intp)
 
 
-def _ctc_forward(probs: np.ndarray, targets: tuple[np.ndarray, ...]) -> np.ndarray:
-    """Sum all CTC alignments for each target, in double precision."""
-    parents, labels, repeated, ends = targets
-    blank = np.zeros(len(labels) + 1, dtype=np.float64)
+def _ctc_rep_data(parents: np.ndarray, repeated: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    rep_idx = np.flatnonzero(repeated)
+    nonrep_idx = np.flatnonzero(~repeated)
+    return rep_idx, nonrep_idx, parents[rep_idx], parents[nonrep_idx]
+
+
+def _ctc_forward_all(
+    probs: np.ndarray,
+    targets: tuple[np.ndarray, ...],
+    rep_data: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
+) -> np.ndarray:
+    """Sum all CTC alignments for every trie state, in double precision."""
+    parents, labels, repeated, _ends = targets
+    n_labels = len(labels)
+    n_states = n_labels + 1
+    blank = np.zeros(n_states, dtype=np.float64)
     blank[0] = 1.0
-    nonblank = np.zeros(len(labels), dtype=np.float64)
-    total = blank.copy()
+    if n_labels == 0:
+        for frame in probs:
+            blank[0] *= float(frame[BLANK_IDX])
+        return blank
+    nonblank = np.zeros(n_labels, dtype=np.float64)
+    total = np.zeros(n_states, dtype=np.float64)
+    total[0] = 1.0
+    incoming = np.empty(n_labels, dtype=np.float64)
+    emit = np.empty(n_labels, dtype=np.float64)
+    if rep_data is None:
+        rep_idx, nonrep_idx, rep_parents, nonrep_parents = _ctc_rep_data(parents, repeated)
+    else:
+        rep_idx, nonrep_idx, rep_parents, nonrep_parents = rep_data
+    rep_buf = np.empty(rep_idx.size, dtype=np.float64) if rep_idx.size else None
+    nonrep_buf = np.empty(nonrep_idx.size, dtype=np.float64) if nonrep_idx.size else None
     # The model emits 32 frames. Float64 can represent probabilities far below
     # the sequence floor across that many frames. Keeping the recurrence in
-    # probability space lets one pass score all shifts with array operations.
+    # probability space lets one pass score all shifts with array operations,
+    # reusing preallocated buffers across frames.
     for frame in probs:
         # Extending a prefix by the same label needs a separating blank.
-        incoming = np.where(repeated, blank[parents], total[parents])
-        nonblank = (nonblank + incoming) * frame[labels]
-        blank = total * frame[BLANK_IDX]
-        total = blank.copy()
+        if nonrep_buf is not None:
+            np.take(total, nonrep_parents, out=nonrep_buf)
+            incoming[nonrep_idx] = nonrep_buf
+        if rep_buf is not None:
+            np.take(blank, rep_parents, out=rep_buf)
+            incoming[rep_idx] = rep_buf
+        nonblank += incoming
+        np.take(frame, labels, out=emit)
+        nonblank *= emit
+        np.multiply(total, float(frame[BLANK_IDX]), out=blank)
+        np.copyto(total, blank)
         total[1:] += nonblank
-    return total[ends]
+    return total
+
+
+def _ctc_forward(probs: np.ndarray, targets: tuple[np.ndarray, ...]) -> np.ndarray:
+    """Sum all CTC alignments for each target, in double precision."""
+    return _ctc_forward_all(probs, targets)[targets[3]]
 
 
 def _ctc_string_probability(probs: np.ndarray, text: str) -> float:
@@ -661,9 +728,10 @@ def _strip_rule_components(
             remove.append(k)
     if not remove:
         return None
+    lut = np.zeros(n_cc, dtype=np.bool_)
+    lut[remove] = True
     cleaned = mask.astype(np.uint8).copy()
-    for k in remove:
-        cleaned[labels == k] = 0
+    cleaned[lut[labels]] = 0
     return cleaned
 
 
@@ -688,6 +756,7 @@ def _detect_band_tokens(
     *,
     page_label: str = "",
     screen_open_mm: float = 0.0,
+    cleaned_band: np.ndarray | None = None,
 ) -> list[tuple[float, float, float, float]]:
     """Extract candidate folio token boxes (x0, y0, x1, y1) in WORK_DPI output coords.
 
@@ -704,7 +773,8 @@ def _detect_band_tokens(
         # Also search a copy with halftone dots erased; keep both so a thin
         # glyph the opening would remove is still found in the original.
         found = _detect_band_tokens(gray_band, y_offset, px_per_mm, page_label=page_label)
-        cleaned = _suppress_screen(gray_band, px_per_mm, screen_open_mm)
+        cleaned = (cleaned_band if cleaned_band is not None
+                   else _suppress_screen(gray_band, px_per_mm, screen_open_mm))
         for t in _detect_band_tokens(cleaned, y_offset, px_per_mm, page_label=page_label):
             if not any(_iou(Box(*t), Box(*f)) > 0.55 for f in found):
                 found.append(t)
@@ -712,7 +782,7 @@ def _detect_band_tokens(
 
     thr = min(ink_threshold(gray_band), 215)
     bin_otsu = (gray_band <= thr).astype(np.uint8)
-    bg = float(np.percentile(gray_band, 90))
+    bg = _uint8_percentile(gray_band, 90)
     if bg > 180.0:
         bin_loc = (gray_band <= max(100.0, bg - 38.0)).astype(np.uint8)
         dark = np.maximum(bin_otsu, bin_loc)
@@ -750,8 +820,7 @@ def _detect_band_tokens(
             return [(bx0, by0, bx1, by1)]
         roi = gray_band[iy0:iy1, ix0:ix1]
         sm = _blur_folio_token(roi, page_label)
-        bg = float(np.percentile(sm, 75))
-        fg = float(np.percentile(sm, 5))
+        fg, bg = _uint8_percentiles(sm, (5, 75))
         if not (140.0 <= bg <= 232.0 and (bg - float(sm.min())) >= 30.0 and (bg - fg) >= 25.0):
             return [(bx0, by0, bx1, by1)]
         sub_thr = bg - max(25.0, (bg - fg) * 0.45)
@@ -875,7 +944,7 @@ def _solid_glyph(img: np.ndarray, y_off: float, box) -> bool:
     if c.size == 0 or min(c.shape) < 3:
         return True
     t, _ = cv2.threshold(c, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
-    bg = float(np.percentile(c, 90))
+    bg = _uint8_percentile(c, 90)
     dark = (c <= min(t, bg - 40)).astype(np.uint8)
     if not dark.any():
         return False
@@ -903,7 +972,9 @@ def _token_crop(
     return strip[cy0:cy1, cx0:cx1]
 
 
-def _extract_page_bgr_fast(pdf, page_index: int, source_path: str, p) -> np.ndarray:
+def _extract_page_fast(
+    pdf, page_index: int, source_path: str, p, *, grayscale: bool = False,
+) -> np.ndarray:
     """Fast raw JPEG extraction matching source.load_single + orient; falls back safely."""
     from .source import load_single, orient
 
@@ -917,7 +988,8 @@ def _extract_page_bgr_fast(pdf, page_index: int, source_path: str, p) -> np.ndar
                 obj = next(iter(xobjs.values()))
                 if obj.get("/Filter") == pikepdf.Name("/DCTDecode"):
                     raw = bytes(obj.read_raw_bytes())
-                    img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+                    flag = cv2.IMREAD_GRAYSCALE if grayscale else cv2.IMREAD_COLOR
+                    img = cv2.imdecode(np.frombuffer(raw, np.uint8), flag)
                     if img is not None:
                         rot = int(pg.get("/Rotate", 0)) % 360
                         if rot == 90:
@@ -934,7 +1006,18 @@ def _extract_page_bgr_fast(pdf, page_index: int, source_path: str, p) -> np.ndar
         except Exception:
             pass
     img, _ = load_single(source_path, page_index)
-    return orient(img, p.source)
+    img = orient(img, p.source)
+    if grayscale and img.ndim == 3:
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    return img
+
+
+def _extract_page_bgr_fast(pdf, page_index: int, source_path: str, p) -> np.ndarray:
+    return _extract_page_fast(pdf, page_index, source_path, p, grayscale=False)
+
+
+def _extract_page_gray_fast(pdf, page_index: int, source_path: str, p) -> np.ndarray:
+    return _extract_page_fast(pdf, page_index, source_path, p, grayscale=True)
 
 
 def _clear_unlocated_nombre(p, *, keep_roman: bool = True) -> None:
@@ -1133,7 +1216,7 @@ def _detect_thin_roman_tokens(
         return []
 
     thr = min(ink_threshold(strip), 215)
-    bg = float(np.percentile(strip, 90))
+    bg = _uint8_percentile(strip, 90)
     patch = strip[y0:y1, x0:x1]
     if bg > 180.0:
         dark = (patch <= max(float(thr), bg - 38.0)).astype(np.uint8)
@@ -1298,9 +1381,10 @@ def _read_roman_front_matter(
                 if crop.size == 0:
                     continue
                 methods = [None, "otsu", "sauvola"]
-                if _badge_interior(crop) is not None:
+                badge = _badge_interior(crop)
+                if badge is not None:
                     methods.append("badge")
-                readings = [rec.predict(crop, meth) for meth in methods]
+                readings = [rec.predict(crop, meth, badge=badge if meth == "badge" else None) for meth in methods]
                 cx_mm = (bx0 + bx1) / 2.0 / px_per_mm
                 cy_mm = (by0 + by1) / 2.0 / px_per_mm
                 page_cands.append((abs(cx_mm - mcx), abs(cy_mm - mcy), box, readings, band))
@@ -1644,27 +1728,59 @@ def _preserved_folio_candidate(
     return _SequenceCandidate(saved, candidate.probabilities, candidate.region_point)
 
 
-@lru_cache(maxsize=64)
-def _number_targets(
-    low: int, high: int, glyph_count: int,
-) -> tuple[tuple[np.ndarray, ...], np.ndarray]:
-    """Score usual printing and the same number with leading zeroes."""
-    numbers = tuple(str(n) for n in range(low, high + 1))
-    texts = []
-    owners = []
-    # Three-digit zero padding is common. Also allow padding to the book's
-    # target width when its numbering reaches four or more digits.
-    width = max(3, len(str(high)))
-    for i, number in enumerate(numbers):
-        # A clean glyph count picks the padding, but a faint glyph can hide
-        # from the count: the number as usually printed is always scored.
-        widths = sorted({glyph_count, len(number)}) if glyph_count else range(len(number), width + 1)
+@dataclass(frozen=True)
+class _SharedNumberTrie:
+    targets: tuple[np.ndarray, ...]
+    rep_data: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+    owners: np.ndarray
+    offsets: np.ndarray
+
+
+@lru_cache(maxsize=16)
+def _book_number_trie(max_high: int, glyph_count: int, pad_width: int) -> _SharedNumberTrie:
+    """Build a single shared CTC prefix trie covering [1, max_high]."""
+    texts: list[str] = []
+    owners: list[int] = []
+    offsets = np.zeros(max_high + 1, dtype=np.intp)
+    for n in range(1, max_high + 1):
+        number = str(n)
+        widths = sorted({glyph_count, len(number)}) if glyph_count else range(len(number), pad_width + 1)
         for digits in widths:
             if digits < len(number):
                 continue
             texts.append(number.zfill(digits))
-            owners.append(i)
-    return _ctc_targets(tuple(texts)), np.array(owners, dtype=np.intp)
+            owners.append(n - 1)
+        offsets[n] = len(texts)
+    targets = _ctc_targets(tuple(texts))
+    rep_data = _ctc_rep_data(targets[0], targets[2])
+    return _SharedNumberTrie(targets, rep_data, np.array(owners, dtype=np.intp), offsets)
+
+
+def _single_number_targets(number: int, glyph_count: int, pad_width: int) -> tuple[np.ndarray, ...]:
+    s = str(number)
+    widths = sorted({glyph_count, len(s)}) if glyph_count else range(len(s), pad_width + 1)
+    texts = tuple(s.zfill(digits) for digits in widths if digits >= len(s))
+    return _ctc_targets(texts)
+
+
+def _number_bucket(high: int) -> tuple[int, int]:
+    pad_width = max(3, len(str(high)))
+    cap = 10 ** pad_width - 1
+    bucket_high = cap if high <= 999 else min(((high + 511) // 512) * 512, cap)
+    return bucket_high, pad_width
+
+
+def _number_targets(
+    low: int, high: int, glyph_count: int,
+) -> tuple[tuple[np.ndarray, ...], np.ndarray]:
+    """Score usual printing and the same number with leading zeroes."""
+    bucket_high, pad_width = _number_bucket(high)
+    trie = _book_number_trie(bucket_high, glyph_count, pad_width)
+    v0, v1 = int(trie.offsets[low - 1]), int(trie.offsets[high])
+    parents, labels, repeated, ends = trie.targets
+    sub_ends = ends[v0:v1]
+    sub_owners = trie.owners[v0:v1] - (low - 1)
+    return (parents, labels, repeated, sub_ends), sub_owners
 
 
 def _number_probabilities(
@@ -1672,22 +1788,48 @@ def _number_probabilities(
     methods: tuple[str | None, ...], *, page_label: str = "",
 ) -> np.ndarray:
     """P(number | crop) for each number in [low, high], best over methods."""
-    targets, owners = _number_targets(low, high, glyph_count if glyph_count >= len(str(low)) else 0)
-    probs = np.zeros(high - low + 1)
-    if _badge_interior(crop) is not None:
+    gc = glyph_count if glyph_count >= len(str(low)) else 0
+    count = high - low + 1
+    probs = np.zeros(count)
+    single_targets = None
+    trie = None
+    sub_ends = None
+    sub_owners = None
+    if low == high:
+        pad_width = max(3, len(str(high)))
+        single_targets = _single_number_targets(low, gc, pad_width)
+    else:
+        bucket_high, pad_width = _number_bucket(high)
+        trie = _book_number_trie(bucket_high, gc, pad_width)
+        v0, v1 = int(trie.offsets[low - 1]), int(trie.offsets[high])
+        sub_ends = trie.targets[3][v0:v1]
+        sub_owners = trie.owners[v0:v1] - (low - 1)
+
+    badge = _badge_interior(crop)
+    if badge is not None:
         methods += ("badge",)
     for method in methods:
-        frame_probs = rec.probabilities(crop, method, page_label=page_label)
+        frame_probs = rec.probabilities(
+            crop, method, page_label=page_label, badge=badge if method == "badge" else None
+        )
         if glyph_count >= 2:
             # Old-style 1 and a serif i look alike. In a separated digit
             # run, marginalize that label ambiguity; the general CTC scorer
             # stays literal.
-            one = CHARSET.index("1") + 1
-            roman_i = CHARSET.index("i") + 1
-            frame_probs[:, one] += frame_probs[:, roman_i]
-            frame_probs[:, roman_i] = 0
-        variant_probs = _ctc_forward(frame_probs, targets)
-        probs = np.maximum(probs, np.bincount(owners, weights=variant_probs, minlength=len(probs)))
+            frame_probs[:, _ONE_IDX] += frame_probs[:, _ROMAN_I_IDX]
+            frame_probs[:, _ROMAN_I_IDX] = 0
+        # Exact upper bound: any digit+blank alignment has probability <=
+        # prod_t sum_{d in digits+blank} P_t(d). Skipping below 1e-6 is lossless
+        # because GUIDED_MISSING_LOGP = -13.8 (exp(-13.8) ~= 1.016e-6).
+        if float(np.prod(frame_probs[:, _DIGIT_BLANK_IDX].sum(axis=1), dtype=np.float64)) < 1e-6:
+            continue
+        if single_targets is not None:
+            variant_probs = _ctc_forward(frame_probs, single_targets)
+            probs[0] = max(probs[0], float(variant_probs.sum()))
+        else:
+            total = _ctc_forward_all(frame_probs, trie.targets, trie.rep_data)  # type: ignore[union-attr]
+            variant_probs = total[sub_ends]
+            probs = np.maximum(probs, np.bincount(sub_owners, weights=variant_probs, minlength=count))
     return probs
 
 
@@ -1845,10 +1987,10 @@ def _localize_folios_guided_at(
         return tls.pdf
 
     def page_gray(i, p):
-        original = (originals[i] if originals is not None else _extract_page_bgr_fast(
-            thread_pdf(), p.source.raw_page_index, source_path, p
-        ))
-        return cv2.cvtColor(original, cv2.COLOR_BGR2GRAY) if original.ndim == 3 else original
+        if originals is not None:
+            original = originals[i]
+            return cv2.cvtColor(original, cv2.COLOR_BGR2GRAY) if original.ndim == 3 else original
+        return _extract_page_gray_fast(thread_pdf(), p.source.raw_page_index, source_path, p)
 
     def extract(item):
         i, p = item
@@ -1886,24 +2028,42 @@ def _localize_folios_guided_at(
                 plain = (_suppress_screen(strip, work_px_per_mm, screen_open_mm)
                          if screen_open_mm > 0 else None)
                 boxes = _detect_band_tokens(strip, y0, work_px_per_mm, page_label=page_label,
-                                            screen_open_mm=screen_open_mm)
+                                            screen_open_mm=screen_open_mm, cleaned_band=plain)
                 page_info[band] = boxes
                 # Boxes are found at the work resolution, but thin figures
-                # lose their shape there. Read each one from the scan itself.
+                # lose their shape there. Read each one from the scan itself,
+                # warping only the tight union bbox (with crop padding).
+                fx0 = 0
                 fy0 = int(np.floor(y0 / scale))
-                fy1 = min(h, int(np.ceil(y1 / scale)) + 1)
                 full = None
                 if boxes and scale < 1:
-                    F = cv2.getRotationMatrix2D((w / 2, h / 2), p.deskew.angle_deg, 1)
-                    F[1, 2] -= fy0
-                    full = cv2.warpAffine(gray, F, (w, fy1 - fy0), flags=cv2.INTER_LINEAR,
-                                          borderValue=255)
+                    ux0, uy0, ux1, uy1 = w, h, 0, 0
+                    for box in boxes:
+                        bx0, by0, bx1, by1 = (v / scale for v in box)
+                        th = max(1.0, by1 - by0)
+                        px = max(4, int(round(th * 0.45)) + 2)
+                        py = max(4, int(round(th * 0.35)) + 2)
+                        ux0 = min(ux0, int(np.floor(bx0)) - px)
+                        uy0 = min(uy0, int(np.floor(by0)) - py)
+                        ux1 = max(ux1, int(np.ceil(bx1)) + px)
+                        uy1 = max(uy1, int(np.ceil(by1)) + py)
+                    fx0 = max(0, ux0)
+                    fy0 = max(0, uy0)
+                    fx1 = min(w, ux1)
+                    fy1 = min(h, uy1)
+                    if fx1 > fx0 and fy1 > fy0:
+                        F = cv2.getRotationMatrix2D((w / 2, h / 2), p.deskew.angle_deg, 1)
+                        F[0, 2] -= fx0
+                        F[1, 2] -= fy0
+                        full = cv2.warpAffine(gray, F, (fx1 - fx0, fy1 - fy0), flags=cv2.INTER_LINEAR,
+                                              borderValue=255)
                 for box in boxes:
                     if full is not None:
-                        full_box = tuple(v / scale for v in box)
-                        if not _solid_glyph(full, fy0, full_box):
+                        bx0, by0, bx1, by1 = (v / scale for v in box)
+                        full_box = (bx0 - fx0, by0 - fy0, bx1 - fx0, by1 - fy0)
+                        if not _solid_glyph(full, 0, full_box):
                             continue
-                        crop = _token_crop(full, fy0, full_box)
+                        crop = _token_crop(full, 0, full_box)
                     else:
                         if not _solid_glyph(strip, y0, box):
                             continue
@@ -2053,8 +2213,9 @@ def _localize_folios_guided_at(
     for i, (number, (_, _, candidates, low), (_, ok)) in enumerate(zip(numbers, extracted, selected)):
         if ok or not candidates:
             continue
-        before = max((numbers[j] for j in ok_rows if j < i), default=-np.inf)
-        after = min((numbers[j] for j in ok_rows if j > i), default=np.inf)
+        pos = bisect_left(ok_rows, i)
+        before = numbers[ok_rows[pos - 1]] if pos > 0 else -np.inf
+        after = numbers[ok_rows[pos]] if pos < len(ok_rows) else np.inf
         hits = []
         for n in range(int(number) - 2, int(number) + 3):
             if n == number or n <= 0 or not before < n < after or regions[n % 2] is None:
@@ -2068,6 +2229,7 @@ def _localize_folios_guided_at(
             path[i] += int(number) - n
             numbers[i] = n
             selected[i] = (candidate, True)
+            ok_rows.insert(pos, i)
 
     def reread(row):
         i, p = items[row]
@@ -2104,6 +2266,7 @@ def _localize_folios_guided_at(
             boxes.append((saved.x0 - x0, saved.y0 - y0 + edge,
                           saved.x1 - x0, saved.y1 - y0 + edge))
         body_top, body_bottom = limits[id(p)]
+        sep_strip: tuple[int, np.ndarray] | None = None
         best = None
         best_score = -np.inf
         for box in boxes:
@@ -2132,13 +2295,19 @@ def _localize_folios_guided_at(
             if b.y1 > h * body_top and b.y0 < h * body_bottom:
                 # A long running header/footer sometimes extends the OCR body
                 # box. Admit its folio only if there is a clear gap from body text.
-                reach = max(1, round(2.5 * px_per_mm)) + int(np.ceil(b.height))
-                sy0 = max(0, min(y0, int(np.floor(b.y0)) - reach)) if not top else y0
-                sy1 = min(h, max(y1, int(np.ceil(b.y1)) + reach)) if top else y1
-                affine = matrix.copy()
-                affine[0, 2] += x0
-                affine[1, 2] += y0 - sy0
-                strip = cv2.warpAffine(gray, affine, (w, sy1 - sy0), borderValue=255)
+                if sep_strip is None:
+                    reach_max = max(1, round(2.5 * px_per_mm)) + int(np.ceil(max(bx[3] - bx[1] for bx in boxes)))
+                    if top:
+                        sy0 = y0
+                        sy1 = min(h, max(y1, int(np.ceil(max(bx[3] for bx in boxes))) + y0 - edge + reach_max))
+                    else:
+                        sy0 = max(0, min(y0, int(np.floor(min(bx[1] for bx in boxes))) + y0 - edge - reach_max))
+                        sy1 = y1
+                    affine = matrix.copy()
+                    affine[0, 2] += x0
+                    affine[1, 2] += y0 - sy0
+                    sep_strip = (sy0, cv2.warpAffine(gray, affine, (w, sy1 - sy0), borderValue=255))
+                sy0, strip = sep_strip
                 local = Box(b.x0, b.y0 - sy0, b.x1, b.y1 - sy0)
                 if not _folio_separated_from_body(strip, local, top=top, px_per_mm=px_per_mm):
                     continue
@@ -2150,20 +2319,27 @@ def _localize_folios_guided_at(
 
     # Reread only unverified pages. Files opened during the primary extraction
     # have already been closed, including the calling thread's reader.
+    unverified_rows = [
+        row for row in range(len(ordered))
+        if not selected[row][1]
+        and int(numbers[row]) > 0
+        and regions[int(numbers[row]) % 2] is not None
+        and extracted[row][0]["box_M"] is not None
+    ]
     tls = threading.local()
     opened_pdfs.clear()
     try:
-        if max_workers > 1:
+        if max_workers > 1 and unverified_rows:
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                recovered = list(executor.map(reread, range(len(ordered))))
+                recovered = list(executor.map(reread, unverified_rows))
         else:
-            recovered = [reread(row) for row in range(len(ordered))]
+            recovered = [reread(row) for row in unverified_rows]
     finally:
         for pdf in opened_pdfs:
             pdf.close()
-    for i, candidate in enumerate(recovered):
+    for row, candidate in zip(unverified_rows, recovered):
         if candidate is not None:
-            selected[i] = (candidate, True)
+            selected[row] = (candidate, True)
 
     verified = sum(ok for _, ok in selected)
     confirmed = []

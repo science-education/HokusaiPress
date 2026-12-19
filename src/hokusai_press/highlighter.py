@@ -32,8 +32,18 @@ def _ellipse(radius_mm: float, pixels_per_mm: float) -> np.ndarray:
     return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2)
 
 
+def _normalize_lut(paper: np.ndarray) -> np.ndarray:
+    values = np.arange(256, dtype=np.uint16).reshape(-1, 1, 1)
+    return np.minimum(values * 255 // paper, 255).astype(np.uint8)
+
+
 def _normalize(bgr: np.ndarray, paper: np.ndarray) -> np.ndarray:
-    return np.minimum(bgr.astype(np.uint16) * 255 // paper, 255).astype(np.uint8)
+    if bgr.size == 0:
+        return np.empty_like(bgr)
+    lut = _normalize_lut(paper)
+    if bgr.ndim == 2:
+        return cv2.LUT(bgr.reshape(-1, 1, 3), lut).reshape(-1, 3)
+    return cv2.LUT(bgr, lut)
 
 
 def _extrema(bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -204,7 +214,7 @@ def detect_highlighter_fast(bgr: np.ndarray, dpi: float, *,
 
 def _find_ribbons(norm: np.ndarray, ppm: float, protected_boxes: Sequence[tuple],
                   sx: float, sy: float) -> tuple[np.ndarray, np.ndarray]:
-    mx, mn = norm.max(axis=2), norm.min(axis=2)
+    mx, mn = _extrema(norm)
     chroma = mx - mn
     gray = cv2.cvtColor(norm, cv2.COLOR_BGR2GRAY)
     strong = ((chroma >= 32) & (mx >= 215) & (gray >= 165)).astype(np.uint8)
@@ -286,19 +296,32 @@ def _stroke_gamma(bgr: np.ndarray, roi: tuple, luminance: np.ndarray,
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     paper_gray = int(cv2.cvtColor(paper.astype(np.uint8).reshape(1, 1, 3),
                                   cv2.COLOR_BGR2GRAY)[0, 0])
-    # Use 300 DPI for both populations, bounding memory at high output DPI.
-    px = min(1, 300 / dpi)
+    # Use 300 DPI for both populations, bounding memory and dilation cost at high output DPI.
+    px = min(1.0, 300.0 / dpi)
     h, w = gray.shape
-    size = (max(1, round(w * px)), max(1, round(h * px)))
-    plain = np.ones_like(gray)
-    plain[roi] = 1 - cv2.dilate(mask.astype(np.uint8), _ellipse(0.55, dpi / 25.4))
-    _exclude(plain, protected_boxes, 1, 1)
-    marked = np.zeros_like(gray)
-    marked[roi] = editable
+    sw, sh = max(1, round(w * px)), max(1, round(h * px))
+    sx, sy = sw / w, sh / h
+    eff_dpi = dpi * px
     gray[roi][editable] = np.rint(luminance[editable] * (paper_gray / 255)).astype(np.uint8)
-    gray = cv2.resize(gray, size, interpolation=cv2.INTER_AREA)
-    plain = cv2.resize(plain, size, interpolation=cv2.INTER_NEAREST)
-    marked = cv2.resize(marked, size, interpolation=cv2.INTER_NEAREST)
+    if px < 1.0:
+        gray = cv2.resize(gray, (sw, sh), interpolation=cv2.INTER_AREA)
+    y0, x0 = roi[0].start, roi[1].start
+    y1, x1 = roi[0].stop, roi[1].stop
+    sy0 = max(0, int(round(y0 * sy)))
+    sx0 = max(0, int(round(x0 * sx)))
+    sy1 = min(sh, max(sy0 + 1, int(round(y1 * sy))))
+    sx1 = min(sw, max(sx0 + 1, int(round(x1 * sx))))
+    if px < 1.0:
+        mask_s = cv2.resize(mask.astype(np.uint8), (sx1 - sx0, sy1 - sy0), interpolation=cv2.INTER_NEAREST)
+        editable_s = cv2.resize(editable.astype(np.uint8), (sx1 - sx0, sy1 - sy0), interpolation=cv2.INTER_NEAREST)
+    else:
+        mask_s = mask.astype(np.uint8)
+        editable_s = editable.astype(np.uint8)
+    plain = np.ones((sh, sw), dtype=np.uint8)
+    plain[sy0:sy1, sx0:sx1] = 1 - cv2.dilate(mask_s, _ellipse(0.55, eff_dpi / 25.4))
+    _exclude(plain, protected_boxes, sx, sy)
+    marked = np.zeros((sh, sw), dtype=np.uint8)
+    marked[sy0:sy1, sx0:sx1] = editable_s
     if not np.any(marked):
         return fallback
     threshold = ink_threshold(gray, book_valley)

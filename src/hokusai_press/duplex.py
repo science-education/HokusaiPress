@@ -210,6 +210,8 @@ def apply_duplex_translation_exceptions(
     ]
     med_cw = float(np.median(trusted_cws)) if trusted_cws else 0.0
     med_ch = float(np.median(trusted_chs)) if trusted_chs else 0.0
+    is_spread = any(getattr(q.source, "spread_side", None) for q in pages if not q.blank)
+    m_lim = 16.0 if is_spread else 10.0
 
     for i in range(lo, hi + 1):
         p = pages[i]
@@ -238,8 +240,6 @@ def apply_duplex_translation_exceptions(
 
         rj_x = oj[0] - pairing.med[slots[j] % 2][0]
         rj_y = oj[1] - pairing.med[slots[j] % 2][1]
-        is_spread = any(getattr(q.source, "spread_side", None) for q in pages if not q.blank)
-        m_lim = 16.0 if is_spread else 10.0
         ox_p = float(np.clip(pairing.med[slots[i] % 2][0] - rj_x, -m_lim, m_lim))
         oy_p = float(np.clip(pairing.med[slots[i] % 2][1] + rj_y, -m_lim, m_lim))
         x0 = m.page_w / 2.0 + ox_p * px_per_mm - cw / 2.0
@@ -383,6 +383,7 @@ def measure_residual_skew_independent(
     angle_deg: float,
     rotate: int = 0,
     *, remove_shadows: bool = True,
+    _binary: Optional[np.ndarray] = None,
 ) -> Optional[float]:
     """Measure residual skew (deg) after rotating by ``angle_deg``, independent of projection sharpness.
 
@@ -392,7 +393,10 @@ def measure_residual_skew_independent(
     """
     from .geometry.deskew import _rotate
 
-    b, _ = _binary_without_streaks(img_bgr, rotate, remove_shadows=remove_shadows)
+    if _binary is not None:
+        b = _binary
+    else:
+        b, _ = _binary_without_streaks(img_bgr, rotate, remove_shadows=remove_shadows)
     if float(b.sum()) < 150.0:
         return None
 
@@ -577,9 +581,24 @@ def apply_duplex_skew_exceptions(
         ):
             if img is None:
                 continue  # a partial run may have only the stored partner angle
-            res_curr = measure_residual_skew_independent(img, old_ang, rot, **shadow_options)
-            res_cand = measure_residual_skew_independent(img, cand_ang, rot, **shadow_options)
-            if res_curr is None or res_cand is None:
+            b, _ = _binary_without_streaks(img, rot, **shadow_options)
+            res_curr = measure_residual_skew_independent(
+                img, old_ang, rot, **shadow_options, _binary=b,
+            )
+            if res_curr is None:
+                continue
+            # Small-angle additivity: rotating CCW by delta shifts measured
+            # residual angle by -delta. Skip the second rotation when the
+            # estimate clearly cannot beat old_ang (with conservative margin).
+            res_cand_est = res_curr - (cand_ang - old_ang)
+            est_diff = abs(res_curr) - abs(res_cand_est)
+            tol = 0.6
+            if est_diff < min_diff_deg - tol or abs(res_cand_est) > max_residual_deg + tol:
+                continue
+            res_cand = measure_residual_skew_independent(
+                img, cand_ang, rot, **shadow_options, _binary=b,
+            )
+            if res_cand is None:
                 continue
             diff = abs(res_curr) - abs(res_cand)
             if diff >= min_diff_deg and abs(res_cand) <= max_residual_deg:
@@ -664,19 +683,43 @@ def _scan_folio_box(
     image: np.ndarray, p: PageParams, grid, side: int, *, expected_digits: Optional[int] = None,
 ) -> Optional[Box]:
     """Locate digit-sized ink at a known folio location without recognizing text."""
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
-    h, w = gray.shape
-    angle = p.deskew.angle_deg
-    if abs(angle) > 1e-3:
-        mat = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1)
-        gray = cv2.warpAffine(gray, mat, (w, h), borderValue=255)
+    h, w = image.shape[:2]
     x0, y0, x1, y1 = grid[side] * np.array([w, h, w, h])
     dh = y1 - y0
     pad_x = min(w * 0.018, dh)
     pad_y = dh * 0.9
     left, top = max(0, int(x0 - pad_x)), max(0, int(y0 - pad_y))
     right, bottom = min(w, int(x1 + pad_x)), min(h, int(y1 + pad_y))
-    roi = gray[top:bottom, left:right]
+    roi_w, roi_h = right - left, bottom - top
+    if roi_w <= 0 or roi_h <= 0:
+        return None
+    angle = p.deskew.angle_deg
+    if abs(angle) > 1e-3:
+        # Inverse-map the 4 ROI corners into source coords and warp only that patch.
+        mat = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1)
+        inv_mat = cv2.invertAffineTransform(mat)
+        corners = np.array([
+            [left, top, 1.0],
+            [right, top, 1.0],
+            [left, bottom, 1.0],
+            [right, bottom, 1.0],
+        ], dtype=np.float64)
+        src_pts = corners @ inv_mat.T
+        sx0 = max(0, int(np.floor(src_pts[:, 0].min())) - 2)
+        sy0 = max(0, int(np.floor(src_pts[:, 1].min())) - 2)
+        sx1 = min(w, int(np.ceil(src_pts[:, 0].max())) + 3)
+        sy1 = min(h, int(np.ceil(src_pts[:, 1].max())) + 3)
+        if sx1 <= sx0 or sy1 <= sy0:
+            return None
+        patch = image[sy0:sy1, sx0:sx1]
+        patch_gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY) if patch.ndim == 3 else patch
+        patch_mat = mat.copy()
+        patch_mat[0, 2] = mat[0, 0] * sx0 + mat[0, 1] * sy0 + mat[0, 2] - left
+        patch_mat[1, 2] = mat[1, 0] * sx0 + mat[1, 1] * sy0 + mat[1, 2] - top
+        roi = cv2.warpAffine(patch_gray, patch_mat, (roi_w, roi_h), borderValue=255)
+    else:
+        patch = image[top:bottom, left:right]
+        roi = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY) if patch.ndim == 3 else patch
     if not roi.size or roi.min() >= 145:
         return None
     _, mask = cv2.threshold(roi, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)

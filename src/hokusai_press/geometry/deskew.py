@@ -31,10 +31,22 @@ FINE_STEP = 0.05
 GOOD_CONFIDENCE = 1.5    # (best-median)/(median-min) must exceed this to trust
 NEGLIGIBLE_ANGLE = 0.2   # deg; below this the page is effectively upright already
 WORK_MAX_SIDE = 1500     # downscale for the angle search (speed; angle is scale-free)
+COARSE_MAX_SIDE = 600    # pyramid coarse-pass max side for the 29-angle scan
 
 
-def _binary(img_bgr: np.ndarray, *, remove_shadows: bool = True) -> np.ndarray:
+def _has_print_gray(gray: np.ndarray) -> bool:
+    """Print-fraction check on an already-converted grayscale image."""
+    h, w = gray.shape
+    m = int(min(h, w) * 0.06)
+    inner = gray[m:h - m, m:w - m]
+    return inner.size > 0 and float((inner < PRINT_DARK_LEVEL).mean()) >= PRINT_MIN_FRACTION
+
+
+def _binary_and_print(
+    img_bgr: np.ndarray, *, remove_shadows: bool = True,
+) -> tuple[np.ndarray, bool]:
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if img_bgr.ndim == 3 else img_bgr
+    has_print = _has_print_gray(gray)
     h, w = gray.shape
     if max(h, w) > WORK_MAX_SIDE:
         s = WORK_MAX_SIDE / max(h, w)
@@ -50,16 +62,23 @@ def _binary(img_bgr: np.ndarray, *, remove_shadows: bool = True) -> np.ndarray:
     if remove_shadows:
         gray = remove_edge_shadows(gray)
     _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-    return (binary > 0).astype(np.float32)
+    return (binary > 0).astype(np.uint8), has_print
+
+
+def _binary(img_bgr: np.ndarray, *, remove_shadows: bool = True) -> np.ndarray:
+    binary, _ = _binary_and_print(img_bgr, remove_shadows=remove_shadows)
+    return binary
 
 
 def _profile_sharpness(rotated: np.ndarray) -> float:
     """Max over both axes of the projection's squared-difference energy."""
     best = 0.0
     for axis in (1, 0):  # row profile (yokogaki), then column profile (tategaki)
-        profile = rotated.sum(axis=axis)
+        profile = cv2.reduce(rotated, axis, cv2.REDUCE_SUM, dtype=cv2.CV_64F).ravel()
         diff = np.diff(profile)
-        best = max(best, float(np.dot(diff, diff)))
+        energy = float(np.dot(diff, diff))
+        if energy > best:
+            best = energy
     return best
 
 
@@ -70,29 +89,84 @@ def _rotate(binary: np.ndarray, angle_deg: float) -> np.ndarray:
                           borderValue=0)
 
 
+def _best_angle(scores: dict[float, float]) -> float:
+    # Break exact ties (e.g. -0.05/0.0/+0.05 rounding to identity in OpenCV's
+    # fixed-point warpAffine) toward 0.0.
+    return max(scores, key=lambda k: (scores[k], -abs(k)))
+
+
+def _coarse_binary(binary: np.ndarray) -> np.ndarray:
+    """Downsample binary uint8 (0/1) mask to continuous 0..255 density (uint8).
+
+    Keeping area-averaged density avoids the non-integer resampling moire that
+    creates a spurious 0-deg spike when re-thresholding sparse binary masks.
+    """
+    h, w = binary.shape
+    if max(h, w) <= COARSE_MAX_SIDE:
+        return binary
+    s = COARSE_MAX_SIDE / max(h, w)
+    return cv2.resize(
+        binary * 255,
+        (max(1, int(w * s)), max(1, int(h * s))),
+        interpolation=cv2.INTER_AREA,
+    )
+
+
 def find_skew(img_bgr: np.ndarray, *, remove_shadows: bool = True) -> Deskew:
-    binary = _binary(img_bgr, remove_shadows=remove_shadows)
-    if binary.sum() < 50:  # essentially blank
+    binary, has_print = _binary_and_print(img_bgr, remove_shadows=remove_shadows)
+    if cv2.countNonZero(binary) < 50:  # essentially blank
         return Deskew(angle_deg=0.0, confidence=0.0)
 
+    # 2-level uint8 warpAffine pyramid avoids the 0-deg grid-lock spike of
+    # forward-splatting coordinates with np.rint while keeping the coarse sweep
+    # small and fast.
+    coarse_bin = _coarse_binary(binary)
+    coarse_scores: dict[float, float] = {}
     coarse = np.arange(-MAX_ANGLE, MAX_ANGLE + 1e-9, COARSE_STEP)
-    scores = {a: _profile_sharpness(_rotate(binary, a)) for a in coarse}
-    best_a = max(scores, key=scores.get)
+    for a in coarse:
+        key = round(float(a), 4)
+        if key not in coarse_scores:
+            coarse_scores[key] = _profile_sharpness(_rotate(coarse_bin, key))
+    best_coarse = _best_angle(coarse_scores)
 
-    fine = np.arange(best_a - COARSE_STEP, best_a + COARSE_STEP + 1e-9, FINE_STEP)
-    for a in fine:
-        scores[round(float(a), 4)] = _profile_sharpness(_rotate(binary, a))
-    best_a = max(scores, key=scores.get)
+    fine = np.arange(best_coarse - COARSE_STEP, best_coarse + COARSE_STEP + 1e-9, FINE_STEP)
+    if coarse_bin is binary:
+        scores = coarse_scores
+        for a in fine:
+            key = round(float(a), 4)
+            if key not in scores:
+                scores[key] = _profile_sharpness(_rotate(binary, key))
+        best_a = _best_angle(scores)
+    else:
+        fine_scores: dict[float, float] = {}
+        for a in fine:
+            key = round(float(a), 4)
+            if key not in fine_scores:
+                fine_scores[key] = _profile_sharpness(_rotate(binary, key))
+        best_a = _best_angle(fine_scores)
 
-    values = np.array(list(scores.values()))
+        # Keep confidence scale-consistent across pyramid levels by rescaling
+        # fine scores onto the coarse scale at the shared anchor `best_coarse`.
+        fine_anchor = fine_scores.get(best_coarse, 0.0)
+        coarse_anchor = coarse_scores[best_coarse]
+        if fine_anchor > 0.0 and coarse_anchor > 0.0:
+            scale = coarse_anchor / fine_anchor
+            scores = dict(coarse_scores)
+            for k, v in fine_scores.items():
+                scores[k] = v * scale
+        else:
+            scores = coarse_scores
+            best_a = best_coarse
+
+    values = np.fromiter(scores.values(), dtype=np.float64, count=len(scores))
     median = float(np.median(values))
     spread = median - float(values.min())
     # baseline-invariant peakiness: how far the best angle stands above the
     # bulk, scaled by the spread (a constant offset from a figure cancels out)
     confidence = (scores[best_a] - median) / spread if spread > 0 else 0.0
     # ScanTailor convention: positive angle = clockwise skew to correct.
-    angle = round(float(best_a), 3)
-    if _has_print(img_bgr):
+    angle = 0.0 if best_a == 0.0 else round(float(best_a), 3)
+    if has_print:
         angle = recheck_skew(binary, angle)
     return Deskew(angle_deg=angle, confidence=round(confidence, 3))
 
@@ -134,24 +208,25 @@ def _has_print(img_bgr: np.ndarray) -> bool:
     text (a blank verso of 『小学校理科の指導』 measured 3.5 deg); the
     faintest real print in the archive has 0.08% of such pixels."""
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if img_bgr.ndim == 3 else img_bgr
-    h, w = gray.shape
-    m = int(min(h, w) * 0.06)
-    inner = gray[m:h - m, m:w - m]
-    return inner.size > 0 and float((inner < PRINT_DARK_LEVEL).mean()) >= PRINT_MIN_FRACTION
+    return _has_print_gray(gray)
 
 
 def _runs(mask: np.ndarray, gap: int = 1) -> list:
-    xs = np.where(mask)[0]
-    if len(xs) == 0:
+    if gap <= 1:
+        m = np.asarray(mask, dtype=np.bool_).view(np.int8)
+        if m.size == 0:
+            return []
+        edges = np.flatnonzero(np.diff(np.concatenate(([0], m, [0]))))
+        if edges.size == 0:
+            return []
+        return [(int(s), int(e) - 1) for s, e in zip(edges[0::2].tolist(), edges[1::2].tolist())]
+    xs = np.flatnonzero(mask)
+    if xs.size == 0:
         return []
-    out = []; start = prev = int(xs[0])
-    for x in xs[1:]:
-        x = int(x)
-        if x - prev > gap:
-            out.append((start, prev)); start = x
-        prev = x
-    out.append((start, prev))
-    return out
+    splits = np.flatnonzero(np.diff(xs) > gap)
+    starts = np.concatenate(([xs[0]], xs[splits + 1]))
+    ends = np.concatenate((xs[splits], [xs[-1]]))
+    return [(int(s), int(e)) for s, e in zip(starts.tolist(), ends.tolist())]
 
 
 def _whole_characters(ink: np.ndarray, pts: list) -> list:
@@ -242,6 +317,12 @@ def _column_lines(ink: np.ndarray) -> list:
     joined first: two 5-character pieces measured apart missed by 0.6 deg on
     『人民は弱し官吏は強し』 where the joined column is right."""
     pieces = sorted(_column_pieces(ink), key=lambda p: -(p[-1, 0] - p[0, 0]))
+    title_min = CENTERLINE_TITLE_SIZE * ink.shape[1]
+    p_sizes = [float(np.median(p[:, 2])) for p in pieces]
+    p_xmin = [float(p[:, 1].min()) for p in pieces]
+    p_xmax = [float(p[:, 1].max()) for p in pieces]
+    p_ymin = [float(p[:, 0].min()) for p in pieces]
+    p_ymax = [float(p[:, 0].max()) for p in pieces]
     used = [False] * len(pieces)
     lines = []
     for i, cur in enumerate(pieces):
@@ -255,17 +336,27 @@ def _column_lines(ink: np.ndarray) -> list:
                 s = np.polyfit(cur[:, 0], cur[:, 1], 1)
             else:
                 s = np.array([0.0, float(cur[:, 1].mean())])
+            m, b = float(s[0]), float(s[1])
             size = float(np.median(cur[:, 2]))
             tol = 0.3 * size
             for j, q in enumerate(pieces):
+                if used[j]:
+                    continue
                 # only characters of one size: centres of small and large type
                 # set on a common baseline do not line up (『文部省 学習指導書』
                 # on the title page of 第13巻 read 1.3 deg when joined)
-                qs = float(np.median(q[:, 2]))
-                if (max(qs, size) >= CENTERLINE_TITLE_SIZE * ink.shape[1]
+                qs = p_sizes[j]
+                if (max(qs, size) >= title_min
                         and max(qs, size) > CENTERLINE_SIZE_RATIO * min(qs, size)):
                     continue
-                if not used[j] and np.median(np.abs(q[:, 1] - np.polyval(s, q[:, 0]))) <= tol:
+                # Reject distant pieces before evaluating residuals/median.
+                x_at_lo = m * p_ymin[j] + b
+                x_at_hi = m * p_ymax[j] + b
+                x_lo = x_at_lo if x_at_lo <= x_at_hi else x_at_hi
+                x_hi = x_at_hi if x_at_lo <= x_at_hi else x_at_lo
+                if p_xmax[j] < x_lo - tol or p_xmin[j] > x_hi + tol:
+                    continue
+                if float(np.median(np.abs(q[:, 1] - (m * q[:, 0] + b)))) <= tol:
                     used[j] = True; cur = np.vstack([cur, q]); grown = True
         cur = cur[cur[:, 0].argsort()]
         if len(cur) >= 4:

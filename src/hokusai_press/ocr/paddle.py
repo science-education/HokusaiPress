@@ -7,7 +7,9 @@ small HokusaiPress OCR contract: text lines plus optional layout boxes.
 
 from __future__ import annotations
 
+import inspect
 import os
+import platform
 import sys
 import threading
 from collections.abc import Iterable, Mapping
@@ -211,9 +213,27 @@ def _build(cls, kwargs: dict[str, Any]):
     """Instantiate a Paddle class across minor API drift.
 
     Current PaddleOCR docs expose `engine` and `device`, while older releases
-    used narrower constructor signatures. Retry by dropping optional keywords
-    so importing HokusaiPress does not bind us to one exact PaddleOCR release.
+    used narrower constructor signatures. Filter unsupported kwargs via
+    ``inspect.signature`` first, then retry by dropping optional keywords so
+    importing HokusaiPress does not bind us to one exact PaddleOCR release.
     """
+    base_kwargs = kwargs
+    try:
+        sig = inspect.signature(cls.__init__)
+    except (TypeError, ValueError):
+        sig = None
+    if sig is not None and not any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    ):
+        accepted = {
+            name
+            for name, p in sig.parameters.items()
+            if name != "self"
+            and p.kind
+            in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        }
+        base_kwargs = {k: v for k, v in kwargs.items() if k in accepted}
+
     keys_to_drop = [
         (),
         ("engine",),
@@ -234,7 +254,7 @@ def _build(cls, kwargs: dict[str, Any]):
     ]
     last_error = None
     for drop in keys_to_drop:
-        filtered = {k: v for k, v in kwargs.items() if k not in drop}
+        filtered = {k: v for k, v in base_kwargs.items() if k not in drop}
         try:
             return cls(**filtered)
         except (TypeError, ValueError) as exc:
@@ -481,9 +501,10 @@ class PPStructureV3LayoutEngine:
             "use_chart_recognition": False,
             "use_seal_recognition": False,
             "use_region_detection": False,
-            "enable_mkldnn": False,
             "engine": engine,
         }
+        if platform.machine() not in ("x86_64", "AMD64"):
+            kwargs["enable_mkldnn"] = False
         kwargs.update(_runtime_kwargs(engine, device))
         if existing := _existing_model_dir(model_dir):
             kwargs["layout_detection_model_dir"] = existing

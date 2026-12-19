@@ -167,20 +167,48 @@ def remove_show_through(recto_bgr: np.ndarray, verso_bgr: np.ndarray,
         out = remove_show_through(cv2.cvtColor(recto_bgr, cv2.COLOR_GRAY2BGR), verso_bgr, show, dpi)
         return cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
     h, w = recto_bgr.shape[:2]
-    M = _mirror_matrix(verso_bgr.shape[1], show.angle_deg, show.dx, show.dy, (w / 2.0, h / 2.0))
+    eff_dpi = float(dpi or 300.0)
     verso_paper = np.rint(_paper(verso_bgr)).astype(np.uint8)
-    ink = cv2.subtract(np.broadcast_to(verso_paper, verso_bgr.shape).copy(), verso_bgr)
-    ink = cv2.warpAffine(ink, M, (w, h)).astype(np.float32)
-    sigma = max(0.5, _GHOST_BLUR_MM * float(dpi or 300.0) / 25.4)
-    ink = cv2.GaussianBlur(ink, (0, 0), sigma)
-    lift = cv2.multiply(ink, (*map(float, show.k), 0.0))
-    lift = np.rint(lift).astype(np.uint8)
+    vp_scalar = (float(verso_paper[0]), float(verso_paper[1]), float(verso_paper[2]), 0.0)
+
+    # The ghost lift field is inherently low-frequency (blurred by the paper).
+    # Compute it at ~180 DPI when input resolution is high, then bilinear-upsample.
+    if eff_dpi > 220.0:
+        scale = min(1.0, 180.0 / eff_dpi)
+        vw, vh = verso_bgr.shape[1], verso_bgr.shape[0]
+        sw, sh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+        svw, svh = max(1, int(round(vw * scale))), max(1, int(round(vh * scale)))
+        sx, sy = sw / float(w), sh / float(h)
+        vsx, vsy = svw / float(vw), svh / float(vh)
+        verso_small = cv2.resize(verso_bgr, (svw, svh), interpolation=cv2.INTER_AREA)
+        ink = cv2.subtract(vp_scalar, verso_small)
+        M_full = np.vstack([
+            _mirror_matrix(vw, show.angle_deg, show.dx, show.dy, (w / 2.0, h / 2.0)),
+            [0.0, 0.0, 1.0],
+        ])
+        M_small = (
+            np.diag([sx, sy, 1.0]) @ M_full @ np.diag([1.0 / vsx, 1.0 / vsy, 1.0])
+        )[:2]
+        ink = cv2.warpAffine(ink, M_small, (sw, sh)).astype(np.float32)
+        sigma = max(0.5, _GHOST_BLUR_MM * eff_dpi * scale / 25.4)
+        ink = cv2.GaussianBlur(ink, (0, 0), sigma)
+        lift_small = np.rint(cv2.multiply(ink, (*map(float, show.k), 0.0))).astype(np.uint8)
+        lift = cv2.resize(lift_small, (w, h), interpolation=cv2.INTER_LINEAR)
+    else:
+        M = _mirror_matrix(verso_bgr.shape[1], show.angle_deg, show.dx, show.dy, (w / 2.0, h / 2.0))
+        ink = cv2.subtract(vp_scalar, verso_bgr)
+        ink = cv2.warpAffine(ink, M, (w, h)).astype(np.float32)
+        sigma = max(0.5, _GHOST_BLUR_MM * eff_dpi / 25.4)
+        ink = cv2.GaussianBlur(ink, (0, 0), sigma)
+        lift = np.rint(cv2.multiply(ink, (*map(float, show.k), 0.0))).astype(np.uint8)
+
+    # Keep the own-print mask at full resolution so recto text edges stay crisp.
     gray = cv2.cvtColor(recto_bgr, cv2.COLOR_BGR2GRAY)
     own = (gray < float(_paper(gray)[0]) - _OWN_PRINT_DELTA).astype(np.uint8)
     keep = (cv2.dilate(own, np.ones((5, 5), np.uint8)) == 0).astype(np.uint8)
     lift = cv2.bitwise_and(lift, lift, mask=keep)
     paper = np.rint(_paper(recto_bgr)).astype(np.uint8)
-    ceiling = cv2.max(recto_bgr, np.broadcast_to(paper, recto_bgr.shape).copy())
+    ceiling = np.maximum(recto_bgr, paper)
     return cv2.min(cv2.add(recto_bgr, lift), ceiling)
 
 

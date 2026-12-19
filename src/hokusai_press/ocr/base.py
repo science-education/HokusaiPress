@@ -70,6 +70,8 @@ class CompositeOCREngine:
         self._layout_engine = layout_engine
 
     def __call__(self, image_bgr: np.ndarray) -> OCRResult:
+        # Execute sequentially to avoid concurrent contention across shared
+        # GPU/NPU/Paddle runtimes and keep per-page overhead minimal.
         lines = (
             self._text_engine.recognize_text(image_bgr)
             if self._text_engine is not None else []

@@ -51,15 +51,39 @@ def _gray(crop: np.ndarray) -> np.ndarray:
     return cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
 
 
+def _hist_percentile(hist: np.ndarray, q: float) -> float:
+    """Exact numpy linear percentile computed from a 256-bin histogram."""
+    total = int(hist.sum())
+    if total == 0:
+        return 0.0
+    cdf = np.cumsum(hist)
+    pos = (total - 1) * (q / 100.0)
+    lo = int(np.floor(pos))
+    hi = int(np.ceil(pos))
+    v_lo = int(np.searchsorted(cdf, lo + 1))
+    if lo == hi:
+        return float(v_lo)
+    v_hi = int(np.searchsorted(cdf, hi + 1))
+    return float(v_lo + (v_hi - v_lo) * (pos - lo))
+
+
+def _paper_and_black(gray: np.ndarray) -> tuple[float, float]:
+    """Compute paper and black reference levels from a single 256-bin histogram."""
+    hist = np.bincount(gray.ravel(), minlength=256)
+    paper = _hist_percentile(hist, _PAPER_PERCENTILE)
+    ink_limit = max(0, min(256, int(np.ceil(paper - _INK_DELTA))))
+    ink_hist = hist[:ink_limit]
+    black = _hist_percentile(ink_hist, _BLACK_PERCENTILE) if ink_hist.sum() else 0.0
+    black = min(black, paper - 2 * _INK_DELTA)
+    return paper, black
+
+
 def _paper(gray: np.ndarray) -> float:
     return float(np.percentile(gray, _PAPER_PERCENTILE))
 
 
 def _stretched(gray: np.ndarray) -> np.ndarray:
-    paper = _paper(gray)
-    ink = gray[gray < paper - _INK_DELTA]
-    black = float(np.percentile(ink, _BLACK_PERCENTILE)) if ink.size else 0.0
-    black = min(black, paper - 2 * _INK_DELTA)
+    paper, black = _paper_and_black(gray)
     out = (gray.astype(np.float32) - black) * (255.0 / (paper - black))
     return np.clip(out, 0, 255)
 
@@ -70,7 +94,8 @@ def lost_tone_mask(crop: np.ndarray, dpi: float) -> np.ndarray:
     binary = np.where(stretched < 128, 0.0, 255.0).astype(np.float32)
     px_mm = dpi / 25.4
     sigma = max(0.5, _VIEW_MM * px_mm)
-    diff = np.abs(cv2.GaussianBlur(stretched, (0, 0), sigma) - cv2.GaussianBlur(binary, (0, 0), sigma))
+    # By linearity of Gaussian blur: blur(a) - blur(b) == blur(a - b).
+    diff = np.abs(cv2.GaussianBlur(stretched - binary, (0, 0), sigma))
     lost = (diff > _LOST_DELTA).astype(np.uint8)
     r = max(1, int(round(_LOST_CORE_MM * px_mm)))
     return cv2.erode(lost, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))) > 0
@@ -100,10 +125,13 @@ def posterize_figure(crop: np.ndarray) -> np.ndarray:
     # scan grain would make every flat gray a speckle of neighbouring levels
     # (and the image large); a 3x3 median flattens it and keeps edges
     gray = cv2.medianBlur(_gray(crop), 3)
-    out = _stretched(gray)
-    out[gray >= _paper(gray) - _PAPER_DELTA] = 255
+    paper, black = _paper_and_black(gray)
+    vals = np.arange(256, dtype=np.float32)
+    out = np.clip((vals - black) * (255.0 / (paper - black)), 0.0, 255.0)
+    out[vals >= paper - _PAPER_DELTA] = 255.0
     step = 255.0 / (_LEVELS - 1)
-    return (np.round(out / step) * step).astype(np.uint8)
+    lut = (np.round(out / step) * step).astype(np.uint8)
+    return cv2.LUT(gray, lut)
 
 
 def encode_levels_pdf(levels: np.ndarray) -> bytes:

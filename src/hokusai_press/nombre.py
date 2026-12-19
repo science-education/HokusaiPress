@@ -58,6 +58,18 @@ _KANJI_DIGIT = {"〇": 0, "零": 0, "一": 1, "二": 2, "三": 3, "四": 4,
                 "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
 _KANJI_UNIT = {"十": 10, "百": 100, "千": 1000}
 _ROMAN = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000}
+_FULLWIDTH_DIGITS = str.maketrans("０１２３４５６７８９", "0123456789")
+
+
+def _pdf_page_count(path: str) -> Optional[int]:
+    """Return PDF page count without reading MediaBox/CropBox of every page."""
+    try:
+        import pikepdf
+
+        with pikepdf.open(path) as pdf:
+            return len(pdf.pages)
+    except Exception:
+        return None
 
 
 def parse_numeral(text: str) -> Optional[int]:
@@ -67,8 +79,7 @@ def parse_numeral(text: str) -> Optional[int]:
     s = "".join(text.split())
     if not s or len(s) > MAX_NOMBRE_LEN:
         return None
-    trans = {ord("０") + i: ord("0") + i for i in range(10)}
-    a = s.translate(trans)
+    a = s.translate(_FULLWIDTH_DIGITS)
     if a.isdigit():
         try:
             return int(a)
@@ -309,9 +320,7 @@ def resolve(
     if total_pages is None and pages:
         src_path = pages[0].source.path if pages[0].source else ""
         if src_path and src_path.lower().endswith(".pdf") and os.path.exists(src_path):
-            from .source import pdf_page_sizes
-
-            total_pages = len(pdf_page_sizes(src_path))
+            total_pages = _pdf_page_count(src_path)
     max_idx_pages = max((p.source.page_index + 1 for p in pages), default=0)
     max_v = max(len(pages), max_idx_pages, total_pages or 0) + 50
     # Position clustering rejects body-text fragments but currently interacts with
@@ -363,11 +372,6 @@ def resolve(
         strict_short_cluster = True
         min_anchors = POS_CLUSTER_MIN_OFFSET_SUPPORT
 
-    # Assign once by the historical vote-only method. If the position model is
-    # under-supported or unstable, these assignments are the fallback behavior.
-    fallback_warnings = _assign_supported(
-        pages, assign_cands, band, votes, supported, max_v)
-
     anchors = []
     for i, (p, cl) in enumerate(zip(pages, assign_cands)):
         pidx = p.source.page_index
@@ -379,7 +383,8 @@ def resolve(
             break
     model = _build_position_model(anchors, min_anchors)
     if model is None:
-        return fallback_warnings
+        return _assign_supported(
+            pages, assign_cands, band, votes, supported, max_v)
 
     return _assign_with_position_model(
         pages, assign_cands, page_heights, page_widths, band, votes, max_v,
@@ -506,9 +511,10 @@ def _build_position_model(
     return _PositionModel(x_mode, x_stats, y_stats)
 
 
-def _inside_position_model(
+def _position_norm_dist(
     idx: int, box: Box, page_h: float, page_w: float, model: _PositionModel,
-) -> bool:
+) -> Optional[float]:
+    """Normalized squared distance inside the position model, or None if outside."""
     fx, fy = _box_center_frac(box, page_w, page_h)
     parity = idx % 2
     if model.x_mode == "parity":
@@ -516,8 +522,19 @@ def _inside_position_model(
     else:
         x_stats = model.x_stats          # type: ignore[assignment]
     y_stats = model.y_stats[parity]
-    return (abs(fx - x_stats.mx) <= max(POS_K * x_stats.sx, POS_FLOOR_X)
-            and abs(fy - y_stats.my) <= max(POS_K * y_stats.sy, POS_FLOOR_Y))
+    tx = max(POS_K * x_stats.sx, POS_FLOOR_X)
+    ty = max(POS_K * y_stats.sy, POS_FLOOR_Y)
+    dx = fx - x_stats.mx
+    dy = fy - y_stats.my
+    if abs(dx) > tx or abs(dy) > ty:
+        return None
+    return (dx / tx) ** 2 + (dy / ty) ** 2
+
+
+def _inside_position_model(
+    idx: int, box: Box, page_h: float, page_w: float, model: _PositionModel,
+) -> bool:
+    return _position_norm_dist(idx, box, page_h, page_w, model) is not None
 
 
 def _primary_clusters(votes: Counter, min_support: int = MIN_SUPPORT) -> set:
@@ -538,10 +555,11 @@ def _primary_clusters(votes: Counter, min_support: int = MIN_SUPPORT) -> set:
 
 def _in_position_candidate(p, cl, i, band, max_v, page_heights, page_widths,
                            model, predicate):
-    """Best in-position candidate satisfying predicate(kind, offset, votes-key),
+    """Closest in-position candidate satisfying predicate(kind, offset),
     as (kind, v, r), or None."""
     pidx = p.source.page_index
     best = None
+    best_dist = float("inf")
     for b, kind, v, r in cl:
         if b != band:
             continue
@@ -549,84 +567,209 @@ def _in_position_candidate(p, cl, i, band, max_v, page_heights, page_widths,
             continue
         if not predicate(kind, v if v is not None else -1 - pidx):
             continue
-        if _inside_position_model(
-                pidx, r.box, page_heights[i], page_widths[i],
-                model):
-            if best is None:
-                best = (kind, v, r)
+        dist = _position_norm_dist(
+            pidx, r.box, page_heights[i], page_widths[i], model)
+        if dist is not None and dist < best_dist:
+            best = (kind, v, r)
+            best_dist = dist
     return best
+
+
+def _viterbi_offset_path(
+    obs_offsets: list[set[int]],
+    candidate_offsets: list[int],
+    switch_cost: float,
+) -> Optional[list[int]]:
+    """1D piecewise-constant Viterbi DP over candidate offsets for one kind.
+
+    Returns the optimal offset assigned to every page index (holding across
+    pages with no candidate of this kind), or None if no page matches.
+    """
+    if not candidate_offsets:
+        return None
+    non_empty = [i for i, offs in enumerate(obs_offsets) if offs]
+    if not non_empty:
+        return None
+    num_states = len(candidate_offsets)
+    if num_states == 1:
+        return [candidate_offsets[0]] * len(obs_offsets)
+
+    skip_cost = 1.0
+    m = len(non_empty)
+
+    first_offs = obs_offsets[non_empty[0]]
+    dp = [0.0 if off in first_offs else skip_cost for off in candidate_offsets]
+    back: list[list[int]] = []
+
+    for t in range(1, m):
+        prev_min = dp[0]
+        prev_argmin = 0
+        for j in range(1, num_states):
+            if dp[j] < prev_min:
+                prev_min = dp[j]
+                prev_argmin = j
+        switch_val = prev_min + switch_cost
+        cur_offs = obs_offsets[non_empty[t]]
+        new_dp = [0.0] * num_states
+        row_back = [0] * num_states
+        for j in range(num_states):
+            if switch_val < dp[j]:
+                base = switch_val
+                row_back[j] = prev_argmin
+            else:
+                base = dp[j]
+                row_back[j] = j
+            new_dp[j] = base if candidate_offsets[j] in cur_offs else base + skip_cost
+        dp = new_dp
+        back.append(row_back)
+
+    state = 0
+    best_cost = dp[0]
+    for j in range(1, num_states):
+        if dp[j] < best_cost:
+            best_cost = dp[j]
+            state = j
+    states = [0] * m
+    states[m - 1] = state
+    for t in range(m - 1, 0, -1):
+        state = back[t - 1][state]
+        states[t - 1] = state
+
+    # Map sparse Viterbi decisions back to every page index (hold across gaps).
+    path = [candidate_offsets[states[0]]] * len(obs_offsets)
+    for t, page_i in enumerate(non_empty):
+        off = candidate_offsets[states[t]]
+        end = non_empty[t + 1] if t + 1 < m else len(obs_offsets)
+        for k in range(page_i, end):
+            path[k] = off
+    return path
 
 
 def _assign_with_position_model(
     pages, cands, page_heights, page_widths, band, votes, max_v, model,
     min_support=MIN_SUPPORT, strict_dominant=False,
 ) -> list[str]:
-    # Position is the gate (kind-agnostic). Pass 1: among in-position candidates
-    # keep only those whose (kind, offset) is primary, and trust their own value
-    # -- no snapping, so a real missing-page gap (its own primary cluster) is
-    # never hidden. Pass 2: a page with no primary candidate but an in-position
-    # candidate of the dominant kind, bracketed on both sides by the dominant
-    # run, is an OCR misread -> recover it as index+dominant_offset.
-    primary = _primary_clusters(votes, min_support)
+    # Position is the gate (kind-agnostic). For each numbering kind, a 1D
+    # piecewise-constant Viterbi DP selects the active offset per page, so a
+    # legitimate shorter run after a missing page is kept even in long books
+    # while scattered misread clusters pay 2*switch_cost and are rejected.
+    # Pass 1 keeps candidates matching their page's active offset (no snapping,
+    # so real missing-page gaps are preserved). Pass 2 recovers bracketed OCR
+    # misreads using each page's local segment offset. Pass 2.5 rescues similar
+    # unparsed tokens against the local segment offset.
+    n = len(pages)
     dom_kind, dom_offset = max(votes, key=lambda k: (votes[k], -abs(k[1])))
-    chosen: list = [None] * len(pages)
-    dom_idx: list[int] = []
-    if strict_dominant:
-        primary = {(dom_kind, dom_offset)}
 
+    # Collect in-position candidates once per page to avoid repeated geometry math.
+    in_pos_by_page: list[list[tuple[str, int, object]]] = [[] for _ in range(n)]
+    in_pos_counts: Counter = Counter()
     for i, (p, cl) in enumerate(zip(pages, cands)):
+        pidx = p.source.page_index
+        seen_keys: set[tuple[str, int]] = set()
+        for b, kind, v, r in cl:
+            if b != band or v is None or v > max_v:
+                continue
+            if _inside_position_model(pidx, r.box, page_heights[i], page_widths[i], model):
+                in_pos_by_page[i].append((kind, v, r))
+                key = (kind, v - pidx)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    in_pos_counts[key] += 1
+
+    kind_paths: dict[str, list[int]] = {}
+    if strict_dominant:
+        kind_paths[dom_kind] = [dom_offset] * n
+    else:
+        switch_cost = max(1.5, float(min_support) - 0.5)
+        offsets_by_kind: dict[str, list[int]] = {}
+        for (kind, off), count in in_pos_counts.items():
+            if count >= min_support:
+                offsets_by_kind.setdefault(kind, []).append(off)
+        for kind, cand_offs in offsets_by_kind.items():
+            cand_offs.sort(key=lambda o: (-in_pos_counts[(kind, o)], abs(o), o))
+            cand_set = set(cand_offs)
+            obs_offsets: list[set[int]] = [set() for _ in range(n)]
+            for i, items in enumerate(in_pos_by_page):
+                pidx = pages[i].source.page_index
+                for k, v, _ in items:
+                    if k == kind:
+                        off = v - pidx
+                        if off in cand_set:
+                            obs_offsets[i].add(off)
+            path = _viterbi_offset_path(obs_offsets, cand_offs, switch_cost)
+            if path is not None:
+                kind_paths[kind] = path
+
+    chosen: list = [None] * n
+    dom_idx: list[int] = []
+    seg_bounds: dict[tuple[str, int], list[int]] = {}
+
+    for i, p in enumerate(pages):
         pidx = p.source.page_index
         in_model = []
-        for b, kind, v, r in cl:
-            if b != band or v is None or v > max_v or (kind, v - pidx) not in primary:
+        for kind, v, r in in_pos_by_page[i]:
+            off = v - pidx
+            kpath = kind_paths.get(kind)
+            if kpath is None or kpath[i] != off:
                 continue
-            if _inside_position_model(
-                    pidx, r.box, page_heights[i],
-                    page_widths[i], model):
-                in_model.append((votes[(kind, v - pidx)], kind, v, r))
+            in_model.append((votes[(kind, off)], kind, v, r))
         if in_model:
             _, kind, v, r = max(in_model, key=lambda item: item[0])
+            off = v - pidx
             chosen[i] = (kind, v, r)
-            if kind == dom_kind and v - pidx == dom_offset:
+            if kind == dom_kind and off == dom_offset:
                 dom_idx.append(i)
+            key = (kind, off)
+            bounds = seg_bounds.get(key)
+            if bounds is None:
+                seg_bounds[key] = [i, i]
+            else:
+                bounds[1] = i
 
-    has_before = [False] * len(pages)
-    seen = False
-    for i in range(len(pages)):
-        has_before[i] = seen
-        if i in set(dom_idx):
-            seen = True
-    dom_set = set(dom_idx)
-    seen = False
-    has_after = [False] * len(pages)
-    for i in range(len(pages) - 1, -1, -1):
-        has_after[i] = seen
-        if i in dom_set:
-            seen = True
+    first_dom = dom_idx[0] if dom_idx else n
+    last_dom = dom_idx[-1] if dom_idx else -1
 
     for i, (p, cl) in enumerate(zip(pages, cands)):
-        pidx = p.source.page_index
-        near_short_cluster = (
-            strict_dominant and (has_before[i] or has_after[i])
-            and dom_idx and min(dom_idx) - 1 <= i <= max(dom_idx) + 1
-        )
-        if (chosen[i] is not None
-                or not ((has_before[i] and has_after[i]) or near_short_cluster)):
+        if chosen[i] is not None:
             continue
+        pidx = p.source.page_index
+        target_seg: Optional[tuple[str, int]] = None
+        if strict_dominant:
+            bracketed = first_dom < i < last_dom
+            near_short = (
+                bool(dom_idx)
+                and (i > first_dom or i < last_dom)
+                and first_dom - 1 <= i <= last_dom + 1
+            )
+            if bracketed or near_short:
+                target_seg = (dom_kind, dom_offset)
+        else:
+            for kind, kpath in kind_paths.items():
+                key = (kind, kpath[i])
+                bounds = seg_bounds.get(key)
+                if bounds is not None and bounds[0] < i < bounds[1]:
+                    if target_seg is None or (kind == dom_kind and target_seg[0] != dom_kind):
+                        target_seg = key
+        if target_seg is None:
+            continue
+        seg_kind, seg_off = target_seg
         cand = _in_position_candidate(
             p, cl, i, band, max_v, page_heights, page_widths, model,
-            lambda kind, off: kind == dom_kind)
+            lambda kind, off, sk=seg_kind: kind == sk)
         if cand is not None:
-            chosen[i] = (dom_kind, pidx + dom_offset, cand[2])  # misread -> expected
+            chosen[i] = (seg_kind, pidx + seg_off, cand[2])  # misread -> expected
 
     # Pass 2.5: Similarity Rescue
     # For pages that still have no valid candidate, check unparsed candidates.
     # If an unparsed candidate sits in the correct geometric position, compute
-    # similarity to the expected number (p.source.page_index + dom_offset).
+    # similarity to the expected number using the page's local segment offset.
+    rescue_kind = dom_kind if dom_kind in kind_paths else next(iter(kind_paths), dom_kind)
+    rescue_path = kind_paths.get(rescue_kind)
     for i, (p, cl) in enumerate(zip(pages, cands)):
         if chosen[i] is not None:
             continue
-        expected_val = p.source.page_index + dom_offset
+        local_offset = rescue_path[i] if rescue_path is not None else dom_offset
+        expected_val = p.source.page_index + local_offset
         if expected_val <= 0:
             continue
         expected_str = str(expected_val)
@@ -644,7 +787,7 @@ def _assign_with_position_model(
                 best_sim = sim
                 best_sim_cand = r
         if best_sim_cand is not None:
-            chosen[i] = (dom_kind, expected_val, best_sim_cand)
+            chosen[i] = (rescue_kind, expected_val, best_sim_cand)
 
     # Pass 3 (anchor-only, no page_number): a page with no in-position primary
     # or bracketed-misread candidate -- e.g. front matter that has its own real

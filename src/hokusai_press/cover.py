@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import statistics
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -342,6 +343,49 @@ def _unsharp_mask(img_bgr: np.ndarray, sigma: float = 1.0, amount: float = 0.35)
     return cv2.addWeighted(img_bgr, 1.0 + amount, blurred, -amount, 0)
 
 
+_ONNX_CACHE_LOCK = threading.Lock()
+_ONNX_SESSION_CACHE: dict[str, tuple[object, str, str, int | None]] = {}
+
+
+def _get_onnx_session(model_path: str):
+    """Return cached (session, in_name, out_name, scale_or_none) for *model_path*."""
+    key = os.path.abspath(model_path)
+    with _ONNX_CACHE_LOCK:
+        cached = _ONNX_SESSION_CACHE.get(key)
+        if cached is not None:
+            return cached
+
+    import onnxruntime as ort
+
+    available = set(ort.get_available_providers())
+    providers = [p for p in ("CoreMLExecutionProvider", "CPUExecutionProvider") if p in available]
+    if not providers:
+        providers = ["CPUExecutionProvider"]
+    try:
+        session = ort.InferenceSession(model_path, providers=providers)
+    except Exception:
+        session = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+    in_name = session.get_inputs()[0].name
+    out_name = session.get_outputs()[0].name
+    entry = (session, in_name, out_name, None)
+    with _ONNX_CACHE_LOCK:
+        _ONNX_SESSION_CACHE[key] = entry
+    return entry
+
+
+def _tile_weight_1d(length: int, ramp: int, feather_start: bool, feather_end: bool) -> np.ndarray:
+    """1D linear feathering weights: 1.0 on interior/outer edges, (0, 1) on overlap edges."""
+    w = np.ones(length, dtype=np.float32)
+    r = min(ramp, length // 2)
+    if r <= 0:
+        return w
+    if feather_start:
+        w[:r] = np.linspace(0.0, 1.0, r + 2, dtype=np.float32)[1:-1]
+    if feather_end:
+        w[-r:] = np.linspace(1.0, 0.0, r + 2, dtype=np.float32)[1:-1]
+    return w
+
+
 def _onnx_upscale_tiled(
     img_bgr: np.ndarray,
     model_path: str,
@@ -349,22 +393,23 @@ def _onnx_upscale_tiled(
     overlap: int = 16,
 ) -> np.ndarray:
     """Run an NCHW float32 [0,1] super-resolution ONNX model with tiled blending."""
-    import onnxruntime as ort
-
-    session = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
-    in_name = session.get_inputs()[0].name
-    out_name = session.get_outputs()[0].name
+    session, in_name, out_name, scale = _get_onnx_session(model_path)
 
     rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
     h, w, _ = rgb.shape
 
-    # Probe scale factor on a small patch
-    probe = np.transpose(rgb[:min(h, 32), :min(w, 32)], (2, 0, 1))[None, ...]
-    probe_out = session.run([out_name], {in_name: probe})[0]
-    scale = max(1, round(probe_out.shape[2] / probe.shape[2]))
+    # Probe scale factor once per cached model_path.
+    if scale is None:
+        probe = np.transpose(rgb[:min(h, 32), :min(w, 32)], (2, 0, 1))[None, ...]
+        probe_out = session.run([out_name], {in_name: probe})[0]
+        scale = max(1, round(probe_out.shape[2] / probe.shape[2]))
+        with _ONNX_CACHE_LOCK:
+            _ONNX_SESSION_CACHE[os.path.abspath(model_path)] = (session, in_name, out_name, scale)
 
-    out_acc = np.zeros((h * scale, w * scale, 3), dtype=np.float32)
-    weight_acc = np.zeros((h * scale, w * scale, 1), dtype=np.float32)
+    h_out, w_out = h * scale, w * scale
+    ov_out = overlap * scale
+    out_acc = np.zeros((h_out, w_out, 3), dtype=np.float32)
+    weight_acc = np.zeros((h_out, w_out, 1), dtype=np.float32)
 
     step = max(1, tile_size - overlap)
     for y0 in range(0, h, step):
@@ -380,8 +425,11 @@ def _onnx_upscale_tiled(
 
             oy0, oy1 = y0_eff * scale, y1 * scale
             ox0, ox1 = x0_eff * scale, x1 * scale
-            out_acc[oy0:oy1, ox0:ox1] += pred_hwc
-            weight_acc[oy0:oy1, ox0:ox1] += 1.0
+            wy = _tile_weight_1d(oy1 - oy0, ov_out, oy0 > 0, oy1 < h_out)
+            wx = _tile_weight_1d(ox1 - ox0, ov_out, ox0 > 0, ox1 < w_out)
+            win = wy[:, None, None] * wx[None, :, None]
+            out_acc[oy0:oy1, ox0:ox1] += pred_hwc * win
+            weight_acc[oy0:oy1, ox0:ox1] += win
 
     merged = np.clip((out_acc / np.maximum(weight_acc, 1e-6)) * 255.0, 0, 255).astype(np.uint8)
     return cv2.cvtColor(merged, cv2.COLOR_RGB2BGR)
@@ -442,7 +490,7 @@ def upscale_cover(
 def _median_body_box_pt(pdf, start_idx: int = 0, sample_limit: int = 10) -> tuple[float, float]:
     """Compute representative (width_pt, height_pt) from body pages."""
     ws, hs = [], []
-    for page in list(pdf.pages)[start_idx:start_idx + sample_limit]:
+    for page in pdf.pages[start_idx:start_idx + sample_limit]:
         mb = [float(v) for v in page.mediabox]
         w, h = abs(mb[2] - mb[0]), abs(mb[3] - mb[1])
         if w > 0 and h > 0:

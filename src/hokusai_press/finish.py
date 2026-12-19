@@ -142,12 +142,34 @@ def read_cover_image(path: str) -> bytes:
     return data
 
 
+class _ShapeOnlyImage:
+    """Minimal stand-in carrying only (h, w, c) when raw JPEG bytes pass through."""
+
+    __slots__ = ("shape",)
+
+    def __init__(self, height: int, width: int, channels: int = 3) -> None:
+        self.shape = (height, width, channels)
+
+
+def _jpeg_header_shape(data: bytes) -> tuple[int, int, int] | None:
+    """Return (height, width, channels) for a gray/RGB JPEG without decoding pixels."""
+    from io import BytesIO
+
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(data)) as im:
+            if im.format != "JPEG" or im.mode not in ("L", "RGB"):
+                return None
+            w, h = im.size
+            return h, w, (1 if im.mode == "L" else 3)
+    except Exception:
+        return None
+
+
 def add_cover(out_pdf: str, meta: dict, image: Optional[bytes]) -> Optional[dict]:
     """Put the stored cover (and its blank verso) in front of *out_pdf*.
     Returns the cover's meta, or None when the book has no cover."""
-    import cv2
-    import numpy as np
-
     from .cover import insert_cover_pages
 
     cover = meta.get(COVER_KEY)
@@ -155,10 +177,17 @@ def add_cover(out_pdf: str, meta: dict, image: Optional[bytes]) -> Optional[dict
         return None
     if image is None:
         raise ValueError(f"the cover image {cover.get('image')!r} is not in the DB")
-    bgr = cv2.imdecode(np.frombuffer(image, np.uint8), cv2.IMREAD_COLOR)
+    size = cover.get("size_pt")
+    header_shape = _jpeg_header_shape(image) if size else None
+    if header_shape is not None:
+        bgr = _ShapeOnlyImage(*header_shape)
+    else:
+        import cv2
+        import numpy as np
+
+        bgr = cv2.imdecode(np.frombuffer(image, np.uint8), cv2.IMREAD_COLOR)
     tmp = out_pdf + ".cover.pdf"
     try:
-        size = cover.get("size_pt")
         insert_cover_pages(out_pdf, tmp, bgr, source_name="local", isbn=cover.get("mark"),
                            blank_back=cover.get("blank_back", True),
                            fit=cover.get("fit", "height"),

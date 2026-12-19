@@ -45,6 +45,9 @@ CREATE TABLE IF NOT EXISTS decisions (
     created_at  REAL NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_decisions_doc_page ON decisions(doc_id, page_index);
+CREATE INDEX IF NOT EXISTS idx_decisions_field_doc ON decisions(field, doc_id, page_index);
+
 -- Parameter-profile tables (docs/PARAM_PROFILE_PLAN.md). Copyright-safe:
 -- geometry/structure/statistics only, never OCR text content.
 CREATE TABLE IF NOT EXISTS book (
@@ -134,6 +137,45 @@ CREATE TABLE IF NOT EXISTS doc_asset (
 """
 
 
+_UPSERT_PAGE_SQL = (
+    "INSERT INTO pages(doc_id, page_index, params_json, review_status, "
+    "flags, updated_at) VALUES(?,?,?,?,?,?) "
+    "ON CONFLICT(doc_id, page_index) DO UPDATE SET "
+    "params_json=excluded.params_json, review_status=excluded.review_status, "
+    "flags=excluded.flags, updated_at=excluded.updated_at"
+)
+
+_UPSERT_BOOK_SQL = (
+    "INSERT INTO book(book_id,isbn,title,author,publisher,year,ndc,"
+    "fmt,writing_dir,binding,source,confidence,resolved_at) "
+    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
+    "ON CONFLICT(book_id) DO UPDATE SET isbn=excluded.isbn,"
+    "title=excluded.title,author=excluded.author,"
+    "publisher=excluded.publisher,year=excluded.year,ndc=excluded.ndc,"
+    "fmt=excluded.fmt,writing_dir=excluded.writing_dir,"
+    "binding=excluded.binding,source=excluded.source,"
+    "confidence=excluded.confidence,resolved_at=excluded.resolved_at"
+)
+
+_UPSERT_SCAN_PROFILE_SQL = (
+    "INSERT INTO scan_profile(book_id,scanner_sig,front_end,body_end,"
+    "page_count,ocr_pages,profile_json,created_at) "
+    "VALUES(?,?,?,?,?,?,?,?) "
+    "ON CONFLICT(book_id) DO UPDATE SET scanner_sig=excluded.scanner_sig,"
+    "front_end=excluded.front_end,body_end=excluded.body_end,"
+    "page_count=excluded.page_count,ocr_pages=excluded.ocr_pages,"
+    "profile_json=excluded.profile_json,created_at=excluded.created_at"
+)
+
+_UPSERT_BUCKET_SQL = (
+    "INSERT INTO bucket_profile(scanner,fmt,genre,writing,binding,"
+    "param_name,median,mad,n,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?) "
+    "ON CONFLICT(scanner,fmt,genre,writing,binding,param_name) DO "
+    "UPDATE SET median=excluded.median,mad=excluded.mad,n=excluded.n,"
+    "updated_at=excluded.updated_at"
+)
+
+
 @dataclass
 class PageRow:
     doc_id: str
@@ -159,6 +201,10 @@ class Store:
         self.conn.row_factory = sqlite3.Row
         self._lock = threading.RLock()
         with self._lock:
+            if db_path != ":memory:":
+                self.conn.execute("PRAGMA journal_mode=WAL")
+                self.conn.execute("PRAGMA synchronous=NORMAL")
+                self.conn.execute("PRAGMA busy_timeout=5000")
             self.conn.executescript(_SCHEMA)
             self.conn.commit()
 
@@ -167,23 +213,40 @@ class Store:
             self.conn.close()
 
     def upsert_page(self, doc_id: str, page_index: int, params: PageParams) -> None:
+        params_json = _page_to_json(params)
+        flags_json = json.dumps([f.value for f in params.flags])
         with self._lock:
             self.conn.execute(
-                "INSERT INTO pages(doc_id, page_index, params_json, review_status, "
-                "flags, updated_at) VALUES(?,?,?,?,?,?) "
-                "ON CONFLICT(doc_id, page_index) DO UPDATE SET "
-                "params_json=excluded.params_json, review_status=excluded.review_status, "
-                "flags=excluded.flags, updated_at=excluded.updated_at",
+                _UPSERT_PAGE_SQL,
                 (
                     doc_id,
                     page_index,
-                    json.dumps(_page_to_dict(params), ensure_ascii=False),
+                    params_json,
                     params.review_status.value,
-                    json.dumps([f.value for f in params.flags]),
+                    flags_json,
                     time.time(),
                 ),
             )
             self.conn.commit()
+
+    def upsert_pages(self, doc_id: str, pages: list[PageParams]) -> None:
+        """Upsert multiple pages for *doc_id* in a single transaction."""
+        if not pages:
+            return
+        now = time.time()
+        rows = [
+            (
+                doc_id,
+                p.source.page_index,
+                _page_to_json(p),
+                p.review_status.value,
+                json.dumps([f.value for f in p.flags]),
+                now,
+            )
+            for p in pages
+        ]
+        with self._lock, self.conn:
+            self.conn.executemany(_UPSERT_PAGE_SQL, rows)
 
     def replace_doc_pages(self, doc_id: str, pages: list[PageParams]) -> None:
         """Upsert all pages for *doc_id* and prune any stale rows with
@@ -194,35 +257,27 @@ class Store:
             (
                 doc_id,
                 p.source.page_index,
-                json.dumps(_page_to_dict(p), ensure_ascii=False),
+                _page_to_json(p),
                 p.review_status.value,
                 json.dumps([f.value for f in p.flags]),
                 now,
             )
             for p in pages
         ]
-        with self._lock:
-            with self.conn:
-                self.conn.executemany(
-                    "INSERT INTO pages(doc_id, page_index, params_json, review_status, "
-                    "flags, updated_at) VALUES(?,?,?,?,?,?) "
-                    "ON CONFLICT(doc_id, page_index) DO UPDATE SET "
-                    "params_json=excluded.params_json, review_status=excluded.review_status, "
-                    "flags=excluded.flags, updated_at=excluded.updated_at",
-                    rows,
-                )
-                self.conn.execute(
-                    "DELETE FROM pages WHERE doc_id=? AND page_index>=?",
-                    (doc_id, n),
-                )
-                self.conn.execute(
-                    "DELETE FROM page_feature WHERE book_id=? AND page_index>=?",
-                    (doc_id, n),
-                )
-                self.conn.execute(
-                    "DELETE FROM region_feature WHERE book_id=? AND page_index>=?",
-                    (doc_id, n),
-                )
+        with self._lock, self.conn:
+            self.conn.executemany(_UPSERT_PAGE_SQL, rows)
+            self.conn.execute(
+                "DELETE FROM pages WHERE doc_id=? AND page_index>=?",
+                (doc_id, n),
+            )
+            self.conn.execute(
+                "DELETE FROM page_feature WHERE book_id=? AND page_index>=?",
+                (doc_id, n),
+            )
+            self.conn.execute(
+                "DELETE FROM region_feature WHERE book_id=? AND page_index>=?",
+                (doc_id, n),
+            )
 
     def get_page(self, doc_id: str, page_index: int) -> Optional[PageRow]:
         with self._lock:
@@ -231,6 +286,69 @@ class Store:
                 (doc_id, page_index),
             ).fetchone()
         return _row_to_page(row) if row else None
+
+    def get_pages(self, doc_id: str, page_indices: list[int]) -> dict[int, PageRow]:
+        """Fetch multiple pages for *doc_id* via batched IN queries."""
+        if not page_indices:
+            return {}
+        unique = list(dict.fromkeys(page_indices))
+        fetched: list[sqlite3.Row] = []
+        chunk_size = 500
+        with self._lock:
+            for i in range(0, len(unique), chunk_size):
+                chunk = unique[i:i + chunk_size]
+                placeholders = ",".join("?" * len(chunk))
+                fetched.extend(
+                    self.conn.execute(
+                        f"SELECT * FROM pages WHERE doc_id=? AND page_index IN ({placeholders})",
+                        (doc_id, *chunk),
+                    ).fetchall()
+                )
+        result: dict[int, PageRow] = {}
+        for row in fetched:
+            page_row = _row_to_page(row)
+            result[page_row.page_index] = page_row
+        return result
+
+    def doc_source_paths(self, doc_id: str) -> set[str]:
+        """Return distinct source file paths referenced by pages of *doc_id*."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT DISTINCT json_extract(params_json, '$.source.path') "
+                "FROM pages WHERE doc_id=?",
+                (doc_id,),
+            ).fetchall()
+        return {r[0] for r in rows if r[0] is not None}
+
+    def next_review_page(self, doc_id: str, page_index: int) -> tuple[str, int] | None:
+        """Return the next (doc_id, page_index) with review_status='needs_review'
+        after (doc_id, page_index) in the same doc, wrapping to the first item
+        in the global review queue (or None if the queue is empty)."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT doc_id, page_index FROM pages "
+                "WHERE review_status='needs_review' AND doc_id=? AND page_index>? "
+                "ORDER BY page_index LIMIT 1",
+                (doc_id, page_index),
+            ).fetchone()
+            if row is None:
+                row = self.conn.execute(
+                    "SELECT doc_id, page_index FROM pages "
+                    "WHERE review_status='needs_review' "
+                    "ORDER BY doc_id, page_index LIMIT 1"
+                ).fetchone()
+        return (row["doc_id"], row["page_index"]) if row else None
+
+    def review_queue_summary(self) -> list[tuple[str, int, list[str]]]:
+        """Return (doc_id, page_index, flags) for needs_review pages without
+        decoding params_json."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT doc_id, page_index, flags FROM pages "
+                "WHERE review_status='needs_review' "
+                "ORDER BY doc_id, page_index"
+            ).fetchall()
+        return [(r["doc_id"], r["page_index"], json.loads(r["flags"])) for r in rows]
 
     def review_queue(self, doc_id: Optional[str] = None) -> list[PageRow]:
         with self._lock:
@@ -262,13 +380,21 @@ class Store:
         return [r["doc_id"] for r in rows]
 
     def review_entries(self, doc_id: str = "", status: str = "") -> list[dict]:
+        clauses = ["(review_status='needs_review' OR flags<>'[]')"]
+        params: list[str] = []
+        if doc_id:
+            clauses.append("doc_id=?")
+            params.append(doc_id)
+        if status:
+            clauses.append("review_status=?")
+            params.append(status)
+        sql = (
+            "SELECT doc_id, page_index, review_status, flags FROM pages WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY doc_id, page_index"
+        )
         with self._lock:
-            rows = self.conn.execute(
-                """SELECT doc_id, page_index, review_status, flags FROM pages
-                   WHERE (review_status='needs_review' OR flags<>'[]')
-                   AND (?='' OR doc_id=?) AND (?='' OR review_status=?)
-                   ORDER BY doc_id, page_index""", (doc_id, doc_id, status, status),
-            ).fetchall()
+            rows = self.conn.execute(sql, params).fetchall()
         return [dict(row, flags=json.loads(row["flags"])) for row in rows]
 
     def page_counts(self) -> dict[str, int]:
@@ -295,13 +421,24 @@ class Store:
             )
             return cursor.rowcount
 
-    def feedback(self, doc_id=None, page_index=None) -> list[dict]:
+    def feedback(
+        self, doc_id=None, page_index=None, fields: tuple[str, ...] | None = None,
+    ) -> list[dict]:
+        target_fields = ("report", "candidate", "review_approve") if fields is None else fields
+        if not target_fields:
+            return []
+        placeholders = ",".join("?" * len(target_fields))
+        clauses = [f"field IN ({placeholders})"]
+        params: list = list(target_fields)
+        if doc_id is not None:
+            clauses.append("doc_id=?")
+            params.append(doc_id)
+        if page_index is not None:
+            clauses.append("page_index=?")
+            params.append(page_index)
+        sql = "SELECT * FROM decisions WHERE " + " AND ".join(clauses) + " ORDER BY id"
         with self._lock:
-            rows = self.conn.execute(
-                """SELECT * FROM decisions WHERE field IN ('report', 'candidate', 'review_approve')
-                   AND (? IS NULL OR doc_id=?) AND (? IS NULL OR page_index=?)
-                   ORDER BY id""", (doc_id, doc_id, page_index, page_index),
-            ).fetchall()
+            rows = self.conn.execute(sql, params).fetchall()
         return [dict(row) for row in rows]
 
     def record_feedback(self, changes) -> None:
@@ -316,7 +453,7 @@ class Store:
                 self.conn.execute(
                     """UPDATE pages SET params_json=?, review_status=?, flags=?, updated_at=?
                        WHERE doc_id=? AND page_index=?""",
-                    (json.dumps(_page_to_dict(params), ensure_ascii=False),
+                    (_page_to_json(params),
                      params.review_status.value, json.dumps([f.value for f in params.flags]),
                      now, row.doc_id, row.page_index),
                 )
@@ -507,41 +644,105 @@ class Store:
     def merge_from(self, other: "Store", full_run: bool = True) -> None:
         """Fold *other* store's tables into this store inside a single transaction.
 
-        When *full_run* is True (whole-book analysis), replaces each doc's pages
-        via replace_doc_pages (pruning stale trailing rows) and copies the
-        per-book profile tables (book, scan_profile, page_feature, region_feature).
-        When *full_run* is False (--pages subset), upserts the processed
-        pages and leaves profile tables untouched. The document's stroke
-        adjustment is copied in either mode when present.
-        Any rows in decisions and bucket_profile present in *other* are also
-        merged.
+        Copies raw page rows directly without deserializing/re-serializing
+        PageParams. When *full_run* is True (whole-book analysis), replaces each
+        doc's pages (pruning stale trailing rows) and copies the per-book
+        profile tables (book, scan_profile, page_feature, region_feature) and
+        doc_asset rows. When *full_run* is False (--pages subset), upserts the
+        processed pages and leaves profile tables untouched. The document's
+        stroke adjustment is copied in either mode when present. Any rows in
+        decisions and bucket_profile present in *other* are also merged.
         """
-        doc_ids = other.doc_ids()
-        pages_by_doc = {doc: other.list_pages(doc) for doc in doc_ids}
-        other_metas = {doc: other.get_doc_meta(doc) for doc in doc_ids}
+        pages_by_doc: dict[str, list[tuple]] = {}
+        assets_by_doc: dict[str, list[tuple]] = {}
+        other_metas: dict[str, dict] = {}
         with other._lock:
-            books = other.conn.execute("SELECT * FROM book").fetchall()
-            scan_profiles = other.conn.execute("SELECT * FROM scan_profile").fetchall()
-            page_feats = other.conn.execute("SELECT * FROM page_feature").fetchall()
-            region_feats = other.conn.execute("SELECT * FROM region_feature").fetchall()
+            raw_pages = other.conn.execute(
+                "SELECT doc_id, page_index, params_json, review_status, flags, updated_at "
+                "FROM pages ORDER BY doc_id, page_index"
+            ).fetchall()
+            for r in raw_pages:
+                pages_by_doc.setdefault(r["doc_id"], []).append(
+                    (
+                        r["doc_id"], r["page_index"], r["params_json"],
+                        r["review_status"], r["flags"], r["updated_at"],
+                    )
+                )
+            doc_ids = list(pages_by_doc.keys())
+            if doc_ids:
+                placeholders = ",".join("?" * len(doc_ids))
+                for m in other.conn.execute(
+                    f"SELECT doc_id, meta_json FROM doc_meta WHERE doc_id IN ({placeholders})",
+                    doc_ids,
+                ).fetchall():
+                    other_metas[m["doc_id"]] = json.loads(m["meta_json"])
+                if full_run:
+                    for a in other.conn.execute(
+                        f"SELECT doc_id, name, data, updated_at FROM doc_asset "
+                        f"WHERE doc_id IN ({placeholders})",
+                        doc_ids,
+                    ).fetchall():
+                        assets_by_doc.setdefault(a["doc_id"], []).append(
+                            (a["doc_id"], a["name"], bytes(a["data"]), a["updated_at"])
+                        )
+            books = other.conn.execute(
+                "SELECT book_id,isbn,title,author,publisher,year,ndc,fmt,"
+                "writing_dir,binding,source,confidence,resolved_at FROM book"
+            ).fetchall()
+            scan_profiles = other.conn.execute(
+                "SELECT book_id,scanner_sig,front_end,body_end,page_count,"
+                "ocr_pages,profile_json,created_at FROM scan_profile"
+            ).fetchall()
+            page_feats = other.conn.execute(
+                "SELECT book_id,page_index,is_ocr,region_count,deskew_angle,"
+                "deskew_conf,content_w,content_h,nombre_value,nombre_cx,"
+                "nombre_cy,blank FROM page_feature"
+            ).fetchall()
+            region_feats = other.conn.execute(
+                "SELECT book_id,page_index,cls,x0,y0,x1,y1,conf,source FROM region_feature"
+            ).fetchall()
             decisions = other.conn.execute(
                 "SELECT doc_id, page_index, decided_by, field, old_value, "
                 "new_value, features, created_at FROM decisions ORDER BY id"
             ).fetchall()
-            buckets = other.conn.execute("SELECT * FROM bucket_profile").fetchall()
+            buckets = other.conn.execute(
+                "SELECT scanner,fmt,genre,writing,binding,param_name,"
+                "median,mad,n,updated_at FROM bucket_profile"
+            ).fetchall()
 
-        with self._lock:
+        book_rows = [tuple(b) for b in books]
+        sp_rows = [tuple(sp) for sp in scan_profiles]
+        pf_rows = [tuple(pf) for pf in page_feats]
+        rf_rows = [tuple(rf) for rf in region_feats]
+        decision_rows = [tuple(d) for d in decisions]
+        bucket_rows = [tuple(bp) for bp in buckets]
+        now = time.time()
+
+        with self._lock, self.conn:
             for doc, rows in pages_by_doc.items():
+                self.conn.executemany(_UPSERT_PAGE_SQL, rows)
                 if full_run:
-                    self.replace_doc_pages(doc, [r.params for r in rows])
-                else:
-                    for row in rows:
-                        self.upsert_page(doc, row.page_index, row.params)
-                other_meta = other_metas[doc]
+                    n = len(rows)
+                    self.conn.execute(
+                        "DELETE FROM pages WHERE doc_id=? AND page_index>=?",
+                        (doc, n),
+                    )
+                    self.conn.execute(
+                        "DELETE FROM page_feature WHERE book_id=? AND page_index>=?",
+                        (doc, n),
+                    )
+                    self.conn.execute(
+                        "DELETE FROM region_feature WHERE book_id=? AND page_index>=?",
+                        (doc, n),
+                    )
+                other_meta = other_metas.get(doc, {})
                 adjust = other_meta.get("highlighter_stroke_adjust")
                 if full_run and adjust is None:
                     adjust = 0.0
-                meta = self.get_doc_meta(doc)
+                meta_row = self.conn.execute(
+                    "SELECT meta_json FROM doc_meta WHERE doc_id=?", (doc,)
+                ).fetchone()
+                meta = json.loads(meta_row["meta_json"]) if meta_row else {}
                 updated_meta = dict(meta)
                 if adjust is not None:
                     updated_meta["highlighter_stroke_adjust"] = adjust
@@ -556,121 +757,72 @@ class Store:
                             updated_meta[key] = other_meta[key]
                         else:
                             updated_meta.pop(key, None)
-                    with other._lock:
-                        assets = other.conn.execute(
-                            "SELECT name, data FROM doc_asset WHERE doc_id=?", (doc,)
-                        ).fetchall()
-                    with self.conn:
-                        self.conn.execute("DELETE FROM doc_asset WHERE doc_id=?", (doc,))
-                    for a in assets:
-                        self.set_doc_asset(doc, a["name"], bytes(a["data"]))
+                    self.conn.execute("DELETE FROM doc_asset WHERE doc_id=?", (doc,))
+                    doc_assets = assets_by_doc.get(doc)
+                    if doc_assets:
+                        self.conn.executemany(
+                            "INSERT INTO doc_asset(doc_id, name, data, updated_at) "
+                            "VALUES(?,?,?,?) "
+                            "ON CONFLICT(doc_id, name) DO UPDATE SET "
+                            "data=excluded.data, updated_at=excluded.updated_at",
+                            doc_assets,
+                        )
                 if updated_meta != meta:
-                    self.set_doc_meta(doc, updated_meta)
-
-            with self.conn:
-                if full_run:
-                    for b in books:
-                        self.conn.execute(
-                            "INSERT INTO book(book_id,isbn,title,author,publisher,year,ndc,"
-                            "fmt,writing_dir,binding,source,confidence,resolved_at) "
-                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
-                            "ON CONFLICT(book_id) DO UPDATE SET isbn=excluded.isbn,"
-                            "title=excluded.title,author=excluded.author,"
-                            "publisher=excluded.publisher,year=excluded.year,ndc=excluded.ndc,"
-                            "fmt=excluded.fmt,writing_dir=excluded.writing_dir,"
-                            "binding=excluded.binding,source=excluded.source,"
-                            "confidence=excluded.confidence,resolved_at=excluded.resolved_at",
-                            (
-                                b["book_id"], b["isbn"], b["title"], b["author"],
-                                b["publisher"], b["year"], b["ndc"], b["fmt"],
-                                b["writing_dir"], b["binding"], b["source"],
-                                b["confidence"], b["resolved_at"],
-                            ),
-                        )
-                    for sp in scan_profiles:
-                        self.conn.execute(
-                            "INSERT INTO scan_profile(book_id,scanner_sig,front_end,body_end,"
-                            "page_count,ocr_pages,profile_json,created_at) "
-                            "VALUES(?,?,?,?,?,?,?,?) "
-                            "ON CONFLICT(book_id) DO UPDATE SET scanner_sig=excluded.scanner_sig,"
-                            "front_end=excluded.front_end,body_end=excluded.body_end,"
-                            "page_count=excluded.page_count,ocr_pages=excluded.ocr_pages,"
-                            "profile_json=excluded.profile_json,created_at=excluded.created_at",
-                            (
-                                sp["book_id"], sp["scanner_sig"], sp["front_end"],
-                                sp["body_end"], sp["page_count"], sp["ocr_pages"],
-                                sp["profile_json"], sp["created_at"],
-                            ),
-                        )
-                    pf_book_ids = {b["book_id"] for b in books} | {pf["book_id"] for pf in page_feats} | set(doc_ids)
-                    for bid in pf_book_ids:
-                        self.conn.execute("DELETE FROM page_feature WHERE book_id=?", (bid,))
-                    if page_feats:
-                        self.conn.executemany(
-                            "INSERT INTO page_feature(book_id,page_index,is_ocr,region_count,"
-                            "deskew_angle,deskew_conf,content_w,content_h,nombre_value,"
-                            "nombre_cx,nombre_cy,blank) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                            [
-                                (
-                                    pf["book_id"], pf["page_index"], pf["is_ocr"],
-                                    pf["region_count"], pf["deskew_angle"], pf["deskew_conf"],
-                                    pf["content_w"], pf["content_h"], pf["nombre_value"],
-                                    pf["nombre_cx"], pf["nombre_cy"], pf["blank"],
-                                )
-                                for pf in page_feats
-                            ],
-                        )
-                    rf_book_ids = {b["book_id"] for b in books} | {rf["book_id"] for rf in region_feats} | set(doc_ids)
-                    for bid in rf_book_ids:
-                        self.conn.execute("DELETE FROM region_feature WHERE book_id=?", (bid,))
-                    if region_feats:
-                        self.conn.executemany(
-                            "INSERT INTO region_feature(book_id,page_index,cls,x0,y0,x1,y1,"
-                            "conf,source) VALUES(?,?,?,?,?,?,?,?,?)",
-                            [
-                                (
-                                    rf["book_id"], rf["page_index"], rf["cls"],
-                                    rf["x0"], rf["y0"], rf["x1"], rf["y1"],
-                                    rf["conf"], rf["source"],
-                                )
-                                for rf in region_feats
-                            ],
-                        )
-
-                if decisions:
-                    self.conn.executemany(
-                        "INSERT INTO decisions(doc_id, page_index, decided_by, field, "
-                        "old_value, new_value, features, created_at) VALUES(?,?,?,?,?,?,?,?)",
-                        [
-                            (
-                                d["doc_id"], d["page_index"], d["decided_by"], d["field"],
-                                d["old_value"], d["new_value"], d["features"], d["created_at"],
-                            )
-                            for d in decisions
-                        ],
-                    )
-
-                for bp in buckets:
                     self.conn.execute(
-                        "INSERT INTO bucket_profile(scanner,fmt,genre,writing,binding,"
-                        "param_name,median,mad,n,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?) "
-                        "ON CONFLICT(scanner,fmt,genre,writing,binding,param_name) DO "
-                        "UPDATE SET median=excluded.median,mad=excluded.mad,n=excluded.n,"
+                        "INSERT INTO doc_meta(doc_id, meta_json, updated_at) VALUES(?,?,?) "
+                        "ON CONFLICT(doc_id) DO UPDATE SET meta_json=excluded.meta_json, "
                         "updated_at=excluded.updated_at",
-                        (
-                            bp["scanner"], bp["fmt"], bp["genre"], bp["writing"],
-                            bp["binding"], bp["param_name"], bp["median"],
-                            bp["mad"], bp["n"], bp["updated_at"],
-                        ),
+                        (doc, json.dumps(updated_meta, ensure_ascii=False), now),
                     )
 
+            if full_run:
+                if book_rows:
+                    self.conn.executemany(_UPSERT_BOOK_SQL, book_rows)
+                if sp_rows:
+                    self.conn.executemany(_UPSERT_SCAN_PROFILE_SQL, sp_rows)
+                pf_book_ids = {b["book_id"] for b in books} | {pf["book_id"] for pf in page_feats} | set(doc_ids)
+                for bid in pf_book_ids:
+                    self.conn.execute("DELETE FROM page_feature WHERE book_id=?", (bid,))
+                if pf_rows:
+                    self.conn.executemany(
+                        "INSERT INTO page_feature(book_id,page_index,is_ocr,region_count,"
+                        "deskew_angle,deskew_conf,content_w,content_h,nombre_value,"
+                        "nombre_cx,nombre_cy,blank) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                        pf_rows,
+                    )
+                rf_book_ids = {b["book_id"] for b in books} | {rf["book_id"] for rf in region_feats} | set(doc_ids)
+                for bid in rf_book_ids:
+                    self.conn.execute("DELETE FROM region_feature WHERE book_id=?", (bid,))
+                if rf_rows:
+                    self.conn.executemany(
+                        "INSERT INTO region_feature(book_id,page_index,cls,x0,y0,x1,y1,"
+                        "conf,source) VALUES(?,?,?,?,?,?,?,?,?)",
+                        rf_rows,
+                    )
 
-def _page_to_dict(params: PageParams) -> dict:
+            if decision_rows:
+                self.conn.executemany(
+                    "INSERT INTO decisions(doc_id, page_index, decided_by, field, "
+                    "old_value, new_value, features, created_at) VALUES(?,?,?,?,?,?,?,?)",
+                    decision_rows,
+                )
+
+            if bucket_rows:
+                self.conn.executemany(_UPSERT_BUCKET_SQL, bucket_rows)
+
+
+def _page_to_json(params: PageParams) -> str:
     from dataclasses import asdict
 
     from .model import _enc, _model_fields
 
-    return json.loads(json.dumps(asdict(params, dict_factory=_model_fields), default=_enc))
+    return json.dumps(
+        asdict(params, dict_factory=_model_fields), ensure_ascii=False, default=_enc
+    )
+
+
+def _page_to_dict(params: PageParams) -> dict:
+    return json.loads(_page_to_json(params))
 
 
 def _row_to_page(row: sqlite3.Row) -> PageRow:

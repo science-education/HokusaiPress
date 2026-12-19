@@ -8,12 +8,13 @@ import json
 import re
 import unicodedata
 from bisect import bisect_left, bisect_right
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, replace
-from functools import lru_cache
 from itertools import groupby
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
+from threading import Lock
 
 import cv2
 import numpy as np
@@ -92,22 +93,39 @@ class PageNumbers:
     # only the blanks that stayed
     dropped: tuple[int, ...] = ()
 
-    def to_pdf(self, index: int) -> int:
-        if not 0 <= index < self.count:
-            raise ValueError("本文頁の範囲外です。")
-        if index in self.dropped:
-            raise ValueError("この頁は出力から除いてあります。")
+    def _raw_pdf(self, index: int) -> int:
         return (index + 1 + self.leading + bisect_right(self.insert_before, index)
                 - bisect_left(self.dropped, index))
 
+    def _is_dropped(self, index: int) -> bool:
+        if not self.dropped:
+            return False
+        pos = bisect_left(self.dropped, index)
+        return pos < len(self.dropped) and self.dropped[pos] == index
+
+    def to_pdf(self, index: int) -> int:
+        if not 0 <= index < self.count:
+            raise ValueError("本文頁の範囲外です。")
+        if self._is_dropped(index):
+            raise ValueError("この頁は出力から除いてあります。")
+        return self._raw_pdf(index)
+
     def to_index(self, number: int) -> int:
         if self.dropped:
-            gone = set(self.dropped)
-            kept = [i for i in range(self.count) if i not in gone]
-            k = bisect_left([self.to_pdf(i) for i in kept], number)
-            if k == len(kept) or self.to_pdf(kept[k]) != number:
+            # Find the largest index with _raw_pdf(index) <= number.
+            # _raw_pdf is non-decreasing and strictly increases after every
+            # kept index, so a kept index with value == number must be that max.
+            lo, hi = 0, self.count
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if self._raw_pdf(mid) <= number:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            index = lo - 1
+            if index < 0 or self._is_dropped(index) or self._raw_pdf(index) != number:
                 raise ValueError("本文の頁を指定してください。表紙や挿入された白紙は対象外です。")
-            return kept[k]
+            return index
         slot = number - 1 - self.leading
         inserted_slots = [index + offset for offset, index in enumerate(self.insert_before)]
         before = bisect_left(inserted_slots, slot)
@@ -123,12 +141,32 @@ def pdf_raster(path: Path, index: int, max_side: int = 1100) -> np.ndarray:
 
     with _PDFIUM_LOCK:
         doc = pypdfium2.PdfDocument(path)
+        page = None
+        bitmap = None
         try:
             page = doc[index]
-            bitmap = page.render(scale=max_side / max(page.get_size()))
-            return np.asarray(bitmap.to_pil().convert("RGB"))[:, :, ::-1].copy()
+            bitmap = page.render(scale=max_side / max(page.get_size()), rev_byteorder=False)
+            mode = bitmap.mode
+            # Copy to an owned C-contiguous buffer before bitmap.close() frees native memory.
+            raw = np.array(bitmap.to_numpy(), copy=True, order="C")
         finally:
+            if bitmap is not None:
+                bitmap.close()
+            if page is not None:
+                page.close()
             doc.close()
+
+    if mode == "BGR":
+        return raw
+    if mode in ("BGRX", "BGRA"):
+        return np.ascontiguousarray(raw[:, :, :3])
+    if mode == "L" or raw.shape[2] == 1:
+        return cv2.cvtColor(raw[:, :, 0], cv2.COLOR_GRAY2BGR)
+    if mode == "RGB":
+        return np.ascontiguousarray(raw[:, :, ::-1])
+    if mode in ("RGBX", "RGBA"):
+        return np.ascontiguousarray(raw[:, :, 2::-1])
+    return np.ascontiguousarray(raw[:, :, :3])
 
 
 def output_png(image, area=None) -> bytes:
@@ -159,6 +197,16 @@ class Archive:
         self.ocr_files = {}
         if self.ocr_dir and self.ocr_dir.is_dir():
             self.ocr_files = {p.name: p for p in self.ocr_dir.glob("*.pdf")}
+        self._numbers_lock = Lock()
+        self._numbers_cache: OrderedDict[tuple[str, int], PageNumbers] = OrderedDict()
+        self._numbers_maxsize = 512
+        self._settings_lock = Lock()
+        self._settings_cache: OrderedDict[str, RenderSettings] = OrderedDict()
+        self._settings_inflight: dict[str, Lock] = {}
+        self._settings_maxsize = 40
+        self._orig_lock = Lock()
+        self._orig_cache: OrderedDict[tuple[str, int, bool], np.ndarray] = OrderedDict()
+        self._orig_maxsize = 6
 
     def filename(self, doc_id):
         return self.mapped_names.get(doc_id, Path(doc_id).stem + OCR_SUFFIX + ".pdf")
@@ -170,24 +218,36 @@ class Archive:
             raise ValueError(f"書籍を一意に特定できません: {filename}")
         return matches[0]
 
-    @lru_cache(maxsize=512)
     def numbers(self, doc_id, count):
         import pikepdf
 
+        key = (doc_id, count)
+        with self._numbers_lock:
+            cached = self._numbers_cache.get(key)
+            if cached is not None:
+                self._numbers_cache.move_to_end(key)
+                return cached
         path = self.ocr_files.get(self.filename(doc_id))
         if path is None:
-            return PageNumbers(count)
-        with pikepdf.Pdf.open(path) as pdf:
-            total = len(pdf.pages)
-        meta = self.store.get_doc_meta(doc_id)
-        drop = meta.get("drop") or {}
-        inserted = tuple(sorted(set(meta.get("blank_insert_before", []))
-                                - set(drop.get("blanks_before", []))))
-        dropped = tuple(sorted(drop.get("pages", [])))
-        leading = total - count - len(inserted) + len(dropped)
-        if leading < 0:
-            raise ValueError(f"OCR済 PDFとDBの頁数が一致しません: {doc_id}")
-        return PageNumbers(count, leading, inserted, dropped)
+            result = PageNumbers(count)
+        else:
+            with pikepdf.Pdf.open(path) as pdf:
+                total = len(pdf.pages)
+            meta = self.store.get_doc_meta(doc_id)
+            drop = meta.get("drop") or {}
+            inserted = tuple(sorted(set(meta.get("blank_insert_before", []))
+                                    - set(drop.get("blanks_before", []))))
+            dropped = tuple(sorted(drop.get("pages", [])))
+            leading = total - count - len(inserted) + len(dropped)
+            if leading < 0:
+                raise ValueError(f"OCR済 PDFとDBの頁数が一致しません: {doc_id}")
+            result = PageNumbers(count, leading, inserted, dropped)
+        with self._numbers_lock:
+            self._numbers_cache[key] = result
+            self._numbers_cache.move_to_end(key)
+            while len(self._numbers_cache) > self._numbers_maxsize:
+                self._numbers_cache.popitem(last=False)
+        return result
 
     def page(self, doc_id, number):
         count = self.store.page_count(doc_id)
@@ -197,26 +257,71 @@ class Archive:
         original = Path(params.source.path)
         return self.library / original.name if self.library else original
 
-    def original(self, params):
-        from .source import load_single, orient
+    def _load_raw(self, path: str, raw_page_index: int, exact_frame: bool, *, cache: bool = True):
+        from .source import load_single
 
-        return orient(load_single(str(self.source_path(params)), params.source.raw_page_index,
-                                  exact_frame=bool(params.output_stages
-                                                   and params.output_stages.corrected_input))[0],
-                      params.source)
+        key = (path, raw_page_index, exact_frame)
+        if cache:
+            with self._orig_lock:
+                raw = self._orig_cache.get(key)
+                if raw is not None:
+                    self._orig_cache.move_to_end(key)
+                    return raw
+        raw = load_single(path, raw_page_index, exact_frame=exact_frame)[0]
+        if cache:
+            with self._orig_lock:
+                self._orig_cache[key] = raw
+                self._orig_cache.move_to_end(key)
+                while len(self._orig_cache) > self._orig_maxsize:
+                    self._orig_cache.popitem(last=False)
+        return raw
 
-    @lru_cache(maxsize=40)
+    def original(self, params, *, cache: bool = True):
+        from .source import orient
+
+        exact = bool(params.output_stages and params.output_stages.corrected_input)
+        raw = self._load_raw(str(self.source_path(params)), params.source.raw_page_index,
+                             exact, cache=cache)
+        return orient(raw, params.source)
+
     def settings(self, doc_id):
-        rows = self.store.list_pages(doc_id)
-        # Sample evenly across the book to keep the page view responsive.
-        sample = np.linspace(0, len(rows) - 1, min(16, len(rows)), dtype=int)
-        grays = (cv2.cvtColor(self.original(rows[i].params), cv2.COLOR_BGR2GRAY) for i in sample)
-        valley, soft = document_ink_profile(grays)
-        return RenderSettings(
-            ink_valley=valley,
-            soft_edge_ink=soft,
-            highlighter_stroke_adjust=self.store.get_doc_meta(doc_id).get("highlighter_stroke_adjust", 0),
-        )
+        with self._settings_lock:
+            cached = self._settings_cache.get(doc_id)
+            if cached is not None:
+                self._settings_cache.move_to_end(doc_id)
+                return cached
+            key_lock = self._settings_inflight.get(doc_id)
+            if key_lock is None:
+                key_lock = Lock()
+                self._settings_inflight[doc_id] = key_lock
+        with key_lock:
+            with self._settings_lock:
+                cached = self._settings_cache.get(doc_id)
+                if cached is not None:
+                    self._settings_cache.move_to_end(doc_id)
+                    return cached
+            rows = self.store.list_pages(doc_id)
+            # Sample evenly across the book to keep the page view responsive.
+            sample = np.linspace(0, len(rows) - 1, min(16, len(rows)), dtype=int) if rows else ()
+
+            def _grays():
+                for i in sample:
+                    img = self.original(rows[int(i)].params, cache=False)
+                    yield cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+
+            valley, soft = document_ink_profile(_grays())
+            result = RenderSettings(
+                ink_valley=valley,
+                soft_edge_ink=soft,
+                highlighter_stroke_adjust=self.store.get_doc_meta(doc_id).get("highlighter_stroke_adjust", 0),
+            )
+            with self._settings_lock:
+                self._settings_cache[doc_id] = result
+                self._settings_cache.move_to_end(doc_id)
+                while len(self._settings_cache) > self._settings_maxsize:
+                    self._settings_cache.popitem(last=False)
+                self._settings_inflight.pop(doc_id, None)
+            return result
 
     def published(self, row, max_side=1100):
         path = self.ocr_files.get(self.filename(row.doc_id))
@@ -261,7 +366,9 @@ class Archive:
 
         source_path = str(self.source_path(params[0]))
         document = Document(source_path=source_path, pages=params, render=self.settings(doc_id))
-        build_pdf(document, [self.original(p) for p in params], str(path), max_workers=1)
+        use_cache = len(params) <= self._orig_maxsize
+        workers = min(4, len(params)) if len(params) > 1 else 1
+        build_pdf(document, [self.original(p, cache=use_cache) for p in params], str(path), max_workers=workers)
 
     def rebuild(self, doc_id):
         """Replace changed page objects in the existing searchable PDF."""
