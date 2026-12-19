@@ -134,13 +134,13 @@ def analyze(
                 label = lb.get("label")
                 if label in TEXT_LAYOUT_LABELS:
                     text_layout_boxes.append((label, tuple(float(v) for v in lb["box"])))
+            polys: list[np.ndarray] = []
             for ln in lines:
                 x0, y0, x1, y1 = ln["box"]
                 poly = ln.get("polygon")
                 if poly is None:
                     poly = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
-                poly = np.array(poly, dtype=np.int32)
-                cv2.fillPoly(text_mask, [poly], 1)
+                polys.append(np.asarray(poly, dtype=np.int32))
                 layout_label = _matching_layout_label(
                     (float(x0), float(y0), float(x1), float(y1)),
                     text_layout_boxes,
@@ -156,6 +156,8 @@ def analyze(
                         layout_label=layout_label,
                     )
                 )
+            if polys:
+                cv2.fillPoly(text_mask, polys, 1)
             if not lines:
                 flags.append(Flag.NO_TEXT)
             # Furniture (folio / running head) is recognized by the engine but is not
@@ -244,13 +246,22 @@ def analyze(
 
     h, w = ink.shape
     n, _, stats, _ = cv2.connectedComponentsWithStats(residual, connectivity=8)
-    for i in range(1, n):
-        x, y, cw, ch, area = stats[i]
-        if x == 0 or y == 0 or x + cw == w or y + ch == h:
-            continue  # scan surround
-        if area < PHOTO_AREA_FRAC * h * w:
-            continue
-        if area / float(cw * ch) >= PHOTO_FILL:
+    if n > 1:
+        s = stats[1:]
+        xs = s[:, cv2.CC_STAT_LEFT]
+        ys = s[:, cv2.CC_STAT_TOP]
+        cws = s[:, cv2.CC_STAT_WIDTH]
+        chs = s[:, cv2.CC_STAT_HEIGHT]
+        areas = s[:, cv2.CC_STAT_AREA]
+        interior = (xs > 0) & (ys > 0) & (xs + cws < w) & (ys + chs < h)
+        large = areas >= (PHOTO_AREA_FRAC * h * w)
+        bbox_areas = np.maximum(cws.astype(np.float64) * chs.astype(np.float64), 1.0)
+        dense = (areas.astype(np.float64) / bbox_areas) >= PHOTO_FILL
+        for row in s[interior & large & dense]:
+            x = int(row[cv2.CC_STAT_LEFT])
+            y = int(row[cv2.CC_STAT_TOP])
+            cw = int(row[cv2.CC_STAT_WIDTH])
+            ch = int(row[cv2.CC_STAT_HEIGHT])
             px0, py0, px1, py1 = _pad_box(x, y, x + cw, y + ch, w, h)
             regions.append(
                 Region(

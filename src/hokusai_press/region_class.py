@@ -63,31 +63,39 @@ def classify_patch(patch) -> str:
         return "other"
 
     h, w = gray.shape
-    total = h * w
-    std = float(gray.std())
-    occupied_bins = _occupied_bins(gray)
-    extreme_ratio = float(((gray <= 8) | (gray >= 247)).sum()) / total
-    if float(gray.mean()) >= BLANK_MEAN_MIN and std <= BLANK_STD_MAX:
+    total = float(h * w)
+    hist = np.bincount(gray.ravel(), minlength=256)
+    vals = np.arange(256, dtype=np.float64)
+    probs = hist / total
+    mean = float(np.dot(probs, vals))
+    std = float(np.sqrt(max(0.0, np.dot(probs, (vals - mean) ** 2))))
+    occupied_bins = int((hist.reshape(32, 8).sum(axis=1) > total * 0.005).sum())
+    extreme_ratio = float(hist[:9].sum() + hist[247:].sum()) / total
+    if mean >= BLANK_MEAN_MIN and std <= BLANK_STD_MAX:
         return "other"
 
-    threshold = _otsu_threshold(gray)
-    ink = (gray <= threshold).astype(np.uint8)
-    fill_ratio = float(ink.mean())
-
-    edges = cv2.Canny(gray, CANNY_LOW, CANNY_HIGH)
-    edge_density = float((edges > 0).mean())
-
+    near_uniform = _near_uniform(gray, std, occupied_bins)
+    # Early return before Otsu and Canny: photo decision uses only histogram stats.
     if (
         (occupied_bins >= PHOTO_OCCUPIED_BINS_MIN or std >= PHOTO_STD_MIN)
         and extreme_ratio <= PHOTO_EXTREME_MAX
-        and not _near_uniform(gray, std, occupied_bins)
+        and not near_uniform
     ):
         return "photo"
+
+    if int(np.count_nonzero(hist)) <= 1:
+        ink = np.ones((h, w), dtype=np.uint8)
+    else:
+        _, ink = cv2.threshold(gray, 0, 1, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    fill_ratio = float(cv2.countNonZero(ink)) / total
+
+    edges = cv2.Canny(gray, CANNY_LOW, CANNY_HIGH)
+    edge_density = float(cv2.countNonZero(edges)) / total
 
     if (
         fill_ratio >= SOLID_FILL_MIN
         and edge_density < SOLID_EDGE_MAX
-        and _near_uniform(gray, std, occupied_bins)
+        and near_uniform
     ):
         return "solid_fill"
 
@@ -133,31 +141,24 @@ def _looks_like_text(ink: np.ndarray) -> bool:
     if n <= TEXT_MIN_COMPONENTS:
         return False
 
-    heights: list[int] = []
-    centers_y: list[float] = []
     page_area = ink.shape[0] * ink.shape[1]
-    for i in range(1, n):
-        x, y, w, h, area = stats[i]
-        if area < 2 or area > page_area * 0.03:
-            continue
-        if h < 3 or w < 1:
-            continue
-        heights.append(int(h))
-        centers_y.append(float(centroids[i][1]))
-
-    if len(heights) < TEXT_MIN_COMPONENTS:
+    s = stats[1:]
+    ws = s[:, cv2.CC_STAT_WIDTH]
+    hs_all = s[:, cv2.CC_STAT_HEIGHT]
+    areas = s[:, cv2.CC_STAT_AREA]
+    keep = (areas >= 2) & (areas <= page_area * 0.03) & (hs_all >= 3) & (ws >= 1)
+    if int(keep.sum()) < TEXT_MIN_COMPONENTS:
         return False
 
-    hs = np.asarray(heights, dtype=np.float32)
+    hs = hs_all[keep].astype(np.float32)
     mean_h = float(hs.mean())
     if mean_h <= 0:
         return False
     if float(hs.std()) / mean_h > TEXT_HEIGHT_CV_MAX:
         return False
 
-    ys = np.asarray(centers_y, dtype=np.float32)
+    ys = np.sort(centroids[1:, 1][keep].astype(np.float32))
     line_tol = max(2.0, mean_h * TEXT_LINE_Y_TOLERANCE)
-    for y in ys:
-        if int((np.abs(ys - y) <= line_tol).sum()) >= TEXT_MIN_COMPONENTS:
-            return True
-    return False
+    left = np.searchsorted(ys, ys - line_tol, side="left")
+    right = np.searchsorted(ys, ys + line_tol, side="right")
+    return bool(np.any((right - left) >= TEXT_MIN_COMPONENTS))

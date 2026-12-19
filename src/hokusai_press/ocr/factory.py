@@ -64,15 +64,13 @@ def get_ocr_engine(
             os.environ.get("HOKUSAI_MLX_SERVER_URL") if runtime == "mlx" else None
         ),
     )
-    if _engine is not None and _config == cfg:
-        return _engine
-
     with _engine_lock:
         if _engine is not None and _config == cfg:
             return _engine
-        _engine = None
-        _config = None
-        gc.collect()
+        if _engine is not None:
+            _engine = None
+            _config = None
+            gc.collect()
 
         # Avoid loading a heavy VLM or out-of-process worker twice when the user
         # intentionally delegates both layout and text to one backend.

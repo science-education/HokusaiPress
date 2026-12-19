@@ -130,12 +130,16 @@ def _deviation(g: np.ndarray) -> np.ndarray:
     s = STREAK_SIDE
     core = cv2.blur(g, (3, 1))
     side = cv2.blur(g, (7, 1))
-    left = np.zeros_like(g)
-    right = np.zeros_like(g)
-    left[:, s:] = side[:, :-s]
-    right[:, :-s] = side[:, s:]
-    dl, dr = core - left, core - right
-    return np.where(np.sign(dl) == np.sign(dr), np.minimum(np.abs(dl), np.abs(dr)), 0.0)
+    out = np.zeros_like(g)
+    if g.shape[1] <= 2 * s:
+        return out
+    c = core[:, s:-s]
+    dl = c - side[:, :-2 * s]
+    dr = c - side[:, 2 * s:]
+    out[:, s:-s] = np.where(
+        np.sign(dl) == np.sign(dr), np.minimum(np.abs(dl), np.abs(dr)), 0.0
+    )
+    return out
 
 
 def streak_at(gray: np.ndarray, lo_pos: float, hi_pos: float,
@@ -149,23 +153,26 @@ def streak_at(gray: np.ndarray, lo_pos: float, hi_pos: float,
     it (img20261217_0004: a band 14 levels dark stood out over only 40-50%
     of the length). Used only where the same sensor drew a streak that
     passed the strict test on other pages."""
-    g = gray.astype(np.float32)
-    h, w = g.shape
+    h, w = gray.shape
     wi, s = max(3, int(width)), STREAK_SIDE
     off = wi // 2 + 2 + s // 2                        # from the line's center to its sides' centers
     c0, c1 = int(round(lo_pos * w)), int(round(hi_pos * w))
     if c0 - off - s < 0 or c1 + off + s > w or h < 100:
         return None
-    inner = cv2.blur(g, (wi, 1))
-    side = cv2.blur(g, (s, 1))
-    level = float(np.percentile(g[::4, ::4], 90)) - 40.0
+    level = float(np.percentile(gray[::4, ::4], 90)) - 40.0
+    strip_x0 = c0 - off - s
+    strip_x1 = c1 + off + s
+    strip = gray[:, strip_x0:strip_x1].astype(np.float32)
+    inner = cv2.blur(strip, (wi, 1))
+    side = cv2.blur(strip, (s, 1))
     best, at = -1.0, -1
     for x in range(c0, c1 + 1):
-        left, right = side[:, x - off], side[:, x + off]
+        xl = x - strip_x0
+        left, right = side[:, xl - off], side[:, xl + off]
         paper = (left > level) & (right > level)
         if paper.mean() < STREAK_MIN_PAPER:
             continue
-        dk = np.minimum(left, right)[paper] - inner[paper, x]
+        dk = np.minimum(left, right)[paper] - inner[paper, xl]
         med = float(np.median(dk))
         steady = float(np.mean(np.abs(dk - med) <= 0.5 * med)) if med > 0 else 0.0
         if med > best and med <= STREAK_LOOSE_MAX and steady >= STREAK_LOOSE_STEADY:
@@ -179,20 +186,22 @@ def _extent(gray: np.ndarray, pos: float, width: float) -> "tuple[float, int]":
     """The edges of a band found on the squeezed page, measured on the page
     itself: on the rows where paper lies on both sides, the columns darker
     than that paper by half of STREAK_MIN_DEV, around `pos`."""
-    g = gray.astype(np.float32)
-    h, w = g.shape
+    h, w = gray.shape
     c, r = pos * w, max(width, STREAK_COARSE * STREAK_MAX_WIDTH / 2.0)
     a, b = int(c - r - 2), int(c + r + 3)
     sa, sb = a - 2 * STREAK_SIDE, b + 2 * STREAK_SIDE
     if sa < 0 or sb > w:
         return pos, int(round(width))
-    left = g[:, sa:a].mean(axis=1)
-    right = g[:, b:sb].mean(axis=1)
-    paper = (left > float(np.percentile(g[::4, ::4], 90)) - 40.0) & (np.abs(left - right) < STREAK_MIN_DEV)
+    level = float(np.percentile(gray[::4, ::4], 90)) - 40.0
+    strip = gray[:, sa:sb].astype(np.float32)
+    la, lb = a - sa, b - sa
+    left = strip[:, :la].mean(axis=1)
+    right = strip[:, lb:].mean(axis=1)
+    paper = (left > level) & (np.abs(left - right) < STREAK_MIN_DEV)
     if paper.sum() < 20:
         return pos, int(round(width))
     ref = np.median(np.minimum(left, right)[paper])
-    dark = (ref - np.median(g[paper, a:b], axis=0)) > STREAK_MIN_DEV / 2.0
+    dark = (ref - np.median(strip[paper, la:lb], axis=0)) > STREAK_MIN_DEV / 2.0
     x = int(round(c)) - a
     if not (0 <= x < b - a) or not dark[x]:
         idx = np.flatnonzero(dark)
@@ -269,20 +278,30 @@ def paint_out(img: np.ndarray, streaks, scale: float = 1.0) -> np.ndarray:
         return img
     out = img.copy()
     h, w = out.shape[:2]
-    gray = (cv2.cvtColor(out, cv2.COLOR_BGR2GRAY) if out.ndim == 3 else out).astype(np.float32)
+    sample = out[::4, ::4]
+    sample_gray = cv2.cvtColor(sample, cv2.COLOR_BGR2GRAY) if sample.ndim == 3 else sample
+    level = float(np.percentile(sample_gray, 90)) - 40.0
     side = max(2, int(round(STREAK_SIDE * scale)))
+    min_paper_rows = max(20, STREAK_MIN_PAPER * h)
     for pos, width in streaks:
         half = (width / 2.0 + STREAK_PAINT_PAD) * scale
         a = int(np.floor(pos * w - half))
         b = int(np.ceil(pos * w + half))
         if a - side < 0 or b + side > w or b <= a:
             continue
-        ref = np.minimum(gray[:, a - side:a].mean(axis=1), gray[:, b:b + side].mean(axis=1))
-        level = float(np.percentile(gray[::4, ::4], 90)) - 40.0
-        paper = (ref > level) & (gray[:, a - side:b + side].min(axis=1) > level - 60.0)
-        if paper.sum() < max(20, STREAK_MIN_PAPER * h):
+        strip = out[:, a - side:b + side]
+        strip_gray = (
+            cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY) if strip.ndim == 3 else strip
+        ).astype(np.float32)
+        core_w = b - a
+        ref = np.minimum(
+            strip_gray[:, :side].mean(axis=1),
+            strip_gray[:, side + core_w:].mean(axis=1),
+        )
+        paper = (ref > level) & (strip_gray.min(axis=1) > level - 60.0)
+        if paper.sum() < min_paper_rows:
             continue
-        gain = np.median(gray[paper, a:b] / ref[paper, None], axis=0)
+        gain = np.median(strip_gray[paper, side:side + core_w] / ref[paper, None], axis=0)
         gain = np.clip(gain, 0.4, 1.0)
         shape = (1, -1) + (1,) * (out.ndim - 2)
         cols = out[:, a:b].astype(np.float32) / gain.reshape(shape)

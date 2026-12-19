@@ -48,7 +48,7 @@ def detect_tint_panels(img: np.ndarray) -> list[dict]:
     if img.size == 0:
         return []
 
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img.copy()
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
     h, w = gray.shape[:2]
     tint_px = (gray >= TINT_LO) & (gray <= TINT_HI)
 
@@ -106,6 +106,22 @@ def detect_tint_panels(img: np.ndarray) -> list[dict]:
 # Shared helpers
 # ---------------------------------------------------------------------------
 
+def _hist_percentile(hist: np.ndarray, q: float) -> float:
+    """Exact numpy linear percentile computed from a 1-D integer histogram."""
+    total = int(hist.sum())
+    if total == 0:
+        return 0.0
+    cdf = np.cumsum(hist)
+    pos = (total - 1) * (q / 100.0)
+    lo = int(np.floor(pos))
+    hi = int(np.ceil(pos))
+    v_lo = int(np.searchsorted(cdf, lo + 1))
+    if lo == hi:
+        return float(v_lo)
+    v_hi = int(np.searchsorted(cdf, hi + 1))
+    return float(v_lo + (v_hi - v_lo) * (pos - lo))
+
+
 def _make_fill(
     gray: np.ndarray,
     std_map: np.ndarray,
@@ -122,13 +138,15 @@ def _make_fill(
     if sub.size == 0 or float((sub < STD_MAX).mean()) < LOW_STD_FRAC_MIN:
         return None
     crop = gray[y0:y1, x0:x1]
-    tint_pix = crop[(crop >= TINT_LO) & (crop <= TINT_HI)]
-    if tint_pix.size < 4:
+    hist = np.bincount(crop.ravel(), minlength=256)
+    tint_hist = hist[TINT_LO:TINT_HI + 1]
+    if int(tint_hist.sum()) < 4:
         return None
-    q25, q75 = np.percentile(tint_pix, [25, 75])
+    q25 = _hist_percentile(tint_hist, 25.0) + TINT_LO
+    q75 = _hist_percentile(tint_hist, 75.0) + TINT_LO
     if float(q75 - q25) > TINT_IQR_MAX:
         return None
-    tone = float(np.median(crop)) / 255.0
+    tone = _hist_percentile(hist, 50.0) / 255.0
     if not (TINT_LO / 255.0 <= tone <= TINT_HI / 255.0):
         return None
     return {"rect": (x0, y0, x1, y1), "gray": tone}
@@ -149,46 +167,36 @@ def _overlaps_any(rect: tuple, fills: list[dict]) -> bool:
 
 def _close_1d(mask: np.ndarray, gap: int) -> np.ndarray:
     """Fill False runs of length <= gap bounded by True on both sides."""
-    out = mask.copy()
-    n = len(out)
-    i = 0
-    while i < n:
-        if out[i]:
-            i += 1
-            continue
-        j = i
-        while j < n and not out[j]:
-            j += 1
-        if j - i <= gap and i > 0 and j < n:
-            out[i:j] = True
-        i = j
+    out = np.asarray(mask, dtype=bool).copy()
+    if out.size == 0 or gap <= 0:
+        return out
+    for s, e in _runs(~out, out.size):
+        if s > 0 and e < out.size and (e - s) <= gap:
+            out[s:e] = True
     return out
 
 
 def _runs(mask: np.ndarray, length: int) -> list[tuple[int, int]]:
     """Return (start, end) pairs of True runs."""
-    runs: list[tuple[int, int]] = []
-    in_run = False
-    start = 0
-    for i, v in enumerate(mask):
-        if v and not in_run:
-            start = i; in_run = True
-        elif not v and in_run:
-            runs.append((start, i)); in_run = False
-    if in_run:
-        runs.append((start, length))
-    return runs
+    m = np.asarray(mask, dtype=bool)
+    if m.size == 0:
+        return []
+    padded = np.empty(m.size + 2, dtype=np.int8)
+    padded[0] = 0
+    padded[1:-1] = m
+    padded[-1] = 0
+    diffs = np.diff(padded)
+    starts = np.flatnonzero(diffs == 1)
+    ends = np.flatnonzero(diffs == -1)
+    return [(int(s), int(e)) for s, e in zip(starts, ends)]
 
 
 def _block_std_map(gray: np.ndarray, blk: int) -> np.ndarray:
     """2-D array of local std on non-overlapping blk×blk blocks."""
     h, w = gray.shape[:2]
-    rows_b = max(1, h // blk)
-    cols_b = max(1, w // blk)
-    std_map = np.zeros((rows_b, cols_b), dtype=np.float32)
-    for r in range(rows_b):
-        y0b = r * blk; y1b = min(h, y0b + blk)
-        for c in range(cols_b):
-            x0b = c * blk; x1b = min(w, x0b + blk)
-            std_map[r, c] = float(np.std(gray[y0b:y1b, x0b:x1b]))
-    return std_map
+    if h < blk or w < blk:
+        return np.array([[float(np.std(gray))]], dtype=np.float32)
+    rows_b = h // blk
+    cols_b = w // blk
+    cropped = gray[:rows_b * blk, :cols_b * blk].astype(np.float32)
+    return cropped.reshape(rows_b, blk, cols_b, blk).std(axis=(1, 3)).astype(np.float32)

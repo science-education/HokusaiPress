@@ -10,6 +10,7 @@ import sys
 import time
 import traceback
 import xml.etree.ElementTree as ET
+from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -105,31 +106,80 @@ class DeimWorker:
             self.recognizer50 = get_recognizer(self.args, weights_path=self.args.rec_weights50)
         print(f"[deim-worker] models loaded in {time.time() - start:.3f}s", file=sys.stderr, flush=True)
 
-    def infer_path(self, image_npy: str) -> dict[str, Any]:
-        npimg_bgr = np.load(image_npy)
-        if npimg_bgr.dtype != np.uint8 or npimg_bgr.ndim != 3 or npimg_bgr.shape[2] != 3:
-            raise ValueError(f"expected BGR uint8 HxWx3 image, got {npimg_bgr.dtype} {npimg_bgr.shape}")
-        # NDL's reference path reads images through PIL RGB. The HokusaiPress contract is BGR.
-        img = np.ascontiguousarray(npimg_bgr[:, :, ::-1])
+    def infer_image(self, img_rgb: np.ndarray, mode: str = "full", label: str = "request") -> dict[str, Any]:
+        """Run detection (and optionally recognition) on a contiguous RGB uint8 HxWx3 image."""
+        if img_rgb.dtype != np.uint8 or img_rgb.ndim != 3 or img_rgb.shape[2] != 3:
+            raise ValueError(f"expected RGB uint8 HxWx3 image, got {img_rgb.dtype} {img_rgb.shape}")
 
         start = time.time()
         with contextlib.redirect_stdout(sys.stderr):
-            detections = self.detector.detect(img)
-        classeslist = list(self.detector.classes.values())
+            detections = self.detector.detect(img_rgb)
         layout_boxes = self._layout_boxes(detections)
+        if mode == "layout":
+            print(
+                f"[deim-worker] layout {label}: "
+                f"detections={len(detections)} layout={len(layout_boxes)} "
+                f"elapsed={time.time() - start:.3f}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            return {"lines": [], "layout_boxes": layout_boxes}
+
+        classeslist = list(self.detector.classes.values())
         # Folio/running-head text is NOT part of NDL's reading-order LINEs, so it
         # never appears in `lines`. Recognize those regions directly and attach the
         # text to the layout box so the consumer (nombre) can read the page number.
-        self._enrich_furniture_text(img, layout_boxes)
-        lines = self._recognize_lines(img, detections, classeslist)
+        self._enrich_furniture_text(img_rgb, layout_boxes)
+        lines = self._recognize_lines(img_rgb, detections, classeslist)
         print(
-            f"[deim-worker] processed {Path(image_npy).name}: "
+            f"[deim-worker] processed {label}: "
             f"detections={len(detections)} lines={len(lines)} layout={len(layout_boxes)} "
             f"elapsed={time.time() - start:.3f}s",
             file=sys.stderr,
             flush=True,
         )
         return {"lines": lines, "layout_boxes": layout_boxes}
+
+    def infer_path(self, image_npy: str, mode: str = "full") -> dict[str, Any]:
+        npimg_bgr = np.load(image_npy)
+        if npimg_bgr.dtype != np.uint8 or npimg_bgr.ndim != 3 or npimg_bgr.shape[2] != 3:
+            raise ValueError(f"expected BGR uint8 HxWx3 image, got {npimg_bgr.dtype} {npimg_bgr.shape}")
+        # NDL's reference path reads images through PIL RGB. The HokusaiPress contract is BGR.
+        img = np.ascontiguousarray(npimg_bgr[:, :, ::-1])
+        return self.infer_image(img, mode=mode, label=Path(image_npy).name)
+
+    def infer_shm(
+        self,
+        shm_name: str,
+        shape: list[int] | tuple[int, ...],
+        dtype_name: str = "uint8",
+        mode: str = "full",
+    ) -> dict[str, Any]:
+        """Run inference on an RGB image already written into parent-owned SharedMemory."""
+        dtype = np.dtype(dtype_name)
+        shape_tuple = tuple(int(v) for v in shape)
+        if dtype != np.uint8 or len(shape_tuple) != 3 or shape_tuple[2] != 3:
+            raise ValueError(f"expected RGB uint8 HxWx3 shm image, got {dtype} {shape_tuple}")
+        nbytes = int(np.prod(shape_tuple)) * dtype.itemsize
+        # Parent owns and unlinks the segment; disable resource_tracker here so
+        # exiting this worker cannot unlink an active parent buffer on POSIX.
+        try:
+            shm = SharedMemory(name=shm_name, track=False)
+        except TypeError:
+            shm = SharedMemory(name=shm_name)
+            try:
+                from multiprocessing import resource_tracker
+
+                resource_tracker.unregister(shm._name, "shared_memory")
+            except Exception:
+                pass
+        view = None
+        try:
+            view = np.ndarray(shape_tuple, dtype=dtype, buffer=shm.buf[:nbytes])
+            return self.infer_image(view, mode=mode, label=f"shm:{shm_name}")
+        finally:
+            del view
+            shm.close()
 
     def _layout_boxes(self, detections: list[dict[str, Any]]) -> list[dict[str, Any]]:
         # Full fidelity: emit every detected region with its canonical label and the
@@ -284,7 +334,16 @@ def main() -> int:
     for raw in sys.stdin:
         try:
             req = json.loads(raw)
-            result = worker.infer_path(req["image_npy"])
+            mode = str(req.get("mode", "full"))
+            if "shm" in req:
+                result = worker.infer_shm(
+                    req["shm"],
+                    req["shape"],
+                    req.get("dtype", "uint8"),
+                    mode=mode,
+                )
+            else:
+                result = worker.infer_path(req["image_npy"], mode=mode)
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)
             result = {"lines": [], "layout_boxes": [], "error": str(exc)}

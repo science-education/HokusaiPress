@@ -168,13 +168,17 @@ def _bigrams(s: str) -> set:
     return {s[i:i + 2] for i in range(len(s) - 1)}
 
 
-def title_score(title: str, text: str) -> float:
-    """Share of the title's character bigrams found in the text (0..1)."""
+def _title_score_bigrams(title: str, text_bigrams: set) -> float:
     main = title.split(" : ")[0]
     tb = _bigrams(main)
     if not tb:
         return 0.0
-    return len(tb & _bigrams(text)) / len(tb)
+    return len(tb & text_bigrams) / len(tb)
+
+
+def title_score(title: str, text: str) -> float:
+    """Share of the title's character bigrams found in the text (0..1)."""
+    return _title_score_bigrams(title, _bigrams(text))
 
 
 def format_name(rec: Record, suffix: str = "") -> str:
@@ -202,12 +206,24 @@ def page_texts(path: str, first: int = 8, last: int = 15) -> tuple[dict, str]:
     doc = pdfium.PdfDocument(path)
     try:
         n = len(doc)
-        tail = {}
-        for i in range(max(0, n - last), n):
-            tail[i + 1] = doc[i].get_textpage().get_text_bounded()
-        head = "\n".join(doc[i].get_textpage().get_text_bounded() for i in range(min(first, n)))
-        for i in range(min(first, n)):
-            tail.setdefault(i + 1, doc[i].get_textpage().get_text_bounded())
+        cache: dict[int, str] = {}
+
+        def _get_text(idx: int) -> str:
+            if idx not in cache:
+                page = doc[idx]
+                tp = page.get_textpage()
+                try:
+                    cache[idx] = tp.get_text_bounded()
+                finally:
+                    tp.close()
+                    page.close()
+            return cache[idx]
+
+        head_indices = range(min(first, n))
+        tail = {i + 1: _get_text(i) for i in range(max(0, n - last), n)}
+        head = "\n".join(_get_text(i) for i in head_indices)
+        for i in head_indices:
+            tail.setdefault(i + 1, _get_text(i))
         return tail, head
     finally:
         doc.close()
@@ -227,13 +243,26 @@ def identify(path: str, lookup=lookup_isbn, suffix: str = "") -> Proposal:
     if not isbn_pages:
         return Proposal(path, None, None, {}, 0.0, "ISBNが見つからない")
     best: tuple = (-1.0, None)
-    for isbn in isbn_pages:
+    head_bigrams = _bigrams(head)
+    colophon_isbns = [isbn for isbn in isbn_pages if isbn in colophon]
+    other_isbns = [isbn for isbn in isbn_pages if isbn not in colophon]
+    for isbn in colophon_isbns:
         rec = lookup(isbn)
         if rec is None:
             continue
-        score = title_score(rec.title, head) + (0.3 if isbn in colophon else 0.0)
+        score = _title_score_bigrams(rec.title, head_bigrams) + 0.3
         if score > best[0]:
             best = (score, rec)
+    # Non-colophon ISBNs can score at most 1.0 (title_score <= 1.0 with no bonus),
+    # so once a colophon match reaches >= 1.0 no later lookup can strictly beat it.
+    if best[0] < 1.0:
+        for isbn in other_isbns:
+            rec = lookup(isbn)
+            if rec is None:
+                continue
+            score = _title_score_bigrams(rec.title, head_bigrams)
+            if score > best[0]:
+                best = (score, rec)
     score, rec = best
     if rec is None:
         return Proposal(path, None, None, isbn_pages, 0.0, "NDLに該当なし")

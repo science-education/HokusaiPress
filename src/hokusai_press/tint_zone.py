@@ -91,6 +91,10 @@ CORNER_RADIUS_MIN_FRAC: float = 0.02
 # corners on a typical-sized scan.
 _CLOSE_PX: int = 12
 _CLOSE_ITERATIONS: int = 2
+# Downscale whole-page contour analysis to ~150-200 DPI when the page exceeds
+# _ZONE_ANALYSIS_MAX_TRIGGER_DIM, keeping exact full-res contours on smaller images.
+_ZONE_ANALYSIS_MAX_TRIGGER_DIM: int = 1800
+_ZONE_ANALYSIS_TARGET_DIM: int = 1600
 
 # Contour simplification: fraction of arc length used as epsilon for
 # cv2.approxPolyDP, capped at _MAX_APPROX_ERR_PX regardless of perimeter so a
@@ -221,10 +225,52 @@ def build_tint_zones(
         return []
 
     h, w = gray.shape[:2]
-    page_area = h * w
+    max_dim = max(h, w)
+    if max_dim > _ZONE_ANALYSIS_MAX_TRIGGER_DIM:
+        scale = _ZONE_ANALYSIS_TARGET_DIM / float(max_dim)
+        work_w = max(1, int(round(w * scale)))
+        work_h = max(1, int(round(h * scale)))
+        sx = work_w / float(w)
+        sy = work_h / float(h)
+        gray_work = cv2.resize(gray, (work_w, work_h), interpolation=cv2.INTER_AREA)
+        close_px = max(1, int(round(_CLOSE_PX * scale)))
+        pad_px = max(1, int(round(_PAD_PX * scale)))
+        work_text_boxes = (
+            [
+                (b[0] * sx, b[1] * sy, b[2] * sx, b[3] * sy, *b[4:])
+                if len(b) >= 4
+                else b
+                for b in text_boxes
+            ]
+            if text_boxes
+            else None
+        )
+        work_panels = [
+            {
+                **p,
+                "rect": (
+                    int(round(p["rect"][0] * sx)),
+                    int(round(p["rect"][1] * sy)),
+                    int(round(p["rect"][2] * sx)),
+                    int(round(p["rect"][3] * sy)),
+                ),
+            }
+            for p in panels
+        ]
+        chain_mode = cv2.CHAIN_APPROX_SIMPLE
+    else:
+        scale = sx = sy = 1.0
+        work_w, work_h = w, h
+        gray_work = gray
+        close_px = _CLOSE_PX
+        pad_px = _PAD_PX
+        work_text_boxes = text_boxes
+        work_panels = panels
+        chain_mode = cv2.CHAIN_APPROX_NONE
 
-    tint_mask = ((gray >= TINT_LO) & (gray <= TINT_HI)).astype(np.uint8)
-    if text_boxes:
+    work_area = work_h * work_w
+    tint_mask = ((gray_work >= TINT_LO) & (gray_work <= TINT_HI)).astype(np.uint8)
+    if work_text_boxes:
         # Dense body text's own anti-aliased pixels routinely land in
         # [TINT_LO, TINT_HI]; over a packed paragraph that can chain-bridge
         # through MORPH_CLOSE across enough distance to fuse a real tint
@@ -237,33 +283,34 @@ def build_tint_zones(
         # header band) still gets bridged over like any other text-stroke
         # gap, but a body paragraph far from any panel no longer offers a
         # path to bridge through.
-        text_mask = _boxes_to_mask(text_boxes, h, w)
+        text_mask = _boxes_to_mask(work_text_boxes, work_h, work_w)
         tint_mask[text_mask] = 0
     kernel = cv2.getStructuringElement(
-        cv2.MORPH_ELLIPSE, (_CLOSE_PX * 2 + 1, _CLOSE_PX * 2 + 1)
+        cv2.MORPH_ELLIPSE, (close_px * 2 + 1, close_px * 2 + 1)
     )
     closed = cv2.morphologyEx(
         tint_mask, cv2.MORPH_CLOSE, kernel, iterations=_CLOSE_ITERATIONS
     )
 
-    contours, hierarchy = cv2.findContours(closed, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+    contours, hierarchy = cv2.findContours(closed, cv2.RETR_CCOMP, chain_mode)
 
     zones: list[TintZone] = []
     claimed = [False] * len(panels)
 
     if contours:
         hier = hierarchy[0]
-        min_hole_area = max(_MIN_HOLE_AREA_PX, int(page_area * _MIN_HOLE_AREA_FRAC))
+        min_outer_area = max(1.0, 16.0 * sx * sy)
+        min_hole_area = max(_MIN_HOLE_AREA_PX * sx * sy, work_area * _MIN_HOLE_AREA_FRAC)
 
         for i, info in enumerate(hier):
             parent = info[3]
             if parent != -1:
                 continue  # a hole; collected below together with its outer parent
             outer_cnt = contours[i]
-            if cv2.contourArea(outer_cnt) < 16:
+            if cv2.contourArea(outer_cnt) < min_outer_area:
                 continue
 
-            overlap_idx = _overlapping_panel_indices(outer_cnt, panels)
+            overlap_idx = _overlapping_panel_indices(outer_cnt, work_panels)
             if not overlap_idx:
                 continue
             for idx in overlap_idx:
@@ -290,12 +337,24 @@ def build_tint_zones(
                 large_enough_share = hole_area / outer_area >= _MIN_HOLE_FRAC_OF_ZONE
                 if large_enough_share and (
                     hole_area >= min_hole_area
-                    or _hole_overlaps_text_box(hole_cnt, text_boxes)
+                    or _hole_overlaps_text_box(hole_cnt, work_text_boxes)
                 ):
                     holes.append(hole_cnt)
                 child = hier[child][0]
 
-            zone = _make_zone_from_components(gray, outer_cnt, holes, w, h)
+            zone = _make_zone_from_components(
+                gray,
+                outer_cnt,
+                holes,
+                w,
+                h,
+                work_w=work_w,
+                work_h=work_h,
+                pad_px=pad_px,
+                scale=scale,
+                sx=sx,
+                sy=sy,
+            )
             if zone is not None:
                 zones.append(zone)
 
@@ -479,17 +538,34 @@ def _hole_overlaps_text_box(
     return False
 
 
+def _scale_contour_back(
+    cnt: np.ndarray,
+    sx: float,
+    sy: float,
+    page_w: int,
+    page_h: int,
+) -> np.ndarray:
+    """Scale contour vertices from analysis resolution back to full page pixels."""
+    out = cnt.astype(np.float32)
+    out[:, 0, 0] = np.clip(np.round(out[:, 0, 0] / sx), 0, max(0, page_w - 1))
+    out[:, 0, 1] = np.clip(np.round(out[:, 0, 1] / sy), 0, max(0, page_h - 1))
+    return out.astype(np.int32)
+
+
 def _pad_and_simplify(
     cnt: np.ndarray,
     page_h: int,
     page_w: int,
     grow: bool,
+    *,
+    pad_px: int = _PAD_PX,
+    scale: float = 1.0,
 ) -> np.ndarray:
     """Dilate (grow=True, for outer contours) or erode (grow=False, for
-    holes) by _PAD_PX before approxPolyDP, removing hairline notches at
+    holes) by pad_px before approxPolyDP, removing hairline notches at
     tangent points between curves and flat edges; then simplify."""
     bx, by, bw, bh = cv2.boundingRect(cnt)
-    pad = _PAD_PX + 2
+    pad = pad_px + 2
     x0 = max(0, bx - pad); y0 = max(0, by - pad)
     x1 = min(page_w, bx + bw + pad); y1 = min(page_h, by + bh + pad)
     local = cnt.copy()
@@ -498,14 +574,17 @@ def _pad_and_simplify(
 
     mask = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
     cv2.drawContours(mask, [local], -1, 255, thickness=cv2.FILLED)
-    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (_PAD_PX * 2 + 1, _PAD_PX * 2 + 1))
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (pad_px * 2 + 1, pad_px * 2 + 1))
     mask = cv2.dilate(mask, k, iterations=1) if grow else cv2.erode(mask, k, iterations=1)
 
-    padded, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    chain_mode = cv2.CHAIN_APPROX_SIMPLE if scale < 1.0 else cv2.CHAIN_APPROX_NONE
+    padded, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, chain_mode)
     best = max(padded, key=cv2.contourArea) if padded else local
 
     peri = cv2.arcLength(best, True)
-    epsilon = max(1.5, min(_MAX_APPROX_ERR_PX, peri * _APPROX_FRAC))
+    min_err = max(0.75, 1.5 * scale)
+    max_err = max(1.0, _MAX_APPROX_ERR_PX * scale)
+    epsilon = max(min_err, min(max_err, peri * _APPROX_FRAC))
     approx = cv2.approxPolyDP(best, epsilon, True)
     approx[:, 0, 0] += x0
     approx[:, 0, 1] += y0
@@ -518,9 +597,26 @@ def _make_zone_from_components(
     holes: list[np.ndarray],
     page_w: int,
     page_h: int,
+    *,
+    work_w: int | None = None,
+    work_h: int | None = None,
+    pad_px: int = _PAD_PX,
+    scale: float = 1.0,
+    sx: float = 1.0,
+    sy: float = 1.0,
 ) -> TintZone | None:
-    outer = _pad_and_simplify(outer_cnt, page_h, page_w, grow=True)
-    hole_polys = [_pad_and_simplify(hc, page_h, page_w, grow=False) for hc in holes]
+    wh = page_h if work_h is None else work_h
+    ww = page_w if work_w is None else work_w
+    outer = _pad_and_simplify(outer_cnt, wh, ww, grow=True, pad_px=pad_px, scale=scale)
+    hole_polys = [
+        _pad_and_simplify(hc, wh, ww, grow=False, pad_px=pad_px, scale=scale)
+        for hc in holes
+    ]
+    if sx != 1.0 or sy != 1.0:
+        outer = _scale_contour_back(outer, sx, sy, page_w, page_h)
+        hole_polys = [
+            _scale_contour_back(hc, sx, sy, page_w, page_h) for hc in hole_polys
+        ]
 
     bx, by, bw, bh = cv2.boundingRect(outer)
     x0 = max(0, bx); y0 = max(0, by)
@@ -533,6 +629,10 @@ def _make_zone_from_components(
     circle_fit: tuple[float, float, float] | None = None
     if not hole_polys and _contour_circularity(outer_cnt) >= _CIRCULARITY_MIN:
         (cx, cy), r = cv2.minEnclosingCircle(outer_cnt)
+        if sx != 1.0 or sy != 1.0:
+            cx /= sx
+            cy /= sy
+            r /= 0.5 * (sx + sy)
         circle_fit = (float(cx), float(cy), float(r))
 
     if circle_fit is not None:
@@ -714,40 +814,64 @@ def tint_render_quality(
         raise ValueError("zone_mask must have the same shape as orig_gray")
 
     h, w = orig_gray.shape
-    eval_mask = np.ones((h, w), dtype=bool) if zone_mask is None else zone_mask.astype(bool).copy()
+    if zone_mask is None:
+        eval_mask = np.ones((h, w), dtype=bool)
+    elif text_boxes:
+        eval_mask = zone_mask.astype(bool).copy()
+    else:
+        eval_mask = zone_mask.astype(bool, copy=False)
     if text_boxes:
         eval_mask &= ~_boxes_to_mask(text_boxes, h, w)
 
+    ny = (h + tile - 1) // tile
+    nx = (w + tile - 1) // tile
+    ph, pw = ny * tile, nx * tile
+    if ph != h or pw != w:
+        valid_pad = np.zeros((ph, pw), dtype=bool)
+        valid_pad[:h, :w] = eval_mask
+        orig_pad = np.zeros((ph, pw), dtype=orig_gray.dtype)
+        orig_pad[:h, :w] = orig_gray
+        rend_pad = np.zeros((ph, pw), dtype=rendered_gray.dtype)
+        rend_pad[:h, :w] = rendered_gray
+    else:
+        valid_pad = eval_mask
+        orig_pad = orig_gray
+        rend_pad = rendered_gray
+
+    valid_4d = valid_pad.reshape(ny, tile, nx, tile)
+    orig_4d = orig_pad.reshape(ny, tile, nx, tile)
+    rend_4d = rend_pad.reshape(ny, tile, nx, tile)
+
+    valid_px = valid_4d.sum(axis=(1, 3), dtype=np.int64)
+    keep = valid_px > 0
+    if zone_mask is None:
+        tint_px = (
+            (orig_4d >= TINT_LO) & (orig_4d <= TINT_HI) & valid_4d
+        ).sum(axis=(1, 3), dtype=np.int64)
+        keep &= (tint_px * 2 >= valid_px)
+
+    safe_px = np.where(keep, valid_px, 1).astype(np.float64)
+    orig_sum = np.where(valid_4d, orig_4d, 0).sum(axis=(1, 3), dtype=np.float64)
+    rend_sum = np.where(valid_4d, rend_4d, 0).sum(axis=(1, 3), dtype=np.float64)
+    orig_mean = orig_sum / safe_px
+    rend_mean = rend_sum / safe_px
+    deviation = rend_mean - orig_mean
+    bad = keep & (np.abs(deviation) >= deviation_threshold)
+
     issues: list[dict] = []
-    for y0 in range(0, h, tile):
+    for ty, tx in zip(*np.nonzero(bad)):
+        y0 = int(ty) * tile
+        x0 = int(tx) * tile
         y1 = min(h, y0 + tile)
-        for x0 in range(0, w, tile):
-            x1 = min(w, x0 + tile)
-            valid = eval_mask[y0:y1, x0:x1]
-            valid_px = int(valid.sum())
-            if valid_px == 0:
-                continue
-
-            orig_tile = orig_gray[y0:y1, x0:x1]
-            rendered_tile = rendered_gray[y0:y1, x0:x1]
-            if zone_mask is None:
-                tint_px = ((orig_tile >= TINT_LO) & (orig_tile <= TINT_HI) & valid)
-                if float(tint_px.sum()) / valid_px < 0.5:
-                    continue
-
-            orig_mean = float(orig_tile[valid].mean())
-            rendered_mean = float(rendered_tile[valid].mean())
-            deviation = rendered_mean - orig_mean
-            if abs(deviation) < deviation_threshold:
-                continue
-
-            issues.append({
-                "rect": (x0, y0, x1, y1),
-                "orig_mean": orig_mean,
-                "rendered_mean": rendered_mean,
-                "deviation": deviation,
-                "kind": "too_light" if deviation > 0 else "too_dark",
-            })
+        x1 = min(w, x0 + tile)
+        dev = float(deviation[ty, tx])
+        issues.append({
+            "rect": (x0, y0, x1, y1),
+            "orig_mean": float(orig_mean[ty, tx]),
+            "rendered_mean": float(rend_mean[ty, tx]),
+            "deviation": dev,
+            "kind": "too_light" if dev > 0 else "too_dark",
+        })
 
     issues.sort(key=lambda item: abs(item["deviation"]), reverse=True)
     return issues
@@ -821,6 +945,71 @@ def _estimate_corner_radius(tint_mask: np.ndarray, h: int, w: int) -> float:
     return float(np.mean(radii)) if radii else 0.0
 
 
+def _ckmeans_1d_hist(counts: np.ndarray, k: int) -> np.ndarray:
+    """Exact optimal 1D k-means (Ckmeans) over a 256-bin histogram.
+
+    Operates strictly on occupied bins (m <= 256) using prefix sums of weight,
+    weighted value, and weighted squared value for O(1) SSE lookup.
+    Deterministic and globally optimal MSE.
+    """
+    idx = np.flatnonzero(counts)
+    m = idx.size
+    if m == 0:
+        return np.empty(0, dtype=np.float32)
+    xs = idx.astype(np.float64)
+    if k >= m:
+        return xs.astype(np.float32)
+    w = counts[idx].astype(np.float64)
+    if k == 1:
+        return np.array([np.sum(w * xs) / np.sum(w)], dtype=np.float32)
+
+    s0 = np.empty(m + 1, dtype=np.float64)
+    s1 = np.empty(m + 1, dtype=np.float64)
+    s2 = np.empty(m + 1, dtype=np.float64)
+    s0[0] = s1[0] = s2[0] = 0.0
+    np.cumsum(w, out=s0[1:])
+    np.cumsum(w * xs, out=s1[1:])
+    np.cumsum(w * xs * xs, out=s2[1:])
+
+    ds0 = s0[1:][None, :] - s0[:-1][:, None]
+    ds1 = s1[1:][None, :] - s1[:-1][:, None]
+    ds2 = s2[1:][None, :] - s2[:-1][:, None]
+    valid = np.triu(np.ones((m, m), dtype=bool))
+    cost = np.full((m, m), np.inf, dtype=np.float64)
+    safe_s0 = np.where(valid & (ds0 > 0.0), ds0, 1.0)
+    cost[valid] = np.maximum(0.0, ds2[valid] - (ds1[valid] ** 2) / safe_s0[valid])
+
+    dp = np.empty((k, m), dtype=np.float64)
+    bt = np.zeros((k, m), dtype=np.int32)
+    dp[0] = cost[0]
+    col_idx = np.arange(m)
+    for c in range(1, k):
+        prev = np.full(m, np.inf, dtype=np.float64)
+        prev[1:] = dp[c - 1, :-1]
+        cand = prev[:, None] + cost
+        best_j = np.argmin(cand, axis=0)
+        dp[c] = cand[best_j, col_idx]
+        bt[c] = best_j
+
+    centers = np.empty(k, dtype=np.float32)
+    end = m - 1
+    for c in range(k - 1, -1, -1):
+        start = int(bt[c, end]) if c > 0 else 0
+        ws = s0[end + 1] - s0[start]
+        centers[c] = (s1[end + 1] - s1[start]) / ws if ws > 0 else xs[start]
+        end = start - 1
+    return centers
+
+
+def _gray_quant_lut(centers: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return (val_lut uint8[256], idx_lut int16[256]) mapping to nearest center."""
+    vals = np.arange(256, dtype=np.float32)
+    dists = np.abs(vals[:, None] - centers[None, :])
+    idx_lut = np.argmin(dists, axis=1).astype(np.int16)
+    val_lut = np.clip(np.round(centers[idx_lut]), 0, 255).astype(np.uint8)
+    return val_lut, idx_lut
+
+
 def try_vectorize_zone(
     zone: TintZone,
     crop_gray: np.ndarray,
@@ -857,52 +1046,34 @@ def try_vectorize_zone(
 
     best_K = None
     best_centers = None
-    best_reconstructed = None
+    best_val_lut = None
 
-    if pixels.size > _VEC_TINT_KMEANS_SAMPLE_MAX:
-        step = int(np.ceil(pixels.size / _VEC_TINT_KMEANS_SAMPLE_MAX))
-        kmeans_pixels = pixels[::step]
-    else:
-        kmeans_pixels = pixels
-    data = kmeans_pixels.astype(np.float32).reshape(-1, 1)
+    counts = np.bincount(pixels, minlength=256)
     drawable_total = max(1, int(pixels.size))
+    gray_bins = np.arange(255, dtype=np.int32)
 
     for K in range(2, 7):
-        if kmeans_pixels.size < K:
+        if pixels.size < K:
             break
-        criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 10, 1.0)
-        flags = cv2.KMEANS_PP_CENTERS
-        try:
-            compactness, labels, centers = cv2.kmeans(data, K, None, criteria, 10, flags)
-        except Exception:
+        centers = _ckmeans_1d_hist(counts, K)
+        if centers.size == 0:
             continue
-
-        reconstructed = np.full_like(overlay_img, 255)
-        drawable = valid_mask & (overlay_img < 255)
-        full_pixels = overlay_img[drawable].astype(np.float32)
-        center_vals = centers.flatten().astype(np.float32)
-        best_dist = np.full(full_pixels.shape, np.inf, dtype=np.float32)
-        quantized_pixels = np.empty(full_pixels.shape, dtype=np.float32)
-        for c in center_vals:
-            dist = np.abs(full_pixels - c)
-            take = dist < best_dist
-            quantized_pixels[take] = c
-            best_dist[take] = dist[take]
-        reconstructed[drawable] = np.clip(
-            np.round(quantized_pixels), 0, 255
-        ).astype(np.uint8)
-
-        diff = np.abs(overlay_img.astype(np.int32) - reconstructed.astype(np.int32))
-        good_pixels = int(np.sum(diff[drawable] <= 15))
+        val_lut, _ = _gray_quant_lut(centers)
+        good_bins = np.abs(gray_bins - val_lut[:255].astype(np.int32)) <= 15
+        good_pixels = int(counts[:255][good_bins].sum())
 
         if (good_pixels / drawable_total) >= 0.95:
             best_K = K
             best_centers = centers
-            best_reconstructed = reconstructed
+            best_val_lut = val_lut
             break
 
-    if best_K is None:
+    if best_K is None or best_val_lut is None or best_centers is None:
         return False
+
+    drawable_mask = valid_mask & (overlay_img < 255)
+    best_reconstructed = np.full_like(overlay_img, 255)
+    best_reconstructed[drawable_mask] = cv2.LUT(overlay_img, best_val_lut)[drawable_mask]
 
     zone_h, zone_w = overlay_img.shape[:2]
     zone_area = max(1, zone_h * zone_w)
@@ -915,13 +1086,15 @@ def try_vectorize_zone(
     )
     smooth_k = _VEC_TINT_SMOOTH_RADIUS_PX * 2 + 1
     smooth_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (smooth_k, smooth_k))
-    unique_centers = sorted(best_centers.flatten())
+    unique_centers = sorted(float(c) for c in best_centers)
 
     cleaned_masks: list[tuple[int, np.ndarray]] = []
+    seen_c: set[int] = set()
     for c in unique_centers:
         c_int = int(round(c))
-        if c_int >= 255:
+        if c_int >= 255 or c_int in seen_c:
             continue
+        seen_c.add(c_int)
 
         color_mask = (best_reconstructed == c_int).astype(np.uint8)
         color_mask = cv2.morphologyEx(color_mask, cv2.MORPH_CLOSE, smooth_kernel, iterations=1)
@@ -934,7 +1107,6 @@ def try_vectorize_zone(
     if not cleaned_masks:
         return False
 
-    drawable_mask = valid_mask & (overlay_img < 255)
     assigned = np.zeros((zone_h, zone_w), dtype=bool)
     smoothed = np.full_like(overlay_img, 255)
     for c_int, color_mask in sorted(cleaned_masks, key=lambda item: int(item[1].sum()), reverse=True):
@@ -944,15 +1116,16 @@ def try_vectorize_zone(
 
     missing = drawable_mask & ~assigned
     if missing.any():
-        dist_maps = []
-        for _, color_mask in cleaned_masks:
-            if color_mask.any():
-                dist_maps.append(cv2.distanceTransform((~color_mask).astype(np.uint8), cv2.DIST_L2, 3))
-            else:
-                dist_maps.append(np.full((zone_h, zone_w), np.inf, dtype=np.float32))
-        nearest = np.argmin(np.stack(dist_maps, axis=0), axis=0)
-        for i, (c_int, _) in enumerate(cleaned_masks):
-            smoothed[missing & (nearest == i)] = c_int
+        # Single distanceTransformWithLabels replaces up to 6 full-res transforms + stack.
+        # DIST_LABEL_PIXEL labels every seed pixel (where ~assigned == 0) 1..N in row-major order.
+        _, nearest_labels = cv2.distanceTransformWithLabels(
+            (~assigned).astype(np.uint8),
+            cv2.DIST_L2,
+            3,
+            labelType=cv2.DIST_LABEL_PIXEL,
+        )
+        seed_colors = smoothed[assigned]
+        smoothed[missing] = seed_colors[nearest_labels[missing] - 1]
 
     smooth_diff = np.abs(overlay_img.astype(np.int32) - smoothed.astype(np.int32))
     smooth_good = int(np.sum(smooth_diff[drawable_mask] <= 20))
@@ -1066,40 +1239,31 @@ def _try_vectorize_flat_tone_zone(
     if small_pixels.size < 100:
         return False
 
-    sample = (
-        small_pixels[:: int(np.ceil(small_pixels.size / _VEC_TINT_KMEANS_SAMPLE_MAX))]
-        if small_pixels.size > _VEC_TINT_KMEANS_SAMPLE_MAX
-        else small_pixels
-    )
-    data = sample.astype(np.float32).reshape(-1, 1)
+    counts = np.bincount(small_pixels, minlength=256)
+    total_small = float(small_pixels.size)
+    gray_bins = np.arange(255, dtype=np.float32)
 
     best: tuple[np.ndarray, np.ndarray, float] | None = None
-    full_small = small_img[small_drawable].astype(np.float32)
     for k in range(1, _VEC_FLAT_MAX_K + 1):
-        if sample.size < k:
+        if small_pixels.size < k:
             break
-        criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 10, 1.0)
-        try:
-            _, _, centers = cv2.kmeans(
-                data, k, None, criteria, 5, cv2.KMEANS_PP_CENTERS
-            )
-        except Exception:
+        center_vals = _ckmeans_1d_hist(counts, k)
+        if center_vals.size == 0:
             continue
-        center_vals = centers.flatten().astype(np.float32)
-        labels = _nearest_gray_labels(full_small, center_vals)
-        quant = center_vals[labels]
-        good = float((np.abs(full_small - quant) <= 25).mean())
+        _, idx_lut = _gray_quant_lut(center_vals)
+        quant_bins = center_vals[idx_lut[:255]]
+        good = float(counts[:255][np.abs(gray_bins - quant_bins) <= 25.0].sum()) / total_small
         if good >= _VEC_FLAT_QUANT_GOOD_MIN:
-            best = (center_vals, labels, good)
+            best = (center_vals, idx_lut, good)
     if best is None:
         return False
 
-    center_vals, labels_1d, good = best
+    center_vals, idx_lut, good = best
     if good < _VEC_FLAT_QUANT_GOOD_MIN:
         return False
 
     label_img = np.full(small_img.shape, -1, dtype=np.int16)
-    label_img[small_drawable] = labels_1d.astype(np.int16)
+    label_img[small_drawable] = idx_lut[small_img[small_drawable]]
 
     min_area = max(
         _VEC_FLAT_MIN_COMPONENT_AREA_PX,
@@ -1137,6 +1301,14 @@ def _try_vectorize_flat_tone_zone(
             continue
         if not _flat_component_distribution_ok(overlay_img, mask):
             continue
+
+        # Loop-invariant across all connected contours of this tone level.
+        component_pixels = overlay_img[(mask > 0) & (overlay_img < 255)]
+        gray_val = (
+            float(np.median(component_pixels)) / 255.0
+            if component_pixels.size
+            else float(center_vals[label]) / 255.0
+        )
 
         contours, hierarchy = cv2.findContours(
             small_mask.astype(np.uint8), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE
@@ -1184,12 +1356,6 @@ def _try_vectorize_flat_tone_zone(
                 page_hc[:, 0, 1] += y0
                 page_holes.append(page_hc)
 
-            component_pixels = overlay_img[(mask > 0) & (overlay_img < 255)]
-            gray_val = (
-                float(np.median(component_pixels)) / 255.0
-                if component_pixels.size
-                else float(center_vals[label]) / 255.0
-            )
             vector_fills.append({
                 "gray": gray_val,
                 "contour": page_outer,
@@ -1320,11 +1486,16 @@ def _holes_inside_mask(
 
 
 def _flat_component_distribution_ok(gray: np.ndarray, mask: np.ndarray) -> bool:
-    ys, xs = np.where(mask)
-    if ys.size < _VEC_FLAT_MIN_COMPONENT_AREA_PX:
+    if int(mask.sum()) < _VEC_FLAT_MIN_COMPONENT_AREA_PX:
         return False
-    y0, y1 = int(ys.min()), int(ys.max()) + 1
-    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    row_any = mask.any(axis=1)
+    if not row_any.any():
+        return False
+    col_any = mask.any(axis=0)
+    ys = np.flatnonzero(row_any)
+    xs = np.flatnonzero(col_any)
+    y0, y1 = int(ys[0]), int(ys[-1]) + 1
+    x0, x1 = int(xs[0]), int(xs[-1]) + 1
     medians: list[float] = []
     for yy in range(y0, y1, _VEC_FLAT_TILE_PX):
         for xx in range(x0, x1, _VEC_FLAT_TILE_PX):
