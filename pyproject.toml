@@ -30,13 +30,13 @@ dependencies = [
 ocr = [
     "hybrid-ocr[pdf] @ git+https://github.com/science-education/Yomitoku_NDL-OCR-Lite.git",
     "yomitoku>=0.4.1",
-    "ndlocr-lite @ git+https://github.com/ndl-lab/ndlocr-lite.git@7fd36cd58df7df1270ac19c7231988a77ec980ab",
+    "ndlocr-lite>=2.0.0",
 ]
 # Complete Mac setup: hybrid-ocr + PyTorch for MPS (GPU) acceleration
 mac-ocr = [
     "hybrid-ocr[pdf] @ git+https://github.com/science-education/Yomitoku_NDL-OCR-Lite.git",
     "yomitoku>=0.4.1",
-    "ndlocr-lite @ git+https://github.com/ndl-lab/ndlocr-lite.git@7fd36cd58df7df1270ac19c7231988a77ec980ab",
+    "ndlocr-lite>=2.0.0",
     "torch",
     "torchvision",
 ]

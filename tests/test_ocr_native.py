@@ -3,11 +3,14 @@ import threading
 import types
 from concurrent.futures import ThreadPoolExecutor
 
+from pathlib import Path
+
 import numpy as np
 
 from hokusai_press.ocr.native import (
     NdlocrLiteEngine,
     YomitokuOCREngine,
+    _ndl_args,
 )
 
 
@@ -87,6 +90,7 @@ def test_yomitoku_native_engine_normalizes_words(monkeypatch):
 
 def test_ndlocr_native_engine_normalizes_lines_and_layout(monkeypatch):
     monkeypatch.setitem(sys.modules, "ocr", _FakeNdlModule("ocr"))
+    monkeypatch.setitem(sys.modules, "model_download", None)
 
     engine = NdlocrLiteEngine(device="cpu")
     result = engine(np.zeros((100, 100, 3), dtype=np.uint8))
@@ -153,6 +157,7 @@ def test_ndlocr_native_engine_does_not_mix_layout_boxes_across_threads(monkeypat
             }
 
     monkeypatch.setitem(sys.modules, "ocr", _PerPageNdlModule("ocr"))
+    monkeypatch.setitem(sys.modules, "model_download", None)
     engine = NdlocrLiteEngine(device="cpu")
 
     def run_page1():
@@ -214,6 +219,7 @@ def test_ndlocr_native_engine_parallel_threads_preserve_per_page_layout(monkeypa
             }
 
     monkeypatch.setitem(sys.modules, "ocr", _PerPageNdlModule("ocr"))
+    monkeypatch.setitem(sys.modules, "model_download", None)
     engine = NdlocrLiteEngine(device="cpu")
 
     def worker(page_id):
@@ -360,3 +366,65 @@ def test_oop_engine_serializes_concurrent_calls(tmp_path):
     assert r1["layout_boxes"][0]["box"] == (10.0, 0.0, 15.0, 5.0)
     assert r2["lines"][0]["text"] == "page-2"
     assert r2["layout_boxes"][0]["box"] == (20.0, 0.0, 25.0, 5.0)
+
+
+def test_ndl_args_resolves_v2_models_via_model_download(monkeypatch):
+    calls = []
+    fake_md = types.ModuleType("model_download")
+
+    def resolve_model_paths(args, bundled_dir):
+        calls.append((args, bundled_dir))
+        assert args.det_weights is None
+        assert args.rec_weights30 is None
+        assert args.rec_weights50 is None
+        assert args.rec_weights is None
+        args.det_weights = "/cache/deim-s-1024x1024-261124.onnx"
+        args.rec_weights30 = "/cache/parseq-ndl-24x256-30-tiny-499epoch-261124.onnx"
+        args.rec_weights50 = "/cache/parseq-ndl-24x384-50-tiny-278epoch-261124.onnx"
+        args.rec_weights = "/cache/parseq-ndl-24x768-100-tiny-153epoch-261124.onnx"
+
+    fake_md.resolve_model_paths = resolve_model_paths
+    monkeypatch.setitem(sys.modules, "model_download", fake_md)
+
+    base_dir = Path("/opt/ndlocr-lite")
+    args = _ndl_args(base_dir, "cuda")
+
+    assert len(calls) == 1
+    assert calls[0][1] == base_dir / "model"
+    assert args.det_weights == "/cache/deim-s-1024x1024-261124.onnx"
+    assert args.rec_weights30 == "/cache/parseq-ndl-24x256-30-tiny-499epoch-261124.onnx"
+    assert args.rec_weights50 == "/cache/parseq-ndl-24x384-50-tiny-278epoch-261124.onnx"
+    assert args.rec_weights == "/cache/parseq-ndl-24x768-100-tiny-153epoch-261124.onnx"
+    assert args.det_classes == str(base_dir / "config" / "ndl.yaml")
+    assert args.rec_classes == str(base_dir / "config" / "NDLmoji.yaml")
+    assert args.det_overlap_threshold == 0.9
+    assert args.device == "cuda"
+    assert args.enable_tcy is True
+
+    args_no_tcy = _ndl_args(base_dir, "mps", enable_tcy=False)
+    assert args_no_tcy.device == "cpu"
+    assert args_no_tcy.enable_tcy is False
+
+
+def test_ndl_args_falls_back_to_v1_filenames_without_model_download(monkeypatch):
+    monkeypatch.setitem(sys.modules, "model_download", None)
+
+    base_dir = Path("/opt/ndlocr-lite")
+    args = _ndl_args(base_dir, "cpu")
+
+    model_dir = base_dir / "model"
+    assert args.det_weights == str(model_dir / "deim-s-1024x1024.onnx")
+    assert args.rec_weights30 == str(
+        model_dir / "parseq-ndl-24x256-30-tiny-189epoch-tegaki3-r8data-202604.onnx"
+    )
+    assert args.rec_weights50 == str(
+        model_dir / "parseq-ndl-24x384-50-tiny-300epoch-tegaki3-r8data-202604.onnx"
+    )
+    assert args.rec_weights == str(
+        model_dir / "parseq-ndl-24x768-100-tiny-153epoch-tegaki3-r8data-202604.onnx"
+    )
+    assert args.det_classes == str(base_dir / "config" / "ndl.yaml")
+    assert args.rec_classes == str(base_dir / "config" / "NDLmoji.yaml")
+    assert args.det_overlap_threshold == 0.9
+    assert args.device == "cpu"
+    assert args.enable_tcy is True
