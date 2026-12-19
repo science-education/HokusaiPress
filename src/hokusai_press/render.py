@@ -965,29 +965,82 @@ def build_pdf(
     drop_set = set(getattr(document, "drop_pages", None) or [])
     drop_blank_set = set(getattr(document, "drop_blanks_before", None) or [])
 
-    by_index = dict(versos or {})
-    by_index.update((params.source.page_index, original)
-                    for params, original in zip(document.pages, originals))
+    pos_by_index = {params.source.page_index: pos for pos, params in enumerate(document.pages)}
+
+    def _get_verso(params: PageParams):
+        if not params.show_through:
+            return None
+        v_idx = params.show_through.verso
+        v_pos = pos_by_index.get(v_idx)
+        if v_pos is not None:
+            return originals[v_pos]
+        if versos:
+            return versos.get(v_idx)
+        return None
+
+    def _get_shape(pos: int) -> tuple[int, ...]:
+        if hasattr(originals, "shape_at"):
+            return originals.shape_at(pos)
+        return originals[pos].shape
+
     worker_pos: dict[int, int] = {}
-    worker_args = []
-    for pos, (params, original) in enumerate(zip(document.pages, originals)):
+    render_positions: list[int] = []
+    for pos, params in enumerate(document.pages):
         if params.source.page_index in drop_set:
             continue
-        worker_pos[pos] = len(worker_args)
-        worker_args.append((
-            params, original, document.render, builder,
-            by_index.get(params.show_through.verso) if params.show_through else None,
-        ))
-    if max_workers > 1 and len(worker_args) > 1:
+        worker_pos[pos] = len(render_positions)
+        render_positions.append(pos)
+
+    if max_workers > 1 and len(render_positions) > 1:
+        from collections import deque
         from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 
-        Executor = ProcessPoolExecutor if use_processes else ThreadPoolExecutor
-        with Executor(max_workers=max_workers) as ex:
-            encoded_pages = list(ex.map(_render_and_encode_page, worker_args))
+        if use_processes:
+            chunk_size = max(1, max_workers * 2)
+            encoded_pages = []
+            with ProcessPoolExecutor(max_workers=max_workers) as ex:
+                for start in range(0, len(render_positions), chunk_size):
+                    chunk = [
+                        (document.pages[pos], originals[pos], document.render, builder,
+                         _get_verso(document.pages[pos]))
+                        for pos in render_positions[start:start + chunk_size]
+                    ]
+                    encoded_pages.extend(ex.map(_render_and_encode_page, chunk))
+                    del chunk
+        else:
+            def _encode_pos(pos: int) -> dict:
+                params = document.pages[pos]
+                orig = originals[pos]
+                verso = _get_verso(params)
+                return _render_and_encode_page(
+                    (params, orig, document.render, builder, verso)
+                )
+
+            max_in_flight = max(1, max_workers * 2)
+            encoded_pages = []
+            pending: deque = deque()
+            with ThreadPoolExecutor(max_workers=max_workers) as ex:
+                try:
+                    for pos in render_positions:
+                        if len(pending) >= max_in_flight:
+                            encoded_pages.append(pending.popleft().result())
+                        pending.append(ex.submit(_encode_pos, pos))
+                    while pending:
+                        encoded_pages.append(pending.popleft().result())
+                except Exception:
+                    while pending:
+                        pending.popleft().cancel()
+                    raise
     else:
-        encoded_pages = [_render_and_encode_page(args) for args in worker_args]
-    orig_shapes = [original.shape for original in originals]
-    del worker_args, by_index
+        encoded_pages = []
+        for pos in render_positions:
+            params = document.pages[pos]
+            orig = originals[pos]
+            verso = _get_verso(params)
+            encoded_pages.append(
+                _render_and_encode_page((params, orig, document.render, builder, verso))
+            )
+            del orig, verso
 
     blank_pages = {}
     page_sources = []
@@ -1000,7 +1053,7 @@ def build_pdf(
                 size = (encoded["h"], encoded["w"])
             else:
                 _, (out_w, out_h), _ = compose_transform(
-                    orig_shapes[pos], params, _page_render_settings(params, document.render)
+                    _get_shape(pos), params, _page_render_settings(params, document.render)
                 )
                 size = (out_h, out_w)
             if size not in blank_pages:
@@ -1017,7 +1070,7 @@ def build_pdf(
                 and document.source_path.lower().endswith(".pdf"))
             else None
         )
-    del encoded_pages, worker_pos, orig_shapes
+    del encoded_pages, worker_pos, render_positions, pos_by_index
     if any(info is not None for info in page_sources):
         import os
         from pathlib import Path

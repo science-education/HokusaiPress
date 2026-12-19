@@ -10,7 +10,8 @@ params, so a corrected page is just re-rendered.
 from __future__ import annotations
 
 import os
-from collections import Counter, defaultdict
+import threading
+from collections import Counter, OrderedDict, defaultdict, deque
 from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import groupby
@@ -144,6 +145,154 @@ class AnalyzeResult:
             self.warnings = []
 
 
+class _LazyPageLoader:
+    """Thread-safe bounded-LRU loader for raw/oriented pages from a source file.
+
+    Keeps one PdfSource handle open so multi-pass streaming (book_streaks,
+    document_ink_profile, Phase B, show_through, build_pdf) holds only a small
+    window of raw images in RAM instead of the entire book.
+    """
+
+    def __init__(self, source_path: str, *, exact_frame: bool = False, cache_cap: int = 8):
+        self.source_path = source_path
+        self.exact_frame = exact_frame
+        self.cache_cap = max(1, cache_cap)
+        self._src = None
+        self._lock = threading.Lock()
+        self._cache: OrderedDict[int, tuple[np.ndarray, float | None]] = OrderedDict()
+
+    def _ensure_src(self):
+        with self._lock:
+            if self._src is None:
+                from .source import open_source
+                self._src = open_source(self.source_path)
+            return self._src
+
+    def __len__(self) -> int:
+        return len(self._ensure_src())
+
+    def page_sizes(self) -> list[tuple[float, float]]:
+        return self._ensure_src().page_sizes()
+
+    def close(self) -> None:
+        with self._lock:
+            src = self._src
+            self._src = None
+            self._cache.clear()
+        if src is not None:
+            src.close()
+
+    def __enter__(self) -> "_LazyPageLoader":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def load_raw(self, raw_page_index: int) -> tuple[np.ndarray, float | None]:
+        with self._lock:
+            hit = self._cache.get(raw_page_index)
+            if hit is not None:
+                self._cache.move_to_end(raw_page_index)
+                return hit
+            if self._src is None:
+                from .source import open_source
+                self._src = open_source(self.source_path)
+            src = self._src
+        # load_single acquires _PDFIUM_LOCK internally; keep cache lock narrow
+        # so cache hits never block behind unrelated decoding.
+        img, dpi = src.load_single(raw_page_index, exact_frame=self.exact_frame)
+        with self._lock:
+            self._cache[raw_page_index] = (img, dpi)
+            self._cache.move_to_end(raw_page_index)
+            while len(self._cache) > self.cache_cap:
+                self._cache.popitem(last=False)
+        return img, dpi
+
+    def load_oriented(self, ref: SourceRef) -> np.ndarray:
+        from .source import orient
+        raw, _ = self.load_raw(ref.raw_page_index)
+        return orient(raw, ref)
+
+
+class _LazyOriginals:
+    """Sequence-compatible lazy view over oriented originals backed by _LazyPageLoader."""
+
+    def __init__(
+        self,
+        loader: _LazyPageLoader,
+        pages: list[PageParams],
+        shapes: list[tuple[int, ...]] | None = None,
+    ):
+        self._loader = loader
+        self._pages = pages
+        self._shapes = shapes
+        self._by_page_index = {p.source.page_index: i for i, p in enumerate(pages)}
+
+    def __len__(self) -> int:
+        return len(self._pages)
+
+    def shape_at(self, pos: int) -> tuple[int, ...]:
+        if self._shapes is not None and 0 <= pos < len(self._shapes):
+            return self._shapes[pos]
+        return self[pos].shape
+
+    def _load(self, pos: int) -> np.ndarray:
+        return self._loader.load_oriented(self._pages[pos].source)
+
+    def __getitem__(self, idx):
+        if isinstance(idx, slice):
+            return [self._load(i) for i in range(*idx.indices(len(self._pages)))]
+        if idx < 0:
+            idx += len(self._pages)
+        if idx < 0 or idx >= len(self._pages):
+            raise IndexError(idx)
+        return self._load(idx)
+
+    def __iter__(self):
+        for i in range(len(self._pages)):
+            yield self._load(i)
+
+    def get_by_page_index(self, page_index: int) -> np.ndarray | None:
+        pos = self._by_page_index.get(page_index)
+        if pos is None:
+            return None
+        return self._load(pos)
+
+    def as_mapping(self) -> "_LazyOriginalsByIndex":
+        return _LazyOriginalsByIndex(self)
+
+    def close(self) -> None:
+        self._loader.close()
+
+
+class _LazyOriginalsByIndex:
+    """Mapping-like adapter (get / __getitem__) over _LazyOriginals keyed by page_index."""
+
+    def __init__(self, lazy: _LazyOriginals):
+        self._lazy = lazy
+
+    def get(self, page_index: int) -> np.ndarray | None:
+        return self._lazy.get_by_page_index(page_index)
+
+    def __getitem__(self, page_index: int) -> np.ndarray:
+        img = self._lazy.get_by_page_index(page_index)
+        if img is None:
+            raise KeyError(page_index)
+        return img
+
+
+def _ocr_scale_for(shape: tuple[int, ...], src_dpi: float | None) -> float:
+    from .source import OCR_DPI as _OCR_DPI
+    h, w = shape[:2]
+    if src_dpi and src_dpi > _OCR_DPI:
+        scale = _OCR_DPI / src_dpi
+    elif max(h, w) > 3000:
+        scale = 3000 / max(h, w)
+    else:
+        scale = 1.0
+    return 1.0 if scale >= 0.999 else scale
+
+
 def _prep_page(args, stages: StageOptions = StageOptions()):
     """CPU-only half of Phase B: deskew detection + upright (~0.24s, measured
     on tmp0613). Split out from _finish_page so the NPU pipeline (see
@@ -238,11 +387,17 @@ def _analyze_one_page(args, stages: StageOptions) -> tuple[PageParams, np.ndarra
     return _finish_page(args, sk, ocr_up, stages)
 
 
-def _correct_half_turns(doc, originals, worker_args, norm_pages, stages, align_nombre):
+def _correct_half_turns(
+    doc, originals, worker_args, norm_pages, stages, align_nombre,
+    *, lazy_loader: "_LazyPageLoader | None" = None,
+    ocr_config: tuple | None = None,
+    reoriented: "set[int] | None" = None,
+):
     """Use page furniture and isolated captions to check the initial OCR direction."""
     import cv2
     from copy import deepcopy
     from . import nombre, orientation
+    from .source import _downscale_for_ocr, orient
 
     by_index = {p.source.page_index: p for p in norm_pages}
     captions = {
@@ -252,15 +407,25 @@ def _correct_half_turns(doc, originals, worker_args, norm_pages, stages, align_n
     }
     caption_counts = Counter(c.ocr_text for c in captions.values())
     changes = {}
-    for i, (page, args) in enumerate(zip(doc.pages, worker_args)):
+    is_lazy = worker_args is None and lazy_loader is not None
+    items = (
+        ((i, page, None) for i, page in enumerate(doc.pages))
+        if is_lazy
+        else ((i, page, args) for i, (page, args) in enumerate(zip(doc.pages, worker_args)))
+    )
+    for i, page, args in items:
         if page.blank:
             continue
-        source, original, ocr_img, dpi, reoriented, *ocr_args = args
+        source = page.source if is_lazy else args[0]
         caption = None
         if source.rotate in (90, 270):
             position = orientation.folio_position(source.page_index, by_index)
             if position is None:
                 continue
+            if is_lazy:
+                original = lazy_loader.load_oriented(source)
+            else:
+                original = args[1]
             gray = cv2.cvtColor(original, cv2.COLOR_BGR2GRAY)
             if not orientation.folio_points_to_half_turn(
                 _apply_deskew(gray, page.deskew.angle_deg), position
@@ -274,12 +439,21 @@ def _correct_half_turns(doc, originals, worker_args, norm_pages, stages, align_n
             if (caption.ocr_conf is None or caption.ocr_conf >= 0.88
                     or caption_counts[text] > 1 or not orientation.mixed_japanese_caption(text)):
                 continue
+            original = lazy_loader.load_oriented(source) if is_lazy else args[1]
         else:
             continue
+        if is_lazy:
+            raw, dpi = lazy_loader.load_raw(source.raw_page_index)
+            raw_ocr, scale = _downscale_for_ocr(raw, dpi)
+            ocr_img = orient(raw_ocr, source, scale)
+            reor = reoriented or set()
+            ocr_args = ocr_config or ()
+        else:
+            source, original, ocr_img, dpi, reor, *ocr_args = args
         rotated_source = replace(source, rotate=(source.rotate + 180) % 360)
         rotated_args = (rotated_source, cv2.rotate(original, cv2.ROTATE_180),
                         cv2.rotate(ocr_img, cv2.ROTATE_180), dpi,
-                        reoriented | {source.page_index}, *ocr_args)
+                        reor | {source.page_index}, *ocr_args)
         rotated, image, _ = _analyze_one_page(rotated_args, stages)
         if Flag.OCR_FAILED in rotated.flags:
             continue
@@ -295,7 +469,9 @@ def _correct_half_turns(doc, originals, worker_args, norm_pages, stages, align_n
         if page.margin and rotated.margin:
             rotated.margin.tinted = page.margin.tinted
         changes[source.page_index] = rotated
-        doc.pages[i], originals[i] = rotated, image
+        doc.pages[i] = rotated
+        if not is_lazy:
+            originals[i] = image
     if not changes:
         return None
     # Fit the corrected scans in the existing book geometry. The reference
@@ -309,14 +485,22 @@ def _correct_half_turns(doc, originals, worker_args, norm_pages, stages, align_n
     elif stages.output.normalize_margins:
         margin_mod.normalize_margins_pass1(context, doc.render.output_margin_mm)
     if stages.output.normalize_margins:
-        _apply_edge_folio_protection(context, originals_by_idx={
-            p.source.page_index: img for p, img in zip(doc.pages, originals)
-            if p.source.page_index in changes
-        })
+        if is_lazy:
+            changed_imgs = {
+                p.source.page_index: originals[idx]
+                for idx, p in enumerate(doc.pages)
+                if p.source.page_index in changes
+            }
+        else:
+            changed_imgs = {
+                p.source.page_index: img for p, img in zip(doc.pages, originals)
+                if p.source.page_index in changes
+            }
+        _apply_edge_folio_protection(context, originals_by_idx=changed_imgs)
     return nombre.refresh_gap_warnings(context)
 
 
-def _analyze_pages_npu_pipelined(worker_args, stages: StageOptions | None = None):
+def _analyze_pages_npu_pipelined(worker_args, stages: StageOptions | None = None, *, on_result=None):
     """Deskew-prefetch + postprocess pipeline for an NPU-class device: exactly
     ONE OCR call is ever in flight (the NPU driver crashes under concurrent
     inference requests -- see analyze_document), while CPU-only deskew of the
@@ -360,7 +544,8 @@ def _analyze_pages_npu_pipelined(worker_args, stages: StageOptions | None = None
     th = threading.Thread(target=producer, daemon=True)
     th.start()
     try:
-        results = []
+        results = [] if on_result is None else None
+        emit = on_result if on_result is not None else results.append
         if not use_split_post:
             while True:
                 kind, payload = prep_q.get()
@@ -369,7 +554,7 @@ def _analyze_pages_npu_pipelined(worker_args, stages: StageOptions | None = None
                 if kind == "error":
                     raise payload
                 args, sk, ocr_up = payload
-                results.append(finish(args, sk, ocr_up))
+                emit(finish(args, sk, ocr_up))
             return results
 
         pending: deque = deque()
@@ -384,10 +569,10 @@ def _analyze_pages_npu_pipelined(worker_args, stages: StageOptions | None = None
                     args, sk, ocr_up = payload
                     regions, cflags = ocr(args, ocr_up)
                     while len(pending) >= 2:
-                        results.append(pending.popleft().result())
+                        emit(pending.popleft().result())
                     pending.append(post_ex.submit(post, args, sk, regions, cflags))
                 while pending:
-                    results.append(pending.popleft().result())
+                    emit(pending.popleft().result())
             except Exception:
                 while pending:
                     pending.popleft().cancel()
@@ -396,6 +581,486 @@ def _analyze_pages_npu_pipelined(worker_args, stages: StageOptions | None = None
     finally:
         stop.set()
         th.join()
+
+
+def _analyze_document_streaming(
+    path: str,
+    *,
+    doc: Document,
+    prof: dict,
+    decision: LayoutDecision,
+    model_dir: str,
+    device: str,
+    ocr_engine: str,
+    layout_engine: str | None,
+    text_engine: str | None,
+    use_ocr: bool,
+    learned_model: Optional[dict],
+    layout_provider,
+    openvino_cache_dir: Optional[str],
+    runtime: str | None,
+    pages: "set[int] | None",
+    max_workers: int,
+    keep_orientation: bool,
+    stored_pages: "dict[int, PageParams] | list[PageParams] | None",
+    align_nombre: bool,
+    stages: StageOptions,
+) -> AnalyzeResult:
+    """Bounded-memory analyze_document() path for single-page documents.
+
+    Holds only a small LRU window of raw pages and a bounded Phase B in-flight
+    window, returning a _LazyOriginals view instead of all full-res arrays.
+    """
+    import statistics
+    import cv2
+
+    from . import nombre as nombre_mod
+    from . import nombre_reader as nombre_reader_mod
+    from . import orientation as orient_mod
+    from .model import Region, RegionKind
+    from .source import (
+        _downscale_for_ocr,
+        find_paper,
+        find_paper_by_book_size,
+        find_paper_on_black_bed,
+        orient,
+    )
+    from .streak import book_streaks, streak_warning
+
+    loader = _LazyPageLoader(path, exact_frame=stages.output.corrected_input)
+    try:
+        t = perf_counter()
+        n_total = len(loader)
+        selected_indices = (
+            [i for i in range(n_total) if i in pages]
+            if pages is not None else list(range(n_total))
+        )
+        page_sizes = loader.page_sizes()
+        total_pages: int | None = (
+            len(selected_indices) if pages is None else (len(page_sizes) if page_sizes else None)
+        )
+        raw_meta: dict[int, tuple[int, int, float | None]] = {}
+
+        # Phase A1: streaming book-wide scanner-streak detection.
+        found_streaks: dict[int, list[list[float]]] = {}
+        if not stages.output.corrected_input:
+            stored_streaks = {}
+            if pages is not None and stored_pages:
+                cands = stored_pages.values() if isinstance(stored_pages, dict) else stored_pages
+                stored_streaks = {
+                    p.source.page_index: p.source.streaks for p in cands if p.source.streaks
+                }
+            if stored_streaks:
+                found_streaks = stored_streaks
+            else:
+                def _raw_gray_iter():
+                    for i in selected_indices:
+                        raw, dpi = loader.load_raw(i)
+                        raw_meta[i] = (raw.shape[0], raw.shape[1], dpi)
+                        yield i, (cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY) if raw.ndim == 3 else raw)
+
+                def _load_raw_gray(i: int):
+                    raw, _ = loader.load_raw(i)
+                    return cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY) if raw.ndim == 3 else raw
+
+                found_streaks = book_streaks(_raw_gray_iter(), page_loader=_load_raw_gray)
+        prof["raster"] += perf_counter() - t
+
+        stored_map: dict[int, PageParams] | None = None
+        if (pages is not None and stored_pages and stages.crop_paper
+                and not stages.output.corrected_input):
+            cand_map = (
+                dict(stored_pages)
+                if isinstance(stored_pages, dict)
+                else {p.source.page_index: p for p in stored_pages}
+            )
+            if any(p.output_stages and not p.output_stages.normalize_margins for p in cand_map.values()):
+                cand_map = {}
+            if total_pages is not None and total_pages > 0:
+                if all(i in cand_map for i in range(total_pages)):
+                    stored_map = cand_map
+            elif (
+                len(cand_map) > len(selected_indices)
+                and set(cand_map.keys()) == set(range(len(cand_map)))
+            ):
+                stored_map = cand_map
+                total_pages = len(cand_map)
+
+        # Ensure raw_meta is populated when book_streaks was skipped and we need dimensions.
+        dominant_landscape: bool | None = None
+        if len(page_sizes) >= 3:
+            dominant_landscape = sum(pw > ph for pw, ph in page_sizes) * 2 > len(page_sizes)
+        elif len(selected_indices) >= 3:
+            for i in selected_indices:
+                if i not in raw_meta:
+                    raw, dpi = loader.load_raw(i)
+                    raw_meta[i] = (raw.shape[0], raw.shape[1], dpi)
+            is_landscape = [raw_meta[i][1] > raw_meta[i][0] for i in selected_indices]
+            dominant_landscape = sum(is_landscape) * 2 > len(selected_indices)
+
+        book_pt: tuple[float, float] | None = None
+        if dominant_landscape is not None:
+            pts = [
+                (float(pw), float(ph)) for pw, ph in page_sizes
+                if (pw > ph) == dominant_landscape and pw > 0 and ph > 0
+            ]
+            if len(pts) >= 3:
+                book_pt = (statistics.median(p[0] for p in pts), statistics.median(p[1] for p in pts))
+            else:
+                for i in selected_indices:
+                    if i not in raw_meta:
+                        raw, dpi = loader.load_raw(i)
+                        raw_meta[i] = (raw.shape[0], raw.shape[1], dpi)
+                px_pts = [
+                    (raw_meta[i][1] * 72.0 / raw_meta[i][2], raw_meta[i][0] * 72.0 / raw_meta[i][2])
+                    for i in selected_indices
+                    if (raw_meta[i][1] > raw_meta[i][0]) == dominant_landscape
+                    and raw_meta[i][2] and raw_meta[i][2] > 0
+                ]
+                if len(px_pts) >= 3:
+                    book_pt = (
+                        statistics.median(p[0] for p in px_pts),
+                        statistics.median(p[1] for p in px_pts),
+                    )
+
+        # Phase A2: per-page paper/orientation detection + streaming ink profile.
+        sources_by_idx: dict[int, SourceRef] = {}
+        dpis_by_idx: dict[int, float | None] = {}
+        reoriented: set[int] = set()
+        orient_engine = None
+        t = perf_counter()
+
+        def _oriented_gray_iter():
+            nonlocal orient_engine
+            for i in selected_indices:
+                raw, dpi = loader.load_raw(i)
+                raw_h, raw_w = raw.shape[:2]
+                scale = _ocr_scale_for(raw.shape, dpi)
+                s = SourceRef(path=path, page_index=i, ocr_scale=scale)
+                st = found_streaks.get(i)
+                if st:
+                    s.streaks = [[float(p), int(wd)] for p, wd in st]
+                if pages is not None and stored_map is not None:
+                    sp = stored_map.get(i)
+                    if sp is not None:
+                        if stages.crop_paper and sp.source.paper is not None:
+                            s.paper = list(sp.source.paper)
+                        s.rotate = 0 if keep_orientation else int(sp.source.rotate or 0)
+                        if sp.source.rotate in (90, 270) and sp.review_status in (
+                            ReviewStatus.AUTO, ReviewStatus.NEEDS_REVIEW,
+                        ):
+                            exp_wh = _expected_px(book_pt, dpi)
+                            paper = find_paper_on_black_bed(raw, *exp_wh) if exp_wh else None
+                            if paper is not None:
+                                s.paper = paper
+                                s.rotate = 0
+                        if s.rotate:
+                            reoriented.add(i)
+                elif dominant_landscape is not None and (stages.crop_paper or not keep_orientation):
+                    landscape = raw_w > raw_h
+                    exp_wh = _expected_px(book_pt, dpi)
+                    box = None
+                    used_size_fallback = False
+                    # Match non-streaming behavior: paper detection sees streak-painted pixels.
+                    raw_for_paper = orient(raw, SourceRef(path=path, page_index=i, streaks=s.streaks)) if s.streaks else raw
+                    if stages.crop_paper and landscape != dominant_landscape:
+                        if exp_wh is not None:
+                            box = find_paper_on_black_bed(raw_for_paper, *exp_wh)
+                        if box is None:
+                            box = find_paper(raw_for_paper)
+                    if stages.crop_paper and exp_wh is not None:
+                        exp_w, exp_h = exp_wh
+                        if box is None:
+                            cur_w, cur_h = float(raw_w), float(raw_h)
+                        else:
+                            pw, ph = box[2] - box[0], box[3] - box[1]
+                            cur_w, cur_h = (pw, ph) if ((pw > ph) == (exp_w > exp_h)) else (ph, pw)
+                        if _needs_paper_size_fallback(raw_w, raw_h, cur_w, cur_h, exp_w, exp_h):
+                            fb = find_paper_by_book_size(raw_for_paper, exp_w, exp_h)
+                            if fb is not None:
+                                box = fb
+                                used_size_fallback = True
+                    if box is not None:
+                        s.paper = box
+                        pw, ph = box[2] - box[0], box[3] - box[1]
+                        landscape = pw > ph
+                    if (landscape != dominant_landscape or used_size_fallback) and not keep_orientation:
+                        cands = (0, 180) if landscape == dominant_landscape else (90, 270)
+                        if use_ocr:
+                            if orient_engine is None:
+                                from .ocr import get_ocr_engine
+
+                                orient_engine = get_ocr_engine(
+                                    ocr_engine, model_dir=model_dir, device=device,
+                                    openvino_cache_dir=openvino_cache_dir,
+                                    runtime=runtime, layout_engine=layout_engine,
+                                    text_engine=text_engine,
+                                )
+                            raw_ocr, scale = _downscale_for_ocr(raw, dpi)
+                            s.ocr_scale = scale
+                            s.rotate, _ = orient_mod.choose_rotation(
+                                orient(raw_ocr, s, scale), orient_engine, candidates=cands,
+                            )
+                        else:
+                            s.rotate = cands[0]
+                        if s.rotate:
+                            reoriented.add(i)
+                sources_by_idx[i] = s
+                dpis_by_idx[i] = dpi
+                oriented = orient(raw, s)
+                yield cv2.cvtColor(oriented, cv2.COLOR_BGR2GRAY) if oriented.ndim == 3 else oriented
+
+        doc.render.ink_valley, doc.render.soft_edge_ink = margin_mod.document_ink_profile(
+            _oriented_gray_iter()
+        )
+        prof["margin"] += perf_counter() - t
+
+        # Phase B: bounded in-flight analysis; drop each full-res page immediately.
+        npu_class = {"qnn", "npu", "openvino-auto", "mps"}
+        is_npu = device.lower() in npu_class
+        effective_workers = 1 if is_npu else max_workers
+        reader_enabled = stages.folio_reader and os.environ.get("HOKUSAI_DISABLE_NOMBRE_READER") != "1"
+        will_run_guided = (
+            align_nombre
+            and reader_enabled
+            and pages is None
+            and len(selected_indices) >= nombre_reader_mod.GUIDED_MIN_MATCH_PAGES
+        )
+        ocr_config = (
+            model_dir, device, ocr_engine, layout_engine, text_engine,
+            use_ocr, layout_provider, openvino_cache_dir, runtime,
+        )
+
+        def _load_phase_b_args(i: int):
+            s = sources_by_idx[i]
+            raw, dpi = loader.load_raw(i)
+            original = orient(raw, s)
+            raw_ocr, scale = _downscale_for_ocr(raw, dpi)
+            s.ocr_scale = scale
+            ocr_img = orient(raw_ocr, s, scale)
+            return (s, original, ocr_img, dpi, reoriented, *ocr_config)
+
+        def _load_and_analyze_one(i: int):
+            return _analyze_one_page(_load_phase_b_args(i), stages)
+
+        margins = []
+        heights: list[int] = []
+        widths: list[int] = []
+        oriented_shapes: list[tuple[int, ...]] = []
+        tint_stats = []
+
+        def _read_legacy_nombre(params: PageParams, original: np.ndarray, h: int, w: int) -> None:
+            if not params.margin or not params.margin.content:
+                return
+            deskewed = _apply_deskew(original, params.deskew.angle_deg)
+            extra = [
+                r.box for r in params.regions
+                if getattr(r, "layout_label", None) == "page_number"
+            ]
+            try:
+                rcands = nombre_reader_mod.read_folio_candidates(
+                    deskewed, params.margin.content, h, w, extra_boxes=extra)
+            except Exception:
+                rcands = []
+            params._nombre_candidates = [
+                (
+                    c.band,
+                    c.kind,
+                    c.value,
+                    Region(kind=RegionKind.TEXT, box=c.box, source="nombre_reader",
+                           ocr_text=c.text, ocr_conf=c.conf),
+                )
+                for c in rcands
+            ]
+
+        def _collect_page_result(item) -> None:
+            params, original, mg = item
+            h, w = original.shape[:2]
+            if reader_enabled and not will_run_guided:
+                _read_legacy_nombre(params, original, h, w)
+            tint_stats.append(margin_mod.compute_page_tint_stats(original))
+            heights.append(h)
+            widths.append(w)
+            oriented_shapes.append(original.shape)
+            doc.pages.append(params)
+            margins.append(mg)
+
+        t = perf_counter()
+        if is_npu and len(selected_indices) > 1:
+            _analyze_pages_npu_pipelined(
+                (_load_phase_b_args(i) for i in selected_indices),
+                stages,
+                on_result=_collect_page_result,
+            )
+        elif effective_workers > 1 and len(selected_indices) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+
+            max_in_flight = max(1, effective_workers + 2)
+            pending: deque = deque()
+            with ThreadPoolExecutor(max_workers=effective_workers) as ex:
+                try:
+                    for i in selected_indices:
+                        if len(pending) >= max_in_flight:
+                            _collect_page_result(pending.popleft().result())
+                        pending.append(ex.submit(_load_and_analyze_one, i))
+                    while pending:
+                        _collect_page_result(pending.popleft().result())
+                except Exception:
+                    while pending:
+                        pending.popleft().cancel()
+                    raise
+        else:
+            for i in selected_indices:
+                _collect_page_result(_load_and_analyze_one(i))
+        prof["phase_b"] += perf_counter() - t
+
+        lazy_originals = _LazyOriginals(loader, doc.pages, shapes=oriented_shapes)
+        orig_by_idx = lazy_originals.as_mapping()
+
+        for params, is_out in zip(
+            doc.pages, deskew_mod.flag_skew_outliers([p.deskew for p in doc.pages])
+        ):
+            if is_out:
+                params.flags.append(Flag.DESKEW_LOW_CONF)
+
+        t = perf_counter()
+        warnings = []
+        if not stages.output.corrected_input:
+            warnings = nombre_mod.resolve(doc.pages, heights, widths, total_pages=total_pages)
+        w = streak_warning({p.source.page_index: getattr(p, "_streaks", []) for p in doc.pages})
+        if w:
+            warnings.append(w)
+
+        if stages.output.normalize_margins:
+            for params, flag in zip(doc.pages, margin_mod.align_margins(margins)):
+                if flag is not None and not params.blank:
+                    params.flags.append(flag)
+        for params, is_tinted in zip(doc.pages, margin_mod.detect_tinted_pages(doc.pages, tint_stats)):
+            if params.margin is not None:
+                params.margin.tinted = is_tinted
+        if pages is not None and stored_map is not None:
+            combined = dict(stored_map)
+            for params in doc.pages:
+                combined[params.source.page_index] = params
+            norm_pages = [combined[idx] for idx in sorted(combined)]
+        else:
+            norm_pages = doc.pages
+
+        if stages.output.normalize_margins:
+            margin_mod.normalize_margins_pass1(norm_pages, doc.render.output_margin_mm)
+            if align_nombre and will_run_guided:
+                t_folio = perf_counter()
+                guided = nombre_reader_mod.localize_folios_guided(
+                    norm_pages,
+                    source_path=path,
+                    max_workers=effective_workers,
+                )
+                prof["folio_align"] += perf_counter() - t_folio
+                if guided.get("applied"):
+                    gap_w = nombre_mod.refresh_gap_warnings(norm_pages)
+                    warnings = [msg for msg in warnings if "page(s) may be missing" not in msg] + gap_w
+                else:
+                    for params, h, w in zip(doc.pages, heights, widths):
+                        _read_legacy_nombre(params, lazy_originals.get_by_page_index(params.source.page_index), h, w)
+                    gap_w = nombre_mod.resolve(doc.pages, heights, widths, total_pages=total_pages)
+                    warnings = [msg for msg in warnings if "page(s) may be missing" not in msg] + gap_w
+
+        if stages.output.normalize_margins or (stages.output.insert_blanks and pages is None):
+            from .duplex import (
+                align_illustrated_folios,
+                apply_duplex_skew_exceptions,
+                detect_blank_insertions,
+                determine_duplex_pairing,
+                logical_page_indices,
+            )
+            pairing = determine_duplex_pairing(norm_pages)
+            ins = None
+            if stages.output.insert_blanks and pages is None:
+                ins = detect_blank_insertions(norm_pages, pairing, orig_by_idx.__getitem__)
+                doc.blank_insert_before = ins["insert_before"]
+                if ins.get("gaps"):
+                    slots = logical_page_indices(norm_pages, ins["insert_before"])
+                    pairing = determine_duplex_pairing(norm_pages, logical_indices=slots)
+
+            if stages.output.normalize_margins and stages.deskew and pairing.known:
+                skew_changes = apply_duplex_skew_exceptions(
+                    norm_pages, pairing, orig_by_idx.get,
+                    remove_shadows=stages.output.remove_shadows,
+                )
+                if skew_changes:
+                    changed_idxs = {c["page_index"] for c in skew_changes}
+                    for p in doc.pages:
+                        if p.source.page_index not in changed_idxs:
+                            continue
+                        img = orig_by_idx[p.source.page_index]
+                        if use_ocr and not (ins and ins.get("gaps")):
+                            ocr_up = _apply_deskew(img, p.deskew.angle_deg)
+                            new_regs, _ = content_mod.analyze(
+                                img, ocr_up, p.source, model_dir=model_dir,
+                                device=device, ocr_engine=ocr_engine,
+                                layout_engine=layout_engine, text_engine=text_engine,
+                                use_ocr=use_ocr, layout_provider=layout_provider,
+                                openvino_cache_dir=openvino_cache_dir, runtime=runtime,
+                                remove_shadows=stages.output.remove_shadows,
+                                remove_highlighter=stages.output.remove_highlighter,
+                                ocr_dpi=p.dpi or OCR_DPI,
+                            )
+                            p.regions = new_regs
+                        old_margin = p.margin
+                        _, p.margin = compute_margin(
+                            img, p.deskew, p.regions, p.dpi,
+                            remove_shadows=stages.output.remove_shadows,
+                        )
+                        if old_margin is not None and p.margin is not None:
+                            p.margin.tinted = old_margin.tinted
+                            if old_margin.nombre_source != "geom":
+                                p.margin.nombre_box = old_margin.nombre_box
+                                p.margin.nombre_source = old_margin.nombre_source
+
+            if stages.output.normalize_margins:
+                if align_nombre:
+                    margin_mod.normalize_margins(
+                        norm_pages, doc.render.output_margin_mm, insert_before=doc.blank_insert_before,
+                    )
+                else:
+                    margin_mod.normalize_margins_pass1(norm_pages, doc.render.output_margin_mm)
+                _apply_edge_folio_protection(norm_pages, load_image=orig_by_idx.get)
+                if align_nombre:
+                    align_illustrated_folios(norm_pages, orig_by_idx.get)
+
+        if use_ocr and not keep_orientation:
+            updated_gaps = _correct_half_turns(
+                doc, lazy_originals, None, norm_pages, stages, align_nombre,
+                lazy_loader=loader, ocr_config=ocr_config, reoriented=reoriented,
+            )
+            if updated_gaps is not None:
+                warnings = [w for w in warnings if "page(s) may be missing" not in w] + updated_gaps
+        prof["nombre+normalize"] += perf_counter() - t
+
+        if learned_model:
+            from . import learn
+
+            for params in doc.pages:
+                label, conf = learn.predict(learned_model, learn.page_features(params))
+                if label and learn.is_confident(conf):
+                    params.page_kind = PageKind(label)
+                elif Flag.KIND_BORDERLINE not in params.flags:
+                    params.flags.append(Flag.KIND_BORDERLINE)
+
+        for params in doc.pages:
+            params.review_status = (
+                ReviewStatus.NEEDS_REVIEW if params.flags else ReviewStatus.AUTO
+            )
+        from .review_detection import flag_positions
+
+        flag_positions(norm_pages, doc.blank_insert_before)
+        return AnalyzeResult(
+            document=doc, originals=lazy_originals, warnings=warnings,
+            profile=dict(prof), layout_decision=decision,
+        )
+    except Exception:
+        loader.close()
+        raise
 
 
 def analyze_document(
@@ -419,6 +1084,7 @@ def analyze_document(
     spread: SpreadOptions = SpreadOptions(),
     spread_reference: tuple[SourceRef, ...] = (),
     stored_layout: str | None = None,
+    stream_originals: bool = False,
 ) -> AnalyzeResult:
     from .source import load_page
     from .spread import inspect_source, probe_scan_layout, split_spreads
@@ -497,6 +1163,18 @@ def analyze_document(
                 matches = ref.source_page_index is None
             if not matches:
                 raise ValueError("spread settings differ from stored pages; run the whole document")
+    if stream_originals and not plan:
+        return _analyze_document_streaming(
+            path, doc=doc, prof=prof, decision=decision,
+            model_dir=model_dir, device=device, ocr_engine=ocr_engine,
+            layout_engine=layout_engine, text_engine=text_engine,
+            use_ocr=use_ocr, learned_model=learned_model,
+            layout_provider=layout_provider,
+            openvino_cache_dir=openvino_cache_dir, runtime=runtime,
+            pages=pages, max_workers=max_workers,
+            keep_orientation=keep_orientation, stored_pages=stored_pages,
+            align_nombre=align_nombre, stages=stages,
+        )
     frames = load_page(path, pages, exact_frame=stages.output.corrected_input,
                        prepare_ocr=False) if plan else (
         load_page(path, pages, exact_frame=True) if stages.output.corrected_input
@@ -1040,59 +1718,64 @@ def run(
                               stored_pages=existing_pages,
                               align_nombre=align_nombre, stages=stages, spread=spread,
                               spread_reference=spread_reference,
-                              stored_layout=stored_layout)
-    if show_through:
-        from .show_through import estimate_document
+                              stored_layout=stored_layout,
+                              stream_originals=True)
+    try:
+        if show_through:
+            from .show_through import estimate_document
+
+            t = perf_counter()
+            estimate_document(result.document.pages, lambda i: result.originals[i])
+            result.profile["show_through"] = perf_counter() - t
+        t = perf_counter()
+        store = Store(db_path)
+        try:
+            meta = store.get_doc_meta(doc_id)
+            saved_meta = dict(meta)
+            cover_bytes = None
+            if pages is None:
+                finish.configure(store, doc_id, meta, output_slots(result.document, dropped=True),
+                                 drop=drop_pages, cover_image=cover_image, cover_fit=cover_fit,
+                                 blank_back=cover_blank_back, keep_unset=False)
+                finish.apply_drop(result.document, meta)
+                if meta.get(finish.COVER_KEY):
+                    cover_bytes = store.get_doc_asset(doc_id, finish.COVER_ASSET)
+                store.replace_doc_pages(doc_id, result.document.pages)
+                # parameter-profile features (docs/PARAM_PROFILE_PLAN.md): geometry /
+                # structure / statistics only, never OCR text. Only on a full run -- a
+                # --pages subset must not overwrite the whole-book profile.
+                _save_profile(store, doc_id, result)
+                if result.document.blank_insert_before or "blank_insert_before" in meta:
+                    meta["blank_insert_before"] = result.document.blank_insert_before
+            else:
+                # Keys retain the book-wide numbering in a --pages subset.
+                store.upsert_pages(doc_id, result.document.pages)
+            meta["highlighter_stroke_adjust"] = highlighter_stroke_adjust
+            if figure_tone != "auto" or "figure_tone" in meta:
+                meta["figure_tone"] = figure_tone
+            if result.layout_decision is not None and (pages is None or "scan_layout" not in meta):
+                meta["scan_layout"] = {
+                    "layout": result.layout_decision.layout,
+                    "method": result.layout_decision.method,
+                    "probe_pages": result.layout_decision.probe_pages,
+                    "spread_votes": result.layout_decision.spread_votes,
+                }
+            if meta != saved_meta:
+                store.set_doc_meta(doc_id, meta)
+        finally:
+            store.close()
+        result.profile["db"] = perf_counter() - t
 
         t = perf_counter()
-        estimate_document(result.document.pages, lambda i: result.originals[i])
-        result.profile["show_through"] = perf_counter() - t
-    t = perf_counter()
-    store = Store(db_path)
-    try:
-        meta = store.get_doc_meta(doc_id)
-        saved_meta = dict(meta)
-        cover_bytes = None
+        result.document.render.highlighter_stroke_adjust = highlighter_stroke_adjust
+        result.document.render.figure_tone = figure_tone
+        build_pdf(result.document, result.originals, out_pdf)
         if pages is None:
-            finish.configure(store, doc_id, meta, output_slots(result.document, dropped=True),
-                             drop=drop_pages, cover_image=cover_image, cover_fit=cover_fit,
-                             blank_back=cover_blank_back, keep_unset=False)
-            finish.apply_drop(result.document, meta)
-            if meta.get(finish.COVER_KEY):
-                cover_bytes = store.get_doc_asset(doc_id, finish.COVER_ASSET)
-            store.replace_doc_pages(doc_id, result.document.pages)
-            # parameter-profile features (docs/PARAM_PROFILE_PLAN.md): geometry /
-            # structure / statistics only, never OCR text. Only on a full run -- a
-            # --pages subset must not overwrite the whole-book profile.
-            _save_profile(store, doc_id, result)
-            if result.document.blank_insert_before or "blank_insert_before" in meta:
-                meta["blank_insert_before"] = result.document.blank_insert_before
-        else:
-            # Keys retain the book-wide numbering in a --pages subset.
-            store.upsert_pages(doc_id, result.document.pages)
-        meta["highlighter_stroke_adjust"] = highlighter_stroke_adjust
-        if figure_tone != "auto" or "figure_tone" in meta:
-            meta["figure_tone"] = figure_tone
-        if result.layout_decision is not None and (pages is None or "scan_layout" not in meta):
-            meta["scan_layout"] = {
-                "layout": result.layout_decision.layout,
-                "method": result.layout_decision.method,
-                "probe_pages": result.layout_decision.probe_pages,
-                "spread_votes": result.layout_decision.spread_votes,
-            }
-        if meta != saved_meta:
-            store.set_doc_meta(doc_id, meta)
+            finish.add_cover(out_pdf, meta, cover_bytes)
+        result.profile["render+pdf"] = perf_counter() - t
     finally:
-        store.close()
-    result.profile["db"] = perf_counter() - t
-
-    t = perf_counter()
-    result.document.render.highlighter_stroke_adjust = highlighter_stroke_adjust
-    result.document.render.figure_tone = figure_tone
-    build_pdf(result.document, result.originals, out_pdf)
-    if pages is None:
-        finish.add_cover(out_pdf, meta, cover_bytes)
-    result.profile["render+pdf"] = perf_counter() - t
+        if hasattr(result.originals, "close"):
+            result.originals.close()
     flagged = [p.source.page_index for p in result.document.pages if p.needs_review()]
     return {
         "doc_id": doc_id,
@@ -1115,8 +1798,13 @@ def _save_profile(store, doc_id: str, result) -> None:
     from . import profile as profile_mod
 
     pages = result.document.pages
-    widths = [o.shape[1] for o in result.originals]
-    heights = [o.shape[0] for o in result.originals]
+    if hasattr(result.originals, "shape_at"):
+        shapes = [result.originals.shape_at(i) for i in range(len(result.originals))]
+        widths = [s[1] for s in shapes]
+        heights = [s[0] for s in shapes]
+    else:
+        widths = [o.shape[1] for o in result.originals]
+        heights = [o.shape[0] for o in result.originals]
     pfeats, rfeats = profile_mod.extract_features(pages, widths, heights)
     bp = profile_mod.aggregate(pfeats, rfeats, widths, heights)
     front_end, body_end = profile_mod.segment_structure(

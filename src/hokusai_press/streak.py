@@ -216,7 +216,12 @@ def _extent(gray: np.ndarray, pos: float, width: float) -> "tuple[float, int]":
     return float((a + (x0 + x1) / 2.0) / w), int(x1 - x0 + 1)
 
 
-def book_streaks(grays) -> dict[int, list[list[float]]]:
+def book_streaks(
+    grays=None,
+    *,
+    page_indices=None,
+    page_loader=None,
+) -> dict[int, list[list[float]]]:
     """{page_index: [[position, width in px], ...]} for the pages of a book,
     each page given as (page_index, gray raw scan at about 300 dpi).
     find_streaks looks at each page as it is and squeezed STREAK_COARSE
@@ -224,18 +229,44 @@ def book_streaks(grays) -> dict[int, list[list[float]]]:
     STREAK_BOOK_MIN_PAGES pages of one side (page index parity: the two
     sensors of a duplex scan) at about one place are that sensor's; they
     are looked for with streak_at on every page of that side, over the span
-    of the places found and with their width."""
-    grays = list(grays)
+    of the places found and with their width.
+
+    When `page_loader(page_index) -> gray` is provided, Pass 1 iterates
+    `grays` (or `page_indices` via `page_loader`) one page at a time without
+    holding the whole book in RAM, and Pass 2 re-reads only the pages that
+    need `streak_at` (zero re-reads when no book-level streak group forms).
+    """
+    if page_loader is None:
+        if grays is None:
+            return {}
+        if not isinstance(grays, (list, tuple)):
+            grays = list(grays)
+        pass1_iter = grays
+    else:
+        pass1_iter = (
+            grays if grays is not None
+            else ((i, page_loader(i)) for i in (page_indices or ()))
+        )
+
     found: dict[int, list[list[float]]] = {}
-    widths = {i: g.shape[1] for i, g in grays}
+    widths: dict[int, int] = {}
+    all_indices: list[int] = []
+    by_idx: dict[int, np.ndarray] | None = {} if page_loader is None else None
 
     def known(i, pos, width):
         return any(abs(p - pos) * widths[i] <= (wd + width) / 2.0 + 2 * STREAK_PAINT_PAD
                    for p, wd in found.get(i, []))
 
     hits = []
-    for f in (1, STREAK_COARSE):
-        for i, g in grays:
+    # Both scales (1 and STREAK_COARSE) and known() are strictly per-page, so
+    # running both inside a single pass over the pages is identical to two
+    # separate loops while holding only one grayscale page in RAM at a time.
+    for i, g in pass1_iter:
+        widths[i] = g.shape[1]
+        all_indices.append(i)
+        if by_idx is not None:
+            by_idx[i] = g
+        for f in (1, STREAK_COARSE):
             gi = g if f == 1 else cv2.resize(g, (max(1, g.shape[1] // f), g.shape[0]),
                                              interpolation=cv2.INTER_AREA)
             for p, wd in find_streaks(gi):
@@ -243,6 +274,8 @@ def book_streaks(grays) -> dict[int, list[list[float]]]:
                 if not known(i, p, wd):
                     found.setdefault(i, []).append([p, wd])
                     hits.append((i, p, wd))
+
+    qual_by_side: dict[int, list[tuple[float, float, int]]] = {0: [], 1: []}
     for side in (0, 1):
         places = sorted((p, wd, i) for i, p, wd in hits if i % 2 == side)
         groups: list[list[tuple]] = []
@@ -256,12 +289,25 @@ def book_streaks(grays) -> dict[int, list[list[float]]]:
                 continue
             lo, hi = grp[0][0] - STREAK_BOOK_SNAP, grp[-1][0] + STREAK_BOOK_SNAP
             width = int(np.median([wd for _p, wd, _i in grp]))
-            for i, g in grays:
-                if i % 2 != side or any(lo <= p <= hi for p, _w in found.get(i, [])):
-                    continue
-                hit = streak_at(g, lo, hi, width)
-                if hit is not None and not known(i, *hit):
-                    found.setdefault(i, []).append([hit[0], hit[1]])
+            qual_by_side[side].append((lo, hi, width))
+
+    if not qual_by_side[0] and not qual_by_side[1]:
+        return found
+
+    for i in all_indices:
+        side_groups = qual_by_side[i % 2]
+        if not side_groups:
+            continue
+        existing = found.get(i, [])
+        if not any(not any(lo <= p <= hi for p, _w in existing) for lo, hi, _wd in side_groups):
+            continue
+        g = by_idx[i] if by_idx is not None else page_loader(i)
+        for lo, hi, width in side_groups:
+            if any(lo <= p <= hi for p, _w in found.get(i, [])):
+                continue
+            hit = streak_at(g, lo, hi, width)
+            if hit is not None and not known(i, *hit):
+                found.setdefault(i, []).append([hit[0], hit[1]])
     return found
 
 
