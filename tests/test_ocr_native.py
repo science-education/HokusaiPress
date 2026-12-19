@@ -428,3 +428,154 @@ def test_ndl_args_falls_back_to_v1_filenames_without_model_download(monkeypatch)
     assert args.det_overlap_threshold == 0.9
     assert args.device == "cpu"
     assert args.enable_tcy is True
+
+
+def test_ndlocr_native_engine_runs_concurrent_calls_in_parallel(monkeypatch):
+    barrier = threading.Barrier(2)
+    created_detectors = []
+    create_lock = threading.Lock()
+    state_lock = threading.Lock()
+    in_flight = 0
+    max_in_flight = 0
+
+    class _ConcurrentDetector:
+        def __init__(self, det_id):
+            self.det_id = det_id
+
+        def detect(self, image):
+            page_id = int(image[0, 0, 0])
+            return [{
+                "box": [page_id * 100, 10, page_id * 100 + 40, 50],
+                "class_index": 6,
+                "class_name": "block_fig",
+                "confidence": 0.9,
+            }]
+
+    class _ConcurrentNdlModule(types.ModuleType):
+        __file__ = "/tmp/ndlocr-lite/ocr.py"
+
+        @staticmethod
+        def get_detector(args):
+            with create_lock:
+                det = _ConcurrentDetector(len(created_detectors))
+                created_detectors.append(det)
+                return det
+
+        @staticmethod
+        def get_recognizer(args, weights_path=None):
+            return object()
+
+        @staticmethod
+        def _run_ocr_on_image_array(**kwargs):
+            nonlocal in_flight, max_in_flight
+            img = kwargs["img"]
+            page_id = int(img[0, 0, 0])
+            with state_lock:
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+            try:
+                # Would deadlock if __call__ held a global lock.
+                barrier.wait(timeout=5.0)
+                kwargs["detector"].detect(img)
+                barrier.wait(timeout=5.0)
+                return {
+                    "json_lines": [{
+                        "boundingBox": [[0, 0], [10, 0], [10, 10], [0, 10]],
+                        "text": f"page-{page_id}",
+                        "confidence": 0.9,
+                    }],
+                }
+            finally:
+                with state_lock:
+                    in_flight -= 1
+
+    monkeypatch.setattr("hokusai_press.ocr.native.os.cpu_count", lambda: 8)
+    monkeypatch.setitem(sys.modules, "ocr", _ConcurrentNdlModule("ocr"))
+    monkeypatch.setitem(sys.modules, "model_download", None)
+
+    engine = NdlocrLiteEngine(device="cpu")
+    # Lazy pool creates only the primary detector at init.
+    assert len(created_detectors) == 1
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(engine, np.full((12, 12, 3), 1, dtype=np.uint8))
+        f2 = pool.submit(engine, np.full((12, 12, 3), 2, dtype=np.uint8))
+        r1 = f1.result(timeout=5.0)
+        r2 = f2.result(timeout=5.0)
+
+    assert max_in_flight == 2
+    assert len(created_detectors) == 2
+    assert r1["lines"][0]["text"] == "page-1"
+    assert r1["layout_boxes"][0]["box"] == (100.0, 10.0, 140.0, 50.0)
+    assert r2["lines"][0]["text"] == "page-2"
+    assert r2["layout_boxes"][0]["box"] == (200.0, 10.0, 240.0, 50.0)
+
+
+def test_ndlocr_native_engine_skips_blank_full_page_only(monkeypatch):
+    calls = []
+
+    class _CountingDetector:
+        def detect(self, image):
+            calls.append(image.shape)
+            return []
+
+    class _CountingNdlModule(types.ModuleType):
+        __file__ = "/tmp/ndlocr-lite/ocr.py"
+
+        @staticmethod
+        def get_detector(args):
+            return _CountingDetector()
+
+        @staticmethod
+        def get_recognizer(args, weights_path=None):
+            return object()
+
+        @staticmethod
+        def _run_ocr_on_image_array(**kwargs):
+            kwargs["detector"].detect(kwargs["img"])
+            return {"json_lines": []}
+
+    monkeypatch.setitem(sys.modules, "ocr", _CountingNdlModule("ocr"))
+    monkeypatch.setitem(sys.modules, "model_download", None)
+
+    engine = NdlocrLiteEngine(device="cpu")
+
+    blank = np.full((600, 400, 3), 255, dtype=np.uint8)
+    assert engine(blank) == {"lines": [], "layout_boxes": [], "raw": {}}
+    assert engine.analyze_layout(blank) == []
+    assert calls == []
+
+    # Single dark pixel off the ::8 stride must NOT be skipped.
+    tiny_ink = blank.copy()
+    tiny_ink[3, 5] = 0
+    engine(tiny_ink)
+    engine.analyze_layout(tiny_ink)
+    assert len(calls) == 2
+
+
+def test_fast_deim_preprocess_matches_zero_padded_normalization():
+    from hokusai_press.ocr.native import _FastDEIMDetector
+
+    fake_det = types.SimpleNamespace(
+        input_height=64,
+        input_width=64,
+        _mean=np.array([0.485, 0.456, 0.406], dtype=np.float32),
+        _inv_std=np.reciprocal(np.array([0.229, 0.224, 0.225], dtype=np.float32)),
+    )
+    fast = _FastDEIMDetector(fake_det)
+
+    img = np.full((128, 64, 3), 255, dtype=np.uint8)
+    max_wh, tensor = fast.preprocess(img)
+    assert max_wh == 128
+    assert tensor.shape == (1, 3, 64, 64)
+    assert tensor.dtype == np.float32
+    assert tensor.flags.c_contiguous
+
+    expected_white = (1.0 - fake_det._mean) * fake_det._inv_std
+    expected_pad = (0.0 - fake_det._mean) * fake_det._inv_std
+    for c in range(3):
+        np.testing.assert_allclose(tensor[0, c, :64, :32], expected_white[c], atol=1e-6)
+        np.testing.assert_allclose(tensor[0, c, :64, 32:], expected_pad[c], atol=1e-6)
+
+    # Non-BGR/RGB uint8 inputs fall back cleanly.
+    assert fast.preprocess(np.zeros((32, 32), dtype=np.uint8)) == (0, None)
