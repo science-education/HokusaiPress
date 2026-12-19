@@ -1,5 +1,7 @@
 # HokusaiPress
 
+日本語 | [English](README.en.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [한국어](README.ko.md)
+
 スキャン PDF を **美しく整い・データは軽く・全文検索できる** 電子書籍 PDF に変換する
 バッチ処理アプリ。判定が難しいページだけを人間（または AI）のレビューに回し、その
 判断を蓄積して自動判定を継続的に改善します。
@@ -48,11 +50,21 @@ pip install -e ".[mlx-vl,web]"
 
 `pyjbig2` は通常インストールで自動導入されます。追加のシステムコマンドは不要です。
 
+`ndlocr-lite>=2.0.0` は PyPI からインストールされ、初回実行時に v2 ONNX モデル（`*-261124.onnx`）を自動ダウンロードしてキャッシュします。なお、Python 3.14 の macOS 環境などで `onnxruntime==1.23.2` のホイールが提供されていない場合は、`pip install --no-deps ndlocr-lite>=2.0.0` を利用してください（互換 `onnxruntime` を別途導入）。
+
+### オプション: Rust 高速化コア（`rust/hokusai_core`）
+
+```bash
+cd rust/hokusai_core && cargo build --release
+```
+
+ビルドしておくと、HokusaiPress はゼロコピー `ctypes`（GIL 非保持・`rayon` 並列）で自動的に読み込み、600 DPI の 8 近傍黒点除去（約 20〜28 倍）と CCITT G4 ビットパック（約 3 倍）を高速化します。未ビルド時は純 Python / OpenCV 実装へ自動的にフォールバックします。
+
 ## OCRエンジン
 
 | 指定 | 検出器 | 認識器 | 主な用途 |
 |---|---|---|---|
-| `--ocr-engine ndlocr` | NDL-OCR Lite DEIMv2 | NDL PARSeqカスケード | **既定**。CPUで最速、レイアウト17分類、CC BY 4.0 |
+| `--ocr-engine ndlocr` | NDLOCR-Lite v2.0.0 DEIMv2 | NDL PARSeqカスケード | **既定**。CPUで最速、縦中横既定対応（`enable_tcy=True`）・`--workers`時の遅延並列DEIMプール・白紙スキップ、レイアウト17分類、CC BY 4.0 |
 | `--ocr-engine hybrid` | Yomitoku系DBNet | NDL系認識器 | Intel NPUで検出を高速化（`--device npu`）。出力は非商用（CC BY-NC-SA） |
 | `--ocr-engine yomitoku` | Yomitoku DBNet | Yomitoku PARSeq | Apple SiliconのMPS処理 |
 | `--ocr-engine paddle-vl-1.6` | PP-DocLayoutV3 | PaddleOCR-VL-1.6 | 文書構造を含むVLM解析 |
@@ -219,7 +231,7 @@ hokusai-press run scan.pdf --out preview.pdf --pages 21-40 --profile
 
 `--no-ocr` で OCR を省略し幾何処理＋ヒューリスティック分離のみでも動作します。
 OCR/レイアウトは `--layout-engine` と `--text-engine` で別々に選択できます。
-既定は既存互換の `hybrid` です。Paddle 系では
+既定は `ndlocr`（2026-11-22 に `hybrid` から変更）です。Paddle 系では
 `pp-structurev3` / `paddle-vl` をレイアウトに、`ppocr-v6` を文字OCRに選択できます。
 旧 `--ocr-engine` はまとめ指定の互換オプションとして残しています。
 Intel NPU で実機確認済みの Paddle 経路は `--text-engine ppocr-v6 --runtime onnxruntime
@@ -275,7 +287,7 @@ hokusai-press run joined/digidepo_12155404.pdf --out out/ --scan-layout auto
 
 ## 状態
 
-実装済み・検証済み（217テスト、CI: Ubuntu/Windows/macOS・Python 3.12）:
+実装済み・検証済み（632 テスト、OpenCV 4 & 5 対応（`opencv-python>=4,<6`）、CI: Ubuntu/Windows/macOS）:
 - 非破壊パラメータモデル + JSON/SQLite 永続化
 - deskew（確信度つき、縦横書き両対応）
 - ノンブル基準マージン正規化（パリティ別・均一判型・クリップなし・ノンブル縦アンカー）
@@ -283,12 +295,16 @@ hokusai-press run joined/digidepo_12155404.pdf --out out/ --scan-layout auto
 - 多層 MRC（二値テキスト層 G4/JBIG2 + 写真層 JPEG、字は鮮明・写真は軽量）
 - 字/図/写真の峻別: OCR行認識、Yomitoku/PP-DocLayoutV3/NDL-OCRの図版領域、
   残差インク写真ヒューリスティック
-- Yomitoku、NDL-OCR Lite、Hybrid、PP-OCRv6、PaddleOCR-VL-1.6を切り替え可能
+- Yomitoku、NDLOCR-Lite v2.0.0、Hybrid、PP-OCRv6、PaddleOCR-VL-1.6を切り替え可能
 - Apple SiliconではYomitoku MPSとPaddleOCR-VL MLXサーバーに対応
 - バッチ → 低確信ページのみレビュー（解析オーバーレイ+出力プレビュー、種別/領域編集）
   → 判断ログ → rebuild（入力原本から再加工の累積なしで再生成）
 - 写真領域・内容枠・ノンブル枠のドラッグ編集、領域削除、OCRなしの余白再計算
-- 判断ログからの page-kind 学習（最近傍重心、依存追加なし）→ 自動判定へ反映
 - 検索可能テキスト層
+- **ストリーミング省メモリ実行 & 高速化**：全頁原画像の同時保持を廃止しピークメモリを約 61% 削減（128 頁で約 3.5 GB → 1.36 GB）、処理時間も約 2.1 倍高速化
+- **オプション Rust コア（`rust/hokusai_core`）**：8 近傍黒点除去・G4 ビットパックを `rayon` 並列で高速化（未ビルド時は自動フォールバック）
+- **NDLOCR-Lite v2.0.0 追従 & 並列最適化**：v2 モデル自動取得・縦中横既定対応・遅延並列 DEIM プール・白紙スキップ
+- **アルゴリズム刷新**：`uint8` 2段階ピラミッド傾き補正、1D 区分定数 Viterbi DP によるノンブル配列・`/PageLabels` 生成、256 ビン 1D 最適量子化、`learn.py` の L2 正則化多項ロジスティック回帰（旧重心モデル互換）
+- **共有メモリ IPC（`deim_worker`）**・SQLite WAL モード＆バッチ保存・WebUI LRU キャッシュ
 
 次段: ノンブル基準マージンの綴じ方向対応（spine 整列）の本格 C++ 移植。
