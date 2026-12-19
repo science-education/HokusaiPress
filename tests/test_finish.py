@@ -173,3 +173,41 @@ def test_options_that_need_the_whole_book(tmp_path, capsys):
                  "--drop-pages", "1"]) == 1
     assert main(["run", src, "--out", out, "--no-ocr", "--cover-fit", "width"]) == 1
     assert "--cover-image が必要" in capsys.readouterr().out
+
+
+def test_a_recorded_cover_comes_back_as_it_was(tmp_path):
+    """size_pt keeps the page size and the JPEG goes in unchanged."""
+    pikepdf = pytest.importorskip("pikepdf")
+
+    body = tmp_path / "body.pdf"
+    pdf = pikepdf.new()
+    for _ in range(3):
+        pdf.add_blank_page(page_size=(420, 595))
+    pdf.save(body)
+    jpg = _jpeg(300, 400)
+    meta = {"cover": {"image": "c.jpg", "fit": "height", "blank_back": False,
+                      "size_pt": [430.5, 590.25], "mark": "9780000000000"}}
+    finish.add_cover(str(body), meta, jpg)
+    with pikepdf.open(body) as out:
+        assert len(out.pages) == 4
+        assert [float(v) for v in out.pages[0].mediabox][2:] == [430.5, 590.25]
+        (im,) = out.pages[0].images.values()
+        assert im.read_raw_bytes() == jpg
+        assert str(out.docinfo["/HokusaiPressCover"]) == "9780000000000"
+
+
+def test_a_scanned_inside_cover_keeps_its_label(tmp_path):
+    pikepdf = pytest.importorskip("pikepdf")
+    from hokusai_press.navigation import Label, _encode, read_labels
+
+    body = tmp_path / "body.pdf"
+    pdf = pikepdf.new()
+    for _ in range(3):
+        pdf.add_blank_page(page_size=(420, 595))
+    pdf.Root.PageLabels = pdf.make_indirect(_encode(pdf, [Label("前", 1), Label("", 1), Label("", 2)]))
+    pdf.save(body)
+    meta = {"cover": {"image": "c.jpg", "fit": "height", "blank_back": False,
+                      "size_pt": [420, 595], "scanned_verso": True}}
+    finish.add_cover(str(body), meta, _jpeg(300, 425))
+    with pikepdf.open(body) as out:
+        assert [lab.text() for lab in read_labels(out)] == ["表紙", "表紙裏", "1", "2"]

@@ -6,7 +6,11 @@ so a later ``rebuild`` gives the same PDF:
     doc_meta["drop"]  = {"spec": "1-2", "pages": [page_index, ...],
                          "blanks_before": [page_index, ...]}
     doc_meta["cover"] = {"image": "<file name>", "md5": "...",
-                         "fit": "height" | "width", "blank_back": true}
+                         "fit": "height" | "width", "blank_back": true,
+                         # a cover taken over from a finished PDF also has:
+                         "size_pt": [w, h], "mark": "<ISBN>",
+                         # the page after the cover is the scanned inside cover:
+                         "scanned_verso": true}
     doc_asset(doc_id, "cover") = the cover image file's bytes
 
 --drop-pages counts the pages of the PDF as it is built without drops or a
@@ -20,6 +24,14 @@ dropped too, e.g. ``--drop-pages 1 --cover-image front.jpg``. ``fit`` is the
 side of the cover page made equal to the body pages: height (the width
 follows the image) or width (the height follows the image); the image is
 never cut or padded.
+
+A cover recorded from an existing finished PDF keeps that PDF's cover page
+exactly: "size_pt" fixes the page size (the body may have been rebuilt to a
+slightly different size since) and the image is used as it was embedded
+(not upscaled or encoded again); "mark" is the /HokusaiPressCover value
+(the ISBN the cover was looked up by). "scanned_verso" labels the page after
+the cover 表紙裏 when that page is the scan of the inside cover (a booklet
+scanned with its cover, whose scanned front was replaced and dropped).
 """
 
 from __future__ import annotations
@@ -146,14 +158,33 @@ def add_cover(out_pdf: str, meta: dict, image: Optional[bytes]) -> Optional[dict
     bgr = cv2.imdecode(np.frombuffer(image, np.uint8), cv2.IMREAD_COLOR)
     tmp = out_pdf + ".cover.pdf"
     try:
-        insert_cover_pages(out_pdf, tmp, bgr, source_name="local",
+        size = cover.get("size_pt")
+        insert_cover_pages(out_pdf, tmp, bgr, source_name="local", isbn=cover.get("mark"),
                            blank_back=cover.get("blank_back", True),
-                           fit=cover.get("fit", "height"))
+                           fit=cover.get("fit", "height"),
+                           size_pt=tuple(size) if size else None,
+                           cover_jpeg=image if size else None)
         os.replace(tmp, out_pdf)
+        if cover.get("scanned_verso"):
+            _label_scanned_verso(out_pdf)
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
     return cover
+
+
+def _label_scanned_verso(pdf_path: str) -> None:
+    import pikepdf
+
+    from .navigation import COVER_LABELS, Label, _encode, read_labels
+
+    with pikepdf.open(pdf_path, allow_overwriting_input=True) as pdf:
+        labels = read_labels(pdf)
+        if labels is None or len(labels) < 2:
+            return
+        labels[1] = Label(COVER_LABELS[1])
+        pdf.Root.PageLabels = pdf.make_indirect(_encode(pdf, labels))
+        pdf.save(deterministic_id=True)
 
 
 def describe(meta: dict) -> list[str]:

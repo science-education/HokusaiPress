@@ -453,15 +453,33 @@ def _median_body_box_pt(pdf, start_idx: int = 0, sample_limit: int = 10) -> tupl
     return float(statistics.median(ws)), float(statistics.median(hs))
 
 
-def _make_cover_page_pdf(cover_bgr: np.ndarray, w_pt: float, h_pt: float, jpeg_quality: int) -> bytes:
-    """Create a single-page PDF with *cover_bgr* filling (w_pt, h_pt) with zero margins."""
+def _jpeg_color_space(data: bytes) -> str | None:
+    """The PDF colour space of a JPEG file that can be embedded as it is
+    (gray or RGB), else None."""
+    try:
+        with Image.open(BytesIO(data)) as im:
+            return {"L": "/DeviceGray", "RGB": "/DeviceRGB"}.get(im.mode) if im.format == "JPEG" else None
+    except Exception:
+        return None
+
+
+def _make_cover_page_pdf(cover_bgr: np.ndarray, w_pt: float, h_pt: float, jpeg_quality: int,
+                         jpeg_bytes: bytes | None = None) -> bytes:
+    """Create a single-page PDF with *cover_bgr* filling (w_pt, h_pt) with zero margins.
+    *jpeg_bytes*, a gray or RGB JPEG file of the same picture, is embedded as
+    it is instead of encoding *cover_bgr* again."""
     import pikepdf
 
-    rgb = cv2.cvtColor(cover_bgr, cv2.COLOR_BGR2RGB)
-    pil = Image.fromarray(rgb)
-    jpg_buf = BytesIO()
-    pil.save(jpg_buf, format="JPEG", quality=jpeg_quality, optimize=True)
-    jpg_bytes = jpg_buf.getvalue()
+    space = _jpeg_color_space(jpeg_bytes) if jpeg_bytes else None
+    if space:
+        jpg_bytes = jpeg_bytes
+    else:
+        space = "/DeviceRGB"
+        rgb = cv2.cvtColor(cover_bgr, cv2.COLOR_BGR2RGB)
+        pil = Image.fromarray(rgb)
+        jpg_buf = BytesIO()
+        pil.save(jpg_buf, format="JPEG", quality=jpeg_quality, optimize=True)
+        jpg_bytes = jpg_buf.getvalue()
 
     img_h, img_w = cover_bgr.shape[:2]
     doc = pikepdf.new()
@@ -472,7 +490,7 @@ def _make_cover_page_pdf(cover_bgr: np.ndarray, w_pt: float, h_pt: float, jpeg_q
         Subtype=pikepdf.Name("/Image"),
         Width=img_w,
         Height=img_h,
-        ColorSpace=pikepdf.Name("/DeviceRGB"),
+        ColorSpace=pikepdf.Name(space),
         BitsPerComponent=8,
         Filter=pikepdf.Name("/DCTDecode"),
     )
@@ -518,6 +536,8 @@ def insert_cover_pages(
     target_dpi: int = DEFAULT_TARGET_DPI,
     jpeg_quality: int = DEFAULT_JPEG_QUALITY,
     fit: str = "height",
+    size_pt: tuple[float, float] | None = None,
+    cover_jpeg: bytes | None = None,
 ) -> CoverInsertResult:
     """Prepend a cover page (and optional blank verso) to *src_pdf* -> *dst_pdf*.
 
@@ -525,6 +545,11 @@ def insert_cover_pages(
     and no cropping/distortion; *fit* is the side made equal to the body
     pages: "height" (the width follows the image) or "width" (the height
     follows the image).
+
+    *size_pt* (width, height) gives the cover page its size instead, and the
+    image is used as it is (no upscaling; *cover_jpeg*, the JPEG file the
+    image was decoded from, is embedded without encoding it again) -- to
+    give a recorded cover back exactly (finish.py).
     """
     if fit not in ("height", "width"):
         raise ValueError(f"fit must be 'height' or 'width', not {fit!r}")
@@ -560,22 +585,29 @@ def insert_cover_pages(
         long_pt = (body_h_pt if fit == "height"
                    else max(body_w_pt, body_w_pt * src_h / float(src_w)))
         target_long_edge = max(1200, round(long_pt * target_dpi / 72.0))
-        up_bgr, up_method = upscale_cover(
-            cover_bgr,
-            target_long_edge=target_long_edge,
-            mode=upscale_mode,
-            model_path=upscale_model,
-        )
+        if size_pt is not None:
+            up_bgr, up_method = cover_bgr, "recorded"
+        else:
+            cover_jpeg = None
+            up_bgr, up_method = upscale_cover(
+                cover_bgr,
+                target_long_edge=target_long_edge,
+                mode=upscale_mode,
+                model_path=upscale_model,
+            )
 
         img_h, img_w = up_bgr.shape[:2]
-        if fit == "height":
+        if size_pt is not None:
+            cover_w_pt, cover_h_pt = round(size_pt[0], 3), round(size_pt[1], 3)
+        elif fit == "height":
             cover_h_pt = round(body_h_pt, 3)
             cover_w_pt = round(body_h_pt * (img_w / float(img_h)), 3)
         else:
             cover_w_pt = round(body_w_pt, 3)
             cover_h_pt = round(body_w_pt * (img_h / float(img_w)), 3)
 
-        cover_pdf_bytes = _make_cover_page_pdf(up_bgr, cover_w_pt, cover_h_pt, jpeg_quality)
+        cover_pdf_bytes = _make_cover_page_pdf(up_bgr, cover_w_pt, cover_h_pt, jpeg_quality,
+                                               jpeg_bytes=cover_jpeg)
         with pikepdf.open(BytesIO(cover_pdf_bytes)) as cpdf:
             if replace_cover:
                 del pdf.pages[0]
