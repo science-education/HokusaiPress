@@ -1,4 +1,5 @@
 import os
+import sys
 
 import pytest
 
@@ -307,6 +308,10 @@ def test_refuse_overwrite_source_folder(tmp_path, capsys):
         assert "--suffix" in out_text
 
 
+@pytest.mark.skipif(
+    sys.platform.startswith("linux"),
+    reason="case-insensitive path alias only exists on macOS/Windows filesystems",
+)
 def test_refuse_overwrite_case_and_relative_path(tmp_path, capsys, monkeypatch):
     from hokusai_press.cli import main
 
