@@ -252,5 +252,3 @@ Implemented and verified (632 tests, OpenCV 4 & 5 compatible (`opencv-python>=4,
 - **NDLOCR-Lite v2.0.0 support & parallel optimization**: automatic v2 model download, *tate-chu-yoko* enabled by default, lazy parallel DEIM pool, blank-page skip
 - **Algorithm upgrades**: `uint8` two-stage pyramid deskew, 1D piecewise-constant Viterbi DP for folio sequencing and `/PageLabels` generation, 256-bin 1D optimal quantization, L2-regularized multinomial logistic regression in `learn.py` (backward compatible with legacy centroid models)
 - **Shared-memory IPC (`deim_worker`)**, SQLite WAL mode & batched saves, WebUI LRU cache
-
-Next step: full C++ port of binding-direction-aware (spine-aligned) folio-based margins.

@@ -307,5 +307,3 @@ hokusai-press run joined/digidepo_12155404.pdf --out out/ --scan-layout auto
 - **NDLOCR-Lite v2.0.0 追従 & 並列最適化**：v2 モデル自動取得・縦中横既定対応・遅延並列 DEIM プール・白紙スキップ
 - **アルゴリズム刷新**：`uint8` 2段階ピラミッド傾き補正、1D 区分定数 Viterbi DP によるノンブル配列・`/PageLabels` 生成、256 ビン 1D 最適量子化、`learn.py` の L2 正則化多項ロジスティック回帰（旧重心モデル互換）
 - **共有メモリ IPC（`deim_worker`）**・SQLite WAL モード＆バッチ保存・WebUI LRU キャッシュ
-
-次段: ノンブル基準マージンの綴じ方向対応（spine 整列）の本格 C++ 移植。

@@ -252,5 +252,3 @@ hokusai-press run joined/digidepo_12155404.pdf --out out/ --scan-layout auto
 - **跟进 NDLOCR-Lite v2.0.0 与并行优化**：自动拉取 v2 模型、默认支持纵中横、延迟并行 DEIM 池、跳过空白页
 - **算法升级**：`uint8` 两级金字塔倾斜校正、基于 1D 分段常数 Viterbi DP 的页码序列与 `/PageLabels` 生成、256 bin 1D 最优量化、`learn.py` 引入 L2 正则化多项逻辑回归（兼容旧版质心模型）
 - **共享内存 IPC（`deim_worker`）**、SQLite WAL 模式与批量写入、WebUI LRU 缓存
-
-下一步：将页码基准页边距的装订方向支持（spine 对齐）完整从 C++ 移植过来。

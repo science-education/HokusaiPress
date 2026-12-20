@@ -307,5 +307,3 @@ hokusai-press run joined/digidepo_12155404.pdf --out out/ --scan-layout auto
 - **NDLOCR-Lite v2.0.0 대응 & 병렬 최적화**: v2 모델 자동 다운로드·세로중가로 기본 지원·지연 병렬 DEIM 풀·빈 페이지 건너뛰기
 - **알고리즘 개편**: `uint8` 2단계 피라미드 기울기 보정, 1D 구간 상수 Viterbi DP 기반 논브르 배열·`/PageLabels` 생성, 256빈 1D 최적 양자화, `learn.py`의 L2 정규화 다항 로지스틱 회귀(기존 중심점 모델과 호환)
 - **공유 메모리 IPC(`deim_worker`)**·SQLite WAL 모드 및 배치 저장·WebUI LRU 캐시
-
-다음 단계: 논브르 기준 여백의 제본 방향 대응(spine 정렬) 본격 C++ 이식.
