@@ -2,7 +2,7 @@
 
 [日本語](README.md) | English | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [한국어](README.ko.md)
 
-A batch-processing application that converts scanned PDFs into **cleanly formatted, lightweight, full-text searchable** e-book PDFs. Only pages that are hard to classify automatically are sent for human (or AI) review, and those decisions are accumulated to continuously improve automatic classification.
+A batch-processing application that automatically converts scanned PDFs into **cleanly formatted, lightweight, full-text searchable** e-book PDFs. It runs a non-destructive end-to-end pipeline covering deskew, margin and layout normalization, crisp text binarization with preserved photo/figure tones (MRC), and high-accuracy OCR searchable text layers (with optional per-page fine-tuning and re-rendering when needed).
 
 ## Design Philosophy (Inherited from ScanTailor)
 
