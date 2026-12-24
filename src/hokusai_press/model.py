@@ -299,6 +299,12 @@ class RenderSettings:
     # lose them (figure_tone.py), "tone" keeps every figure like a photo,
     # "bilevel" binarizes every figure.
     figure_tone: str = "auto"
+    # How the stroke edges of a page drawn well above its scan resolution are
+    # restored before the cut (render.upscale_restore): "sharpen" (default),
+    # "deblur" for old letterpress scanned soft (counters fill, strokes
+    # merge under any cut), or "esrgan" to enlarge such a book by 2x
+    # super-resolution instead (superres.py).
+    ink_restore: str = "sharpen"
 
 
 @dataclass

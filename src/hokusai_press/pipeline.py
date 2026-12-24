@@ -1662,6 +1662,7 @@ def run(
     stages: StageOptions = StageOptions(),
     highlighter_stroke_adjust: float = 0.0,
     figure_tone: str = "auto",
+    ink_restore: str = "sharpen",
     spread: SpreadOptions = SpreadOptions(),
     spread_reference: tuple[SourceRef, ...] = (),
     drop_pages: str | None = None,
@@ -1753,6 +1754,8 @@ def run(
             meta["highlighter_stroke_adjust"] = highlighter_stroke_adjust
             if figure_tone != "auto" or "figure_tone" in meta:
                 meta["figure_tone"] = figure_tone
+            if ink_restore != "sharpen" or "ink_restore" in meta:
+                meta["ink_restore"] = ink_restore
             if result.layout_decision is not None and (pages is None or "scan_layout" not in meta):
                 meta["scan_layout"] = {
                     "layout": result.layout_decision.layout,
@@ -1769,6 +1772,7 @@ def run(
         t = perf_counter()
         result.document.render.highlighter_stroke_adjust = highlighter_stroke_adjust
         result.document.render.figure_tone = figure_tone
+        result.document.render.ink_restore = ink_restore
         build_pdf(result.document, result.originals, out_pdf)
         if pages is None:
             finish.add_cover(out_pdf, meta, cover_bytes)
@@ -1830,6 +1834,7 @@ def rebuild(doc_id: str, source_path: str, out_pdf: str,
             margin_mode: str = "normalize", *, remove_highlighter: bool | None = None,
             highlighter_stroke_adjust: float | None = None,
             figure_tone: str | None = None,
+            ink_restore: str | None = None,
             drop_pages: str | None = None, cover_image: str | None = None,
             cover_fit: str | None = None,
             cover_blank_back: bool | None = None) -> dict:
@@ -1853,6 +1858,7 @@ def rebuild(doc_id: str, source_path: str, out_pdf: str,
     The stored drops and cover (finish.py) are applied to a whole-book
     rebuild; drop_pages / cover_image / cover_fit / cover_blank_back change
     them first ('none' removes), and they are kept for later rebuilds.
+    ink_restore, if given, is kept for later rebuilds too.
     """
     from . import finish
     from .model import refuse_overwrite
@@ -1874,6 +1880,9 @@ def rebuild(doc_id: str, source_path: str, out_pdf: str,
             finish.configure(store, doc_id, doc_meta, output_slots(whole, dropped=True),
                              drop=drop_pages, cover_image=cover_image, cover_fit=cover_fit,
                              blank_back=cover_blank_back, keep_unset=True)
+            store.set_doc_meta(doc_id, doc_meta)
+        if rows and ink_restore is not None and doc_meta.get("ink_restore", "sharpen") != ink_restore:
+            doc_meta["ink_restore"] = ink_restore
             store.set_doc_meta(doc_id, doc_meta)
         cover_bytes = (store.get_doc_asset(doc_id, finish.COVER_ASSET)
                        if pages is None and doc_meta.get(finish.COVER_KEY) else None)
@@ -1897,6 +1906,7 @@ def rebuild(doc_id: str, source_path: str, out_pdf: str,
         if highlighter_stroke_adjust is None else highlighter_stroke_adjust
     )
     doc.render.figure_tone = figure_tone or doc_meta.get("figure_tone", "auto")
+    doc.render.ink_restore = ink_restore or doc_meta.get("ink_restore", "sharpen")
     if remove_highlighter is not None:
         for page in doc.pages:
             page.output_stages = replace(page.output_stages or OutputStages(),

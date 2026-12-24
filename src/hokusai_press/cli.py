@@ -206,6 +206,7 @@ def _run_one(payload: dict) -> dict:
         show_through=payload.get("show_through", False),
         highlighter_stroke_adjust=payload.get("highlighter_stroke_adjust", 0.0),
         figure_tone=payload.get("figure_tone", "auto"),
+        ink_restore=payload.get("ink_restore", "sharpen"),
         **({"stages": payload["stages"]} if "stages" in payload else {}),
         **({"spread": payload["spread"]} if "spread" in payload else {}),
         **({"spread_reference": payload["spread_reference"]}
@@ -490,6 +491,8 @@ def main(argv=None) -> int:
                        help="ノンブル基準の追加整列を省略し、版面基準の調整を行う")
     p_run.add_argument("--figure-tone", choices=["auto", "tone", "bilevel"], default="auto",
                        help="図（FIGURE 領域）の扱い。auto=白黒にすると濃淡が失われる図だけ灰色の段で残す（既定）、tone=すべての図を写真と同じく階調で残す、bilevel=すべての図を白黒にする")
+    p_run.add_argument("--ink-restore", choices=["sharpen", "deblur", "esrgan"], default="sharpen",
+                       help="文字の線の戻し方（約300dpi の原本を拡大して描く頁）。sharpen=鮮鋭化してから白黒にする（既定）、deblur=古い活版印刷向けに、ぼけを戻してから白黒にする、esrgan=古い活版印刷向けに、超解像（Real-ESRGAN、環境変数 HOKUSAI_ESRGAN_MODEL に重みのパス）で2倍にしてから白黒にする")
     p_run.add_argument("--show-through", action="store_true",
                        help="裏ページを鏡像で重ねて裏写りを測り、出力から差し引く"
                             "（各ページを1回余分に読むため既定ではオフ）")
@@ -576,6 +579,8 @@ def main(argv=None) -> int:
                       help="マーカー下の文字の線幅補正率（例: -0.08 で 8%% 細く）")
     p_re.add_argument("--figure-tone", choices=["auto", "tone", "bilevel"], default=None,
                       help="図（FIGURE 領域）の扱い。auto=白黒にすると濃淡が失われる図だけ灰色の段で残す（既定）、tone=すべての図を写真と同じく階調で残す、bilevel=すべての図を白黒にする。省略時は DB に記録した値")
+    p_re.add_argument("--ink-restore", choices=["sharpen", "deblur", "esrgan"], default=None,
+                      help="文字の線の戻し方（約300dpi の原本を拡大して描く頁）。sharpen=鮮鋭化してから白黒にする（既定）、deblur=古い活版印刷向けに、ぼけを戻してから白黒にする、esrgan=古い活版印刷向けに、超解像（Real-ESRGAN、環境変数 HOKUSAI_ESRGAN_MODEL に重みのパス）で2倍にしてから白黒にする。指定すると DB に記録し、省略時は記録した値")
     _add_finish_args(p_re, rebuild=True)
     p_re.add_argument("--image-only-out", default=None,
                       help="also write the result without its text layer to this folder or file")
@@ -630,6 +635,8 @@ def main(argv=None) -> int:
                                  "(use Pass-1 type-area alignment only)")
     p_remargin.add_argument("--figure-tone", choices=["auto", "tone", "bilevel"], default=None,
                             help="図（FIGURE 領域）の扱い。auto=白黒にすると濃淡が失われる図だけ灰色の段で残す（既定）、tone=すべての図を写真と同じく階調で残す、bilevel=すべての図を白黒にする。指定すると DB に記録し、省略時は記録した値")
+    p_remargin.add_argument("--ink-restore", choices=["sharpen", "deblur", "esrgan"], default=None,
+                            help="文字の線の戻し方（約300dpi の原本を拡大して描く頁）。sharpen=鮮鋭化してから白黒にする（既定）、deblur=古い活版印刷向けに、ぼけを戻してから白黒にする、esrgan=古い活版印刷向けに、超解像（Real-ESRGAN、環境変数 HOKUSAI_ESRGAN_MODEL に重みのパス）で2倍にしてから白黒にする。指定すると DB に記録し、省略時は記録した値")
     p_remargin.add_argument("--show-through", action="store_true",
                             help="re-measure the verso ghost of every page and "
                                  "subtract it from the output (one more load per "
@@ -858,6 +865,7 @@ def main(argv=None) -> int:
                 "show_through": args.show_through,
                 "highlighter_stroke_adjust": args.highlighter_stroke_adjust,
                 "figure_tone": args.figure_tone,
+                "ink_restore": args.ink_restore,
                 **({"spread": spread} if spread != SpreadOptions() else {}),
                 **({"stages": stages} if stages != StageOptions() else {}),
                 "drop_pages": args.drop_pages, "cover_image": args.cover_image,
@@ -1147,6 +1155,7 @@ def main(argv=None) -> int:
                               remove_highlighter=args.remove_highlighter,
                               highlighter_stroke_adjust=args.highlighter_stroke_adjust,
                               figure_tone=args.figure_tone,
+                              ink_restore=args.ink_restore,
                               drop_pages=args.drop_pages, cover_image=args.cover_image,
                               cover_fit=args.cover_fit,
                               cover_blank_back=args.cover_blank_back)
@@ -1199,9 +1208,12 @@ def main(argv=None) -> int:
                         max_workers=args.workers,
                         align_nombre=not args.no_nombre_align,
                         show_through=args.show_through)
-                    if args.figure_tone is not None:
+                    if args.figure_tone is not None or args.ink_restore is not None:
                         meta = store.get_doc_meta(doc_id)
-                        meta["figure_tone"] = args.figure_tone
+                        if args.figure_tone is not None:
+                            meta["figure_tone"] = args.figure_tone
+                        if args.ink_restore is not None:
+                            meta["ink_restore"] = args.ink_restore
                         store.set_doc_meta(doc_id, meta)
                     summary = rebuild(doc_id, src, out, db_path=args.db,
                                       max_workers=args.workers,
