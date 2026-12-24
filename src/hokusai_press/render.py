@@ -246,6 +246,45 @@ def _warp_page(img: np.ndarray, M: np.ndarray, out_size: tuple[int, int]) -> np.
     return cv2.resize(big, out_size, interpolation=cv2.INTER_AREA)
 
 
+def _superres_page(params: PageParams, settings: RenderSettings, stages, tinted: bool) -> bool:
+    """A book set to ink_restore "esrgan" enlarges its bilevel pages drawn
+    well above their scan resolution by super-resolution (superres.py)."""
+    if getattr(settings, "ink_restore", "sharpen") != "esrgan":
+        return False
+    if tinted or not stages.binarize or params.page_kind in (PageKind.GRAY, PageKind.COLOR):
+        return False
+    dpi = params.dpi
+    target = _page_render_settings(params, settings).target_dpi
+    return bool(dpi and target and target / dpi >= UPSCALE_RESTORE_MIN)
+
+
+def _warp_superres(clean: np.ndarray, M: np.ndarray, out_size: tuple[int, int]) -> np.ndarray:
+    """_warp_page from a 2x super-resolved copy of the part of the page the
+    output shows (the margins outside it are never drawn)."""
+    from .superres import upscale2x
+
+    h, w = clean.shape[:2]
+    ow, oh = out_size
+    A = np.vstack([M, [0.0, 0.0, 1.0]])
+    inv = np.linalg.inv(A)
+    corners = inv @ np.array([[0, ow, 0, ow], [0, 0, oh, oh], [1, 1, 1, 1]], dtype=np.float64)
+    pad = 8
+    x0 = int(max(0, np.floor(corners[0].min()) - pad))
+    y0 = int(max(0, np.floor(corners[1].min()) - pad))
+    x1 = int(min(w, np.ceil(corners[0].max()) + pad))
+    y1 = int(min(h, np.ceil(corners[1].max()) + pad))
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return _warp_page(clean, M, out_size)
+    crop = clean[y0:y1, x0:x1]
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    big = upscale2x(np.ascontiguousarray(gray))
+    # super-resolved pixel X (centre) lies at crop pixel X/2 - 1/4
+    S = np.array([[0.5, 0.0, x0 - 0.25], [0.0, 0.5, y0 - 0.25], [0.0, 0.0, 1.0]])
+    M2 = (A @ S)[:2]
+    out = _warp_page(big, M2, out_size)
+    return cv2.cvtColor(out, cv2.COLOR_GRAY2BGR) if clean.ndim == 3 else out
+
+
 def render_page_image(
     original_bgr: np.ndarray,
     params: PageParams,
@@ -320,6 +359,19 @@ def render_page_image(
     if (stages.corrected_input and out_size == clean.shape[1::-1]
             and not params.deskew.angle_deg and not params.review_shift):
         out = clean.copy()
+    elif _superres_page(params, settings, stages, tinted):
+        out = _warp_superres(clean, M, out_size)
+        # Photographs keep the ordinary enlargement (the model is for print).
+        plain = None
+        for r in params.regions:
+            if r.kind == RegionKind.PHOTO:
+                b = _map_box(r.box, box_M)
+                x0, y0 = max(0, int(np.floor(b.x0))), max(0, int(np.floor(b.y0)))
+                x1, y1 = min(out_size[0], int(np.ceil(b.x1))), min(out_size[1], int(np.ceil(b.y1)))
+                if x1 > x0 and y1 > y0:
+                    if plain is None:
+                        plain = _warp_page(clean, M, out_size)
+                    out[y0:y1, x0:x1] = plain[y0:y1, x0:x1]
     else:
         out = _warp_page(clean, M, out_size)
 
@@ -522,9 +574,115 @@ def _raster_tint_zones(
     return build_tint_zones(gray, panels, text_boxes)
 
 
+# A page drawn at least this many times larger than it was scanned (a 300 dpi
+# image rendered at 600 dpi) has its stroke edges restored before the cut.
+UPSCALE_RESTORE_MIN = 1.5
+# Unsharp-mask amount for such a page (sigma = one source pixel).
+UPSCALE_SHARPEN_AMOUNT = 1.5
+# Old letterpress (RenderSettings.ink_restore "deblur"): Richardson-Lucy
+# iterations, the share of full ink density the cut keeps, the range of the
+# measured blur (sigma, output px at 600 dpi), the smallest speck or hole kept
+# (px at 600 dpi), and the paper-background kernel (px at 600 dpi).
+DEBLUR_ITERATIONS = 15
+DEBLUR_CUT = 0.45
+DEBLUR_SIGMA_RANGE = (1.0, 3.5)
+# Share of the measured edge spread taken as scanner blur (the rest is the
+# ink's own spread on the paper, which stays).
+DEBLUR_SIGMA_SHARE = 1.0
+DEBLUR_SPECK_PX = 12
+DEBLUR_PAPER_PX = 61
+# How far the local paper may fall under the page's paper level (grey levels).
+DEBLUR_PAPER_DROP = 25
+# Ink no darker than this under the paper is too faint to deblur.
+DEBLUR_MIN_CONTRAST = 60
+
+
+def upscale_restore(params: PageParams, settings: RenderSettings) -> "tuple[str, float] | None":
+    """How to restore the stroke edges of a page rendered well above its scan
+    resolution: ("sharpen", unsharp sigma in output px) by default, ("deblur",
+    output px per 600 dpi px) for a book set to ink_restore "deblur"; None for
+    a page rendered near its scan resolution or one enlarged by
+    super-resolution (ink_restore "esrgan")."""
+    dpi = params.dpi
+    target = _page_render_settings(params, settings).target_dpi
+    if not dpi or not target or target / dpi < UPSCALE_RESTORE_MIN:
+        return None
+    restore = getattr(settings, "ink_restore", "sharpen")
+    if restore == "esrgan":
+        return None        # enlarged by super-resolution (render_page_image)
+    if restore == "deblur":
+        return ("deblur", float(target) / 600.0)
+    return ("sharpen", float(target) / float(dpi))
+
+
+def sharpen_for_cut(gray: np.ndarray, sigma: float) -> np.ndarray:
+    """Interpolation spreads each stroke edge over one source pixel, i.e.
+    several output pixels, and on a soft low-contrast scan Otsu cuts near the
+    paper level, so the whole ramp turns black: strokes swell and a Mincho
+    face's thin horizontals reach the weight of its verticals (bold-gothic
+    look). Restoring the edge contrast before the cut keeps thin strokes
+    whole, which lowering the cut does not."""
+    blur = cv2.GaussianBlur(gray, (0, 0), sigma)
+    a = UPSCALE_SHARPEN_AMOUNT
+    return np.clip(gray.astype(np.float32) * (1.0 + a) - blur.astype(np.float32) * a,
+                   0.0, 255.0).astype(np.uint8)
+
+
+def deblur_cut(gray: np.ndarray, bw: np.ndarray, thr: int, scale: float) -> np.ndarray:
+    """Old letterpress scanned soft: its edges are blurred over twice the width
+    of a modern book's (sigma 2-3 output px against 1-1.5), so whatever the cut,
+    counters fill and strokes merge into a bold blob; the ink itself is no
+    darker than the page shows. Undo the blur (Richardson-Lucy on the ink
+    density against the local paper, with the page's own measured blur) and
+    cut at DEBLUR_CUT of full density. The result stays inside the ordinary
+    cut's ink (grown by the blur), so noise on bare paper never turns black;
+    lone specks and pinholes it leaves are cleaned. A page with too little
+    ink contrast keeps the ordinary cut."""
+    def px(v: float) -> int:
+        return max(1, int(round(v * scale)))
+
+    ink = bw == 0
+    own = gray < 255
+    if ink.sum() < 100 or not own.any():
+        return bw
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (px(DEBLUR_PAPER_PX),) * 2)
+    paper = cv2.GaussianBlur(cv2.morphologyEx(gray, cv2.MORPH_CLOSE, k), (0, 0), px(5))
+    # Heavy type set close fills the kernel and reads as dark paper; paper is
+    # never far below the page's own paper level.
+    page_paper = float(np.median(gray[own & ~ink]))
+    paper = np.maximum(paper, np.uint8(max(0.0, page_paper - DEBLUR_PAPER_DROP)))
+    core = float(np.percentile(gray[ink], 5))
+    lift = float(np.median(paper[own])) - core
+    if lift < DEBLUR_MIN_CONTRAST:
+        return bw
+    g = cv2.medianBlur(gray, 3).astype(np.float32)
+    dens = np.clip((paper.astype(np.float32) - g) / lift, 0.0, 1.0) + 1e-3
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    mag = np.hypot(gx, gy) / 8.0
+    strong = mag >= np.percentile(mag[own], 99.5)
+    # A Gaussian edge of contrast C rises at most C / (sigma * sqrt(2 pi)).
+    sigma = DEBLUR_SIGMA_SHARE * lift / max(float(np.median(mag[strong])), 1e-3) / 2.5
+    lo, hi = DEBLUR_SIGMA_RANGE
+    sigma = float(np.clip(sigma, lo * scale, hi * scale))
+    est = np.full_like(dens, float(dens.mean()))
+    for _ in range(DEBLUR_ITERATIONS):
+        est *= cv2.GaussianBlur(dens / np.maximum(cv2.GaussianBlur(est, (0, 0), sigma), 1e-3),
+                                (0, 0), sigma)
+    reach = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * px(2) + 1,) * 2)
+    keep = ((est > DEBLUR_CUT) & (cv2.dilate(ink.astype(np.uint8), reach) > 0)).astype(np.uint8)
+    speck = px(DEBLUR_SPECK_PX) * px(1)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(keep, connectivity=8)
+    keep[np.isin(lab, np.flatnonzero(st[:, 4] < speck)) & (lab > 0)] = 0
+    n, lab, st, _ = cv2.connectedComponentsWithStats(1 - keep, connectivity=4)
+    keep[np.isin(lab, np.flatnonzero(st[:, 4] < speck))] = 1
+    return np.where(keep > 0, 0, 255).astype(np.uint8)
+
+
 def binarize_bw(bgr: np.ndarray, book_valley: "int | None" = None,
                 method: str | None = None, soft_edge: bool = False,
-                soft_boxes: "list[tuple[int, int, int, int]] | None" = None) -> np.ndarray:
+                soft_boxes: "list[tuple[int, int, int, int]] | None" = None,
+                restore: "tuple[str, float] | None" = None) -> np.ndarray:
     """{0,255} single-channel bw layer. Threshold is Otsu (the real ink/paper
     valley, kept as is so light strokes survive); on a degenerate near-blank page
     -- high Otsu with no genuinely dark pixels -- ink_threshold drops to the
@@ -535,6 +693,9 @@ def binarize_bw(bgr: np.ndarray, book_valley: "int | None" = None,
     from .geometry.margin import ink_threshold
 
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
+    manual = method in ("lighter", "darker")
+    if restore and restore[0] == "sharpen" and not manual:
+        gray = sharpen_for_cut(gray, restore[1])
     thr = ink_threshold(gray, book_valley)
     if method in ("lighter", "darker"):
         thr = int(np.clip(thr + (-22 if method == "lighter" else 22), 1, 254))
@@ -563,6 +724,10 @@ def binarize_bw(bgr: np.ndarray, book_valley: "int | None" = None,
         # Solid ink wider than the kernel is its own background after the
         # closing; keep what is plainly dark on the page itself.
         bw = np.where((norm <= thr_norm) | (gray <= min(thr, SOLID_INK_MAX)), 0, 255).astype(np.uint8)
+    # Old letterpress drawn up from a soft scan (not when the reviewer chose
+    # a lighter or darker cut by hand).
+    if restore and restore[0] == "deblur" and not manual:
+        bw = deblur_cut(gray, bw, thr, restore[1])
     if soft_edge and method is None and soft_boxes:
         _cut_soft_boxes(bw, gray, thr, soft_boxes)
     return bw
@@ -696,7 +861,8 @@ def _compose_bilevel_canvas(
         binary = precomputed_binary.copy()
     else:
         binary = binarize_bw(out_bgr, settings.ink_valley, params.review_binarize,
-                             soft_edge=settings.soft_edge_ink, soft_boxes=soft_boxes)
+                             soft_edge=settings.soft_edge_ink, soft_boxes=soft_boxes,
+                             restore=upscale_restore(params, settings))
     valid_photos = []
     for (x0, y0, x1, y1, tone) in photo_boxes:
         x0i, y0i = max(0, int(x0)), max(0, int(y0))
@@ -786,6 +952,7 @@ def _prepare_bilevel_layers(
         precomputed_binary = binarize_bw(
             out_bgr, settings.ink_valley, params.review_binarize,
             soft_edge=settings.soft_edge_ink, soft_boxes=soft_boxes,
+            restore=upscale_restore(params, settings),
         )
 
     if params.output_stages and not params.output_stages.tone_overlays:
@@ -905,6 +1072,7 @@ def _render_and_encode_page(args) -> dict:
         precomputed_binary = binarize_bw(
             out_bgr, settings.ink_valley, params.review_binarize,
             soft_edge=settings.soft_edge_ink, soft_boxes=soft_boxes,
+            restore=upscale_restore(params, settings),
         )
         vecfills, tint_zones, tone_alpha, _, _ = _prepare_bilevel_layers(
             out_bgr, params, settings, lines, photo_boxes, original.shape,

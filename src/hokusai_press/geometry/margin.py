@@ -3135,7 +3135,10 @@ def _normalize_margins_unified(
             ]
             bf = _type_frame(bxs)
             frames_par[par] = bf
-            vbounds_par[par] = _virtual_frame_for_parity(ps_par, bodies, bf)
+            # A centred folio is printed on the body's centre line: centre the
+            # body itself, a sidebar on one face does not move the page.
+            vbounds_par[par] = ((bf.x0, bf.x1) if is_center_folio
+                                else _virtual_frame_for_parity(ps_par, bodies, bf))
 
     if not has_folio_consensus and (0 not in frames_par or 1 not in frames_par):
         return set()
@@ -3225,14 +3228,39 @@ def _normalize_margins_unified(
     # original keeps the type area toward the gutter, so its offset from the
     # paper centre swaps sign between the two faces of a sheet. When the
     # virtual frame is centred, place the folio by its offset from that frame.
+    # A page-by-page reading (the folio against that page's own full-width
+    # body) is free of how each page sat on the scanner; the frame reading
+    # (median folio against a frame built from other pages' bodies) is not,
+    # but it holds where bodies are irregular. A centred folio sits at the
+    # same place on both faces, so take the reading that agrees across them.
     if (not use_mirror and has_folio_consensus and is_center_folio
             and 0 in vbounds_par and 1 in vbounds_par):
-        offs = {}
+        by_frame: dict[int, float] = {}
+        by_page: dict[int, float] = {}
         for par in (0, 1):
             vc = 0.5 * (vbounds_par[par][0] + vbounds_par[par][1])
-            offs[par] = float(np.median([0.5 * (x0 + x1) - vc for x0, x1, *_ in folio_obs[par]]))
+            by_frame[par] = float(np.median([0.5 * (x0 + x1) - vc for x0, x1, *_ in folio_obs[par]]))
+            bf = frames_par[par]
+            vc_from_bf = vc - 0.5 * (bf.x0 + bf.x1)
+            per_page = []
+            for x0, x1, *_, p in folio_obs[par]:
+                body = bodies.get(id(p))
+                if body is None:
+                    continue
+                k = 25.4 / p.dpi
+                b = body[1]
+                if abs(b.width * k - bf.width) <= 3.0:
+                    per_page.append(0.5 * (x0 + x1) - 0.5 * (b.x0 + b.x1) * k - vc_from_bf)
+            if len(per_page) >= 6:
+                by_page[par] = float(np.median(per_page))
+        offs = by_frame
+        if len(by_page) == 2 and abs(by_page[0] - by_page[1]) < abs(by_frame[0] - by_frame[1]):
+            offs = by_page
         if abs(offs[0] - offs[1]) <= 0.015 * W:
-            offs = {0: 0.5 * (offs[0] + offs[1]), 1: 0.5 * (offs[0] + offs[1])}
+            # Agreeing faces: the folio is printed on the centre line, and the
+            # last fraction of a mm between it and the body box is the box
+            # (ragged line ends, hanging punctuation), not the print.
+            offs = {0: 0.0, 1: 0.0}
         folio_tx = {par: 0.5 * W + offs[par] for par in (0, 1)}
 
     # Minimal canvas widening for outer-protruding folios/headers (only when centering, not S > 8mm)
