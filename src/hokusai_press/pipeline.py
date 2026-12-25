@@ -440,6 +440,14 @@ def _correct_half_turns(
                     or caption_counts[text] > 1 or not orientation.mixed_japanese_caption(text)):
                 continue
             original = lazy_loader.load_oriented(source) if is_lazy else args[1]
+            # A folio in its place outweighs the reading of one caption (a
+            # misread running head over a table taken for a plate).
+            position = orientation.folio_position(source.page_index, by_index)
+            if position is not None and orientation.folio_confirms_upright(
+                _apply_deskew(cv2.cvtColor(original, cv2.COLOR_BGR2GRAY), page.deskew.angle_deg),
+                position,
+            ):
+                continue
         else:
             continue
         if is_lazy:

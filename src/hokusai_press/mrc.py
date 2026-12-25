@@ -239,7 +239,7 @@ class MrcPageBuilder:
                     binary[y0i:y1i, x0i:x1i] = 255
                     overlays.append({
                         "pdf": encode_levels_pdf(
-                            posterize_figure(out_bgr[y0i:y1i, x0i:x1i])),
+                            posterize_figure(getattr(tone, "crop", out_bgr[y0i:y1i, x0i:x1i]))),
                         "rect": (x0i, h - y1i, x1i, h - y0i),
                     })
                     continue

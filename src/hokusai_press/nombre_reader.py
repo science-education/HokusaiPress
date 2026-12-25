@@ -18,7 +18,7 @@ from typing import Optional
 import cv2
 import numpy as np
 
-from .geometry.margin import ink_threshold, remove_edge_shadows
+from .geometry.margin import clear_shaded_paper, ink_threshold, remove_edge_shadows
 from .model import Box
 from .nombre import parse_numeral, parse_roman
 
@@ -749,6 +749,10 @@ def _suppress_screen(gray: np.ndarray, px_per_mm: float, open_mm: float) -> np.n
     return cleaned
 
 
+# Paper scatters this far (grey levels) below its bright end.
+PAPER_GRAIN = 6
+
+
 def _detect_band_tokens(
     gray_band: np.ndarray,
     y_offset: int,
@@ -781,13 +785,13 @@ def _detect_band_tokens(
         return found
 
     thr = min(ink_threshold(gray_band), 215)
-    bin_otsu = (gray_band <= thr).astype(np.uint8)
     bg = _uint8_percentile(gray_band, 90)
     if bg > 180.0:
-        bin_loc = (gray_band <= max(100.0, bg - 38.0)).astype(np.uint8)
-        dark = np.maximum(bin_otsu, bin_loc)
-    else:
-        dark = bin_otsu
+        # A cut within the paper's own tones (a dim scan with a white wedge
+        # left by deskew) takes the whole band for ink.
+        thr = max(thr if thr < bg - PAPER_GRAIN else 0, int(max(100.0, bg - 38.0)))
+    dark = (gray_band <= thr).astype(np.uint8)
+    clear_shaded_paper(gray_band, dark, thr)
 
     _remove_band_edge_components(dark, y_offset == 0, px_per_mm)
 
@@ -846,6 +850,12 @@ def _detect_band_tokens(
             if th < min_h or th > max_h or tw < min_w or tw > max_w:
                 continue
             tight.append((tx0, ty0, tx1, ty1))
+        if len(tight) == 1:
+            # Dots bloat a box both ways. Same width at a lower height is a
+            # number whose faint middle strokes fell under the finer cut.
+            tx0, ty0, tx1, ty1 = tight[0]
+            if tx1 - tx0 >= 0.85 * (bx1 - bx0) and ty1 - ty0 < 0.75 * (by1 - by0):
+                return [(bx0, by0, bx1, by1)]
         return tight if tight else [(bx0, by0, bx1, by1)]
 
     tokens: list[tuple[float, float, float, float]] = []

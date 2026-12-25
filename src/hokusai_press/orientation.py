@@ -142,6 +142,11 @@ def folio_points_to_half_turn(gray: np.ndarray, position: np.ndarray) -> bool:
             and 2 <= _folio_glyph_count(gray[::-1, ::-1], position) <= 5)
 
 
+def folio_confirms_upright(gray: np.ndarray, position: np.ndarray) -> bool:
+    """The book's folio is where it belongs, and only the way the page is now."""
+    return folio_points_to_half_turn(gray[::-1, ::-1], position)
+
+
 def plate_caption(page: PageParams, *, below: bool) -> Region | None:
     """Return a lone short horizontal caption separated from a dominant illustration."""
     m = page.margin
