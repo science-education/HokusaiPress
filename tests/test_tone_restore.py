@@ -666,3 +666,124 @@ def test_spread_single_sided_cream_cover_detected_as_tinted():
     tinted = detect_tinted_pages(pages, stats)
     assert tinted == [True, False, False, True]
 
+
+def test_printed_panels_on_white_paper_are_not_taken_for_shaded_paper():
+    """Grey heading bars with reversed type: their closed background lies just
+    under the cut like shaded paper does, but they end at an edge. Normalizing
+    them hollowed the bars out."""
+    import cv2
+
+    from hokusai_press.render import SHADED_PAPER_MAX_FRAC, _shaded_paper, binarize_bw
+
+    gray = np.full((1000, 700), 252, np.uint8)
+    for y in range(60, 950, 200):
+        gray[y:y + 60, 60:640] = 125                 # the bar
+        gray[y + 25:y + 33, 100:400] = 252           # reversed type
+        for line in range(y + 85, y + 180, 30):
+            gray[line:line + 3, 60:640] = 20         # body text
+    gray = cv2.GaussianBlur(gray, (0, 0), 1.0)
+    assert _shaded_paper(gray, 170)[0] <= SHADED_PAPER_MAX_FRAC
+    for restore in (None, ("sharpen", 2.0)):
+        bw = binarize_bw(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR), restore=restore)
+        assert float((bw[70:80, 80:620] == 0).mean()) > 0.95
+
+    # The same area fading into the paper is shade.
+    yy, xx = np.mgrid[0:1000, 0:700]
+    shade = np.clip(250 - 130 * np.clip((xx + yy - 900) / 800.0, 0, 1), 0, 255).astype(np.uint8)
+    assert _shaded_paper(shade, 170)[0] > SHADED_PAPER_MAX_FRAC
+
+
+def test_sharpening_does_not_mottle_a_grainy_solid_bar():
+    import cv2
+
+    from hokusai_press.render import binarize_bw
+
+    rng = np.random.default_rng(0)
+    gray = np.full((900, 700), 250.0)
+    gray[100:170, 60:640] = 120                      # grey bar, grain up to the cut
+    for line in range(220, 880, 30):
+        gray[line:line + 4, 60:640] = 20
+    gray += cv2.GaussianBlur(rng.normal(0, 90, gray.shape), (0, 0), 1.5)
+    bgr = cv2.cvtColor(np.clip(gray, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+    plain = binarize_bw(bgr)
+    sharp = binarize_bw(bgr, restore=("sharpen", 2.0))
+    inside = np.s_[115:155, 80:620]
+    assert float((plain[inside] == 0).mean()) > 0.95
+    assert float((sharp[inside] == 0).mean()) > float((plain[inside] == 0).mean()) - 0.02
+
+
+def test_type_broken_up_by_sharpening_goes_back_to_the_plain_cut():
+    """Coloured bold type is an even grey near the cut and loses most of its
+    ink when sharpened; it comes back whole. Black type, only thinned, keeps
+    the sharpened cut, and specks sharpening cleared stay cleared."""
+    from hokusai_press.render import _keep_plain_ink
+
+    plain = np.full((200, 300), 255, np.uint8)
+    plain[20:60, 20:26] = 0           # coloured stroke
+    plain[20:60, 100:112] = 0         # black stroke
+    plain[100:105, 200:205] = 0       # speck
+    bw = np.full_like(plain, 255)
+    bw[20:60, 20:21] = 0              # only its rim is left
+    bw[21:59, 101:111] = 0            # thinned by a pixel all round
+    thinned = bw[:, 90:120].copy()
+    _keep_plain_ink(bw, plain, 2.0)
+    assert (bw[20:60, 20:26] == 0).all()
+    assert (bw[:, 90:120] == thinned).all()
+    assert (bw[95:110, 195:210] == 255).all()
+
+
+def test_shaded_corner_stays_white_when_sharpened():
+    """Sharpening lowers the cut, so it blackens too small a corner to be
+    taken for shade; the plain cut still tells."""
+    import cv2
+
+    from hokusai_press.render import binarize_bw
+
+    yy, xx = np.mgrid[0:1000, 0:700]
+    corner = np.clip((yy / 1000.0 + (700 - xx) / 700.0 - 0.9) / 1.1, 0, 1)
+    gray = (242 - 60 * corner ** 1.5)
+    for line in range(60, 960, 30):
+        gray[line:line + 5, 90:640] = 40
+    gray = cv2.GaussianBlur(gray, (0, 0), 1.5).astype(np.uint8)
+    bw = binarize_bw(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR), restore=("sharpen", 2.0))
+    assert float((bw[850:, :80] == 0).mean()) < 0.02
+    # a dark grey label away from the shade keeps the global cut
+    gray[30:55, 500:680] = 135
+    bw = binarize_bw(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR), restore=("sharpen", 2.0))
+    assert float((bw[850:, :80] == 0).mean()) < 0.02
+    assert float((bw[33:52, 510:670] == 0).mean()) > 0.95
+    assert float((bw[300:305, 100:630] == 0).mean()) > 0.9
+
+
+def _grey_panel_page(panel: int, ink: int) -> np.ndarray:
+    import cv2
+
+    rng = np.random.default_rng(0)
+    page = np.full((1600, 1200, 3), 246, np.uint8)
+    cv2.rectangle(page, (150, 200), (1050, 290), (panel,) * 3, -1)
+    for x in range(200, 980, 60):       # strokes of a line of type
+        cv2.rectangle(page, (x, 220), (x + 36, 230), (ink,) * 3, -1)
+        cv2.rectangle(page, (x + 14, 220), (x + 22, 270), (ink,) * 3, -1)
+    noise = rng.normal(0, 6, page.shape[:2])[..., None]
+    return np.clip(page + noise, 0, 254).astype(np.uint8)
+
+
+@pytest.mark.parametrize("restore", [None, ("sharpen", 2.0)])
+def test_dark_type_on_a_grey_panel_stays_readable(restore):
+    """Both the panel and its type lie under the page's cut; cut there, the
+    heading turned into a black bar."""
+    from hokusai_press.render import binarize_bw
+
+    bw = binarize_bw(_grey_panel_page(165, 115), 192, None, restore=restore)
+    inside = bw[210:280, 160:1040] == 0
+    stroke = bw[222:228, 205:230] == 0
+    assert stroke.mean() > 0.95
+    assert inside.mean() < 0.35
+
+
+def test_reversed_type_on_a_grey_panel_keeps_its_black_ground():
+    from hokusai_press.render import binarize_bw
+
+    bw = binarize_bw(_grey_panel_page(150, 250), 192, None, restore=("sharpen", 2.0))
+    assert (bw[222:228, 205:230] == 255).mean() > 0.95
+    assert (bw[240:280, 160:195] == 0).mean() > 0.95

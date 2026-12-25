@@ -491,6 +491,22 @@ def _figure_tone_boxes(out: np.ndarray, params: PageParams, box_M, figure_tone: 
     return boxes
 
 
+# A solid fill replaces the whole figure by one flat tone, so nothing in the
+# figure may be lighter than that tone by more than this (reversed letters, the
+# subject of a photo on a black ground) over more than this share of it. The
+# rim is left out: the figure's box may reach into the paper around it.
+FILL_LIGHTER_DELTA = 50
+FILL_MAX_LIGHTER = 0.005
+FILL_RIM_SHARE = 0.04
+
+
+def _has_lighter_detail(gray: np.ndarray, tone: float) -> bool:
+    h, w = gray.shape
+    dy, dx = int(h * FILL_RIM_SHARE), int(w * FILL_RIM_SHARE)
+    inner = gray[dy:h - dy, dx:w - dx]
+    return float(np.mean(inner > tone + FILL_LIGHTER_DELTA)) > FILL_MAX_LIGHTER
+
+
 def _figure_vecfills(
     out_bgr: np.ndarray,
     params: PageParams,
@@ -518,8 +534,10 @@ def _figure_vecfills(
             continue
         gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
         # Median is stable under small antialiasing or scan noise at the edge.
-        tone = float(np.median(gray)) / 255.0
-        fills.append({"rect": (x0i, y0i, x1i, y1i), "gray": tone})
+        tone = float(np.median(gray))
+        if _has_lighter_detail(gray, tone):
+            continue
+        fills.append({"rect": (x0i, y0i, x1i, y1i), "gray": tone / 255.0})
     return fills
 
 
@@ -693,8 +711,16 @@ def binarize_bw(bgr: np.ndarray, book_valley: "int | None" = None,
     from .geometry.margin import ink_threshold
 
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
+    page = gray
     manual = method in ("lighter", "darker")
+    plain = None
+    shade = None
     if restore and restore[0] == "sharpen" and not manual:
+        plain_thr = ink_threshold(gray, book_valley)
+        plain = np.where(gray <= plain_thr, 0, 255).astype(np.uint8)
+        # The sharpened page cuts lower: it blackens less of a shaded corner,
+        # too little to be noticed below, but still blackens it.
+        shade = _local_cut_area(gray, plain, plain_thr, method)
         gray = sharpen_for_cut(gray, restore[1])
     thr = ink_threshold(gray, book_valley)
     if method in ("lighter", "darker"):
@@ -710,10 +736,12 @@ def binarize_bw(bgr: np.ndarray, book_valley: "int | None" = None,
     # Paper that darkens under the cut in places (a corner in shadow, light
     # falling off across a page) turns black there under any global cut, even
     # when the page as a whole is not crushed; it takes the same path.
-    if method == "local" or (method is None and (
-        (thr >= 150 and float((bw == 0).mean()) > 0.13 and _paper_p80(gray) < 245.0)
-        or _shaded_paper_frac(gray, thr) > SHADED_PAPER_MAX_FRAC
-    )):
+    own_shade = _local_cut_area(gray, bw, thr, method)
+    if own_shade is not None:
+        shade = own_shade if shade is None else shade | own_shade
+    if plain is not None and (shade is None or not shade.all()):
+        _keep_plain_ink(bw, plain, restore[1])
+    if shade is not None:
         k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))
         bg = cv2.GaussianBlur(cv2.morphologyEx(gray, cv2.MORPH_CLOSE, k), (31, 31), 0)
         norm = np.clip(
@@ -723,14 +751,121 @@ def binarize_bw(bgr: np.ndarray, book_valley: "int | None" = None,
         thr_norm, _ = cv2.threshold(norm, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         # Solid ink wider than the kernel is its own background after the
         # closing; keep what is plainly dark on the page itself.
-        bw = np.where((norm <= thr_norm) | (gray <= min(thr, SOLID_INK_MAX)), 0, 255).astype(np.uint8)
+        local = (norm <= thr_norm) | (gray <= min(thr, SOLID_INK_MAX))
+        bw = np.where(np.where(shade, local, bw == 0), 0, 255).astype(np.uint8)
     # Old letterpress drawn up from a soft scan (not when the reviewer chose
     # a lighter or darker cut by hand).
     if restore and restore[0] == "deblur" and not manual:
         bw = deblur_cut(gray, bw, thr, restore[1])
+    if method is None:
+        _cut_grey_panels(bw, page, thr if plain is None else plain_thr, shade)
     if soft_edge and method is None and soft_boxes:
         _cut_soft_boxes(bw, gray, thr, soft_boxes)
     return bw
+
+
+# Dark print on a grey panel: the panel itself lies under the page's cut, and
+# cut there it turns black together with its text. Such a panel is even in
+# tone, has nothing lighter than the cut in it (reversed letters stand out on
+# black) and carries marks at least this much darker than itself ...
+PANEL_MIN_CONTRAST = 24
+# ... covering this share of it: less is specks, more is a picture or a frame.
+PANEL_MARK_SHARE = (0.03, 0.45)
+PANEL_MAX_LIGHT = 0.01
+PANEL_MAX_SPREAD = 24
+PANEL_MIN_AREA = 0.0015     # share of the page
+
+
+def _cut_grey_panels(bw: np.ndarray, gray: np.ndarray, thr: int,
+                     shade: "np.ndarray | None" = None) -> None:
+    """Cut grey panels that carry darker print between the panel and the print,
+    in place, so that the text stays readable. Shaded paper (`shade`) has had
+    its local cut already."""
+    small = cv2.resize(gray, (max(1, gray.shape[1] // 4), max(1, gray.shape[0] // 4)),
+                       interpolation=cv2.INTER_AREA)
+    # the text closed away; a little over a stroke's width at this scale
+    bg = cv2.morphologyEx(small, cv2.MORPH_CLOSE,
+                          cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+    count, lab, stats, _ = cv2.connectedComponentsWithStats(
+        (bg <= thr).astype(np.uint8), connectivity=4)
+    core_k = np.ones((5, 5), np.uint8)
+    sy, sx = gray.shape[0] / small.shape[0], gray.shape[1] / small.shape[1]
+    for j in range(1, count):
+        x, y, w, h, area = (int(v) for v in stats[j])
+        if area < PANEL_MIN_AREA * small.size or min(w, h) < 12:
+            continue
+        win = np.s_[y:y + h, x:x + w]
+        part = (lab[win] == j).astype(np.uint8)
+        outline, _ = cv2.findContours(part, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        whole = cv2.drawContours(np.zeros_like(part), outline, -1, 1, cv2.FILLED)
+        core = cv2.erode(whole, core_k, borderValue=0) > 0
+        if not core.any():
+            continue
+        px, ground = small[win][core], bg[win][core]
+        tone = float(np.median(ground))
+        lo, hi = np.percentile(ground, (10, 90))
+        if tone <= SOLID_INK_MAX or hi - lo > PANEL_MAX_SPREAD or float((px > thr).mean()) > PANEL_MAX_LIGHT:
+            continue
+        marks = px < tone - PANEL_MIN_CONTRAST
+        if not PANEL_MARK_SHARE[0] <= float(marks.mean()) <= PANEL_MARK_SHARE[1]:
+            continue
+        cut = (tone + float(np.median(px[marks]))) / 2
+        x0, x1 = int(round(x * sx)), min(gray.shape[1], int(round((x + w) * sx)))
+        y0, y1 = int(round(y * sy)), min(gray.shape[0], int(round((y + h) * sy)))
+        if shade is not None and float(shade[y0:y1, x0:x1].mean()) > 0.2:
+            continue
+        area_full = cv2.resize(core.astype(np.uint8), (x1 - x0, y1 - y0), interpolation=cv2.INTER_NEAREST) > 0
+        soft = cv2.GaussianBlur(gray[y0:y1, x0:x1], (0, 0), 1.2)      # the print's grain
+        bw[y0:y1, x0:x1][area_full] = np.where(soft <= cut, 0, 255)[area_full]
+
+
+def _local_cut_area(gray: np.ndarray, bw: np.ndarray, thr: int,
+                    method: "str | None") -> "np.ndarray | None":
+    """Where the global cut would turn darkened paper black (see binarize_bw):
+    the whole page when it is crushed or the reviewer asked for the local cut,
+    the shaded areas otherwise, None when there are none. Print elsewhere on
+    the page keeps the global cut, which does not hollow out its panels."""
+    if method == "local":
+        return np.ones(gray.shape, bool)
+    if method is not None:
+        return None
+    if thr >= 150 and float((bw == 0).mean()) > 0.13 and _paper_p80(gray) < 245.0:
+        return np.ones(gray.shape, bool)
+    frac, area = _shaded_paper(gray, thr)
+    return area if frac > SHADED_PAPER_MAX_FRAC else None
+
+
+# Sharpening may take ink only this near (source px) to the edge of the plain
+# cut's ink; it thins black strokes by less.
+SHARPEN_RIM_PX = 1.0
+# A character keeps 0.75 and more of its plain-cut ink when sharpened; one
+# printed in colour or grey near the cut breaks up and keeps less than this.
+SHARPEN_MIN_KEPT = 0.7
+# Smaller marks (source px) are specks: what sharpening clears stays cleared.
+SHARPEN_MARK_PX = 40
+
+
+def _keep_plain_ink(bw: np.ndarray, plain: np.ndarray, sigma: float) -> None:
+    """Put the plain cut back into the sharpened cut `bw`, in place, where
+    sharpening does harm. It is for stroke edges; on ink of an even grey near
+    the cut (a heading bar, coloured type) it amplifies the print's grain
+    across the cut. That mottles the areas and breaks up the characters."""
+    count, lab, stats, _ = cv2.connectedComponentsWithStats(
+        (plain == 0).astype(np.uint8), connectivity=8)
+    area = stats[:, cv2.CC_STAT_AREA]
+    mark = area >= SHARPEN_MARK_PX * sigma ** 2
+    mark[0] = False
+    if not mark.any():
+        return
+    r = max(1, int(round(SHARPEN_RIM_PX * sigma)))
+    # the grain's pinholes are no edge
+    ink = cv2.morphologyEx((plain == 0).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    inside = (cv2.erode(ink, np.ones((2 * r + 1, 2 * r + 1), np.uint8)) > 0) & mark[lab]
+    bw[inside] = 0
+    kept = np.bincount(lab[bw == 0], minlength=count)
+    broken = mark & (kept < SHARPEN_MIN_KEPT * area)
+    if broken.any():
+        bw[broken[lab]] = 0
 
 
 # Paper background lying under the global cut over more than this share of
@@ -739,15 +874,24 @@ SHADED_PAPER_MAX_FRAC = 0.02
 # How far under the cut background still counts as shaded paper; darker is
 # printed solid ink (a black band, a reversed panel), not paper.
 SHADED_PAPER_DEPTH = 60
+# Shade fades into the paper around it (3-12 grey levels across its border on
+# yellowed books); a printed grey or coloured panel, bar or photo stops at an
+# edge (mostly 40 and up). A border step from here on marks print.
+SHADED_PAPER_MAX_STEP = 14
+# The local cut also covers paper up to this much lighter than the cut around
+# the shade, where the global cut would leave it speckled.
+SHADED_PAPER_FADE = 20
 # On the local path, page pixels at or under this stay ink whatever their
 # surroundings (a solid black area is its own background after the closing).
 SOLID_INK_MAX = 110
 
 
-def _shaded_paper_frac(gray: np.ndarray, thr: int) -> float:
-    """Share of the page's own pixels whose paper background (text closed
+def _shaded_paper(gray: np.ndarray, thr: int) -> "tuple[float, np.ndarray | None]":
+    """(share, area) of shaded paper: the share of the page's own pixels whose paper background (text closed
     away, at quarter scale) lies under the cut but not so far under that it
-    is printed solid ink."""
+    is printed solid ink. Areas with a sharp border are print, not shade:
+    normalizing them would hollow out grey and coloured panels. The area is the
+    shade with the slightly lighter paper it fades into."""
     small = cv2.resize(gray, (max(1, gray.shape[1] // 4), max(1, gray.shape[0] // 4)),
                        interpolation=cv2.INTER_AREA)
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
@@ -755,8 +899,43 @@ def _shaded_paper_frac(gray: np.ndarray, thr: int) -> float:
     own = small < 255
     n = int(own.sum())
     if not n:
-        return 0.0
-    return float(((bg <= thr) & (bg > thr - SHADED_PAPER_DEPTH) & own).sum()) / n
+        return 0.0, None
+    under = ((bg <= thr) & (bg > thr - SHADED_PAPER_DEPTH) & own).astype(np.uint8)
+    if under.sum() <= SHADED_PAPER_MAX_FRAC * n:
+        return float(under.sum()) / n, None
+    count, lab, stats, _ = cv2.connectedComponentsWithStats(under, connectivity=8)
+    ring_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
+    r = 9
+    shaded = 0
+    found = np.zeros(count, bool)
+    for j in range(1, count):
+        x, y, w, h, area = (int(v) for v in stats[j])
+        if area < 0.002 * n:
+            continue            # shade is broad; specks this size are print
+        win = np.s_[max(0, y - r):y + h + r, max(0, x - r):x + w + r]
+        part = (lab[win] == j).astype(np.uint8)
+        outside = (cv2.dilate(part, ring_k) > 0) & (part == 0) & (bg[win] > thr)
+        # Painted white beside a shaded corner is no printed edge; it counts
+        # only where the page itself hardly borders the area.
+        page_side = outside & own[win]
+        if page_side.any() and page_side.sum() >= 0.25 * outside.sum():
+            outside = page_side
+        rim = (part > 0) & (cv2.erode(part, ring_k, borderValue=0) == 0)
+        if outside.any() and (np.median(bg[win][outside])
+                              - np.median(bg[win][rim])) >= SHADED_PAPER_MAX_STEP:
+            continue
+        shaded += area
+        found[j] = True
+    if not shaded:
+        return 0.0, None
+    # follow the shade into the paper just over the cut
+    seed = found[lab]
+    _, wide = cv2.connectedComponents(
+        ((bg <= thr + SHADED_PAPER_FADE) | seed).astype(np.uint8), connectivity=8)
+    ids = np.unique(wide[seed])
+    area = cv2.dilate(np.isin(wide, ids[ids > 0]).astype(np.uint8), ring_k)
+    area = cv2.resize(area, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
+    return float(shaded) / n, area
 
 
 def _paper_p80(gray: np.ndarray) -> float:

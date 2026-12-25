@@ -130,3 +130,20 @@ def test_m3_flat_figure_content_stream_contains_vecfill_ops(tmp_path):
     assert b" re " in content
     assert b" f" in content
     assert b" g " in content
+
+
+def test_dark_photo_is_not_flattened_to_a_solid_fill():
+    """A bilevel scan of a photo that is mostly black has only two tones, like
+    a solid panel; its white subject must survive."""
+    from hokusai_press.render import _figure_vecfills
+
+    img = np.full((480, 360, 3), 255, dtype=np.uint8)
+    img[140:340, 70:290] = 0
+    params = _params([Region(kind=RegionKind.FIGURE, box=Box(70, 140, 290, 340))])
+    settings = RenderSettings(target_dpi=600, output_margin_mm=0.0)
+    solid, *_ = render_page_image(img, params, settings)
+    assert len(_figure_vecfills(solid, params, settings, img.shape)) == 1
+
+    img[200:230, 140:200] = 255
+    photo, *_ = render_page_image(img, params, settings)
+    assert _figure_vecfills(photo, params, settings, img.shape) == []
