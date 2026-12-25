@@ -68,6 +68,21 @@ def test_sparse_or_inconsistent_folios_give_no_labels():
     assert page_labels([3, 9, 1, 40, 22, 7, 15, 30]) is None
 
 
+def test_folios_misread_throughout_give_no_labels():
+    # only the last digit of each numeral was read: 1-9 over and over
+    assert page_labels([(i % 10) or None for i in range(1, 80)]) is None
+    # two short agreeing runs that leave most pages "<previous>の<n>"
+    numbers = [None] * 60
+    numbers[0:4] = [1, 2, 3, 4]
+    numbers[50:54] = [7, 8, 9, 10]
+    assert page_labels(numbers) is None
+
+
+def test_book_bound_from_two_numbered_parts_keeps_its_labels():
+    labels = page_labels(list(range(1, 41)) + list(range(1, 25)))
+    assert texts(labels)[:2] == ["1", "2"] and texts(labels)[40:42] == ["後1", "後2"]
+
+
 def _page(number, nombre_rel, i):
     content = Box(100, 100, 1100, 1700)
     cx = content.x0 + nombre_rel * content.width
@@ -94,6 +109,29 @@ def test_right_bound_book_and_verso_first():
     nav = navigation_for(_book(2, recto_rel=0.05))
     assert nav.direction == "R2L"
     assert nav.first_recto is False
+
+
+def _spread(first_slot, numbers):
+    """Two-page frames: slots first_slot, first_slot + 1 share a frame, etc."""
+    pages = []
+    for i, n in enumerate(numbers):
+        page = _page(n, 0.5, i)
+        frame, half = divmod(i - first_slot, 2)
+        page.source.source_page_index = frame + 1
+        page.source.spread_side = "LR"[half]
+        pages.append(page)
+    return pages
+
+
+def test_halves_of_one_frame_decide_the_spread():
+    # misread folios of the wrong parity do not outvote the scan
+    numbers = list(range(2, 14))
+    assert navigation_for(_spread(1, numbers)).first_recto is True
+    assert navigation_for(_spread(0, [n + 1 for n in numbers])).first_recto is False
+    # nothing read at all
+    assert navigation_for(_spread(1, [None] * 12)).first_recto is True
+    # a single-page scan still goes by its folios
+    assert navigation_for(_book(2, recto_rel=0.05)).first_recto is False
 
 
 def _pdf(n):

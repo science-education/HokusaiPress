@@ -7,7 +7,8 @@ Three things a scanned book needs so a viewer behaves like the paper book:
    numbers the pipeline read (PageParams.page_number), never from OCR text.
 2. /PageLayout TwoPageLeft|TwoPageRight -- which page opens a spread. A spread
    is always (verso, recto) and a recto carries an odd page number, so the
-   parity of the printed numbers decides whether PDF page 1 stands alone.
+   parity of the printed numbers decides whether PDF page 1 stands alone. A
+   two-page scan shows it directly: the halves of one frame face each other.
 3. /ViewerPreferences /Direction R2L|L2R -- the binding. The folio sits at the
    outer corner, so on rectos it is on the right of the text block of a
    left-bound book and on the left of a right-bound one. When the folios are
@@ -33,6 +34,12 @@ BACK_PREFIX = "後"
 COVER_LABELS = ("表紙", "表紙裏")
 PLATE_PREFIX = "図版"
 PLATE = object()     # output_slots entry for a page added outside the scan
+# Labels are kept only if this share of the folios read lands in the body
+# numbering, and at most this share of the pages needs a "<previous>の" label.
+# Books bound from several separately numbered parts read 0.56 and up; books
+# whose folios are mostly misread stay at 0.4 or below, or exceed the latter.
+MIN_BODY_SHARE = 0.5
+MAX_SUB_SHARE = 1 / 3
 
 
 def roman(n: int) -> str:
@@ -275,7 +282,31 @@ def page_labels(numbers: Sequence[Optional[int]], min_agree: float = 0.6) -> Opt
             break
     for s in range(front):
         labels[s] = Label(FRONT_PREFIX, s + 1)
-    return [lab or Label(FRONT_PREFIX, i + 1) for i, lab in enumerate(labels)]
+    out = [lab or Label(FRONT_PREFIX, i + 1) for i, lab in enumerate(labels)]
+    # Folios misread throughout (a kanji numeral read as its last digit) still
+    # chain into short runs, 1-9, 1-9, ...: most reads then land outside the
+    # body numbering, or most pages get a made-up sub-label. No labels at all
+    # serve the reader better than those.
+    in_body = sum(out[i].body for i, _ in read)
+    sub = sum("の" in lab.prefix for lab in out)
+    if in_body < MIN_BODY_SHARE * len(read) or sub > MAX_SUB_SHARE * n:
+        return None
+    return out
+
+
+def _spread_first_recto(pages) -> Optional[bool]:
+    """Which pages face each other, from the scan itself: the two halves of
+    one two-page frame do. None when the book has too few such pairs, or they
+    fall on both parities (pages or blanks put in between)."""
+    votes = [i % 2 for i, (a, b) in enumerate(zip(pages, pages[1:]))
+             if a is not None and b is not None
+             and a.source.spread_side and b.source.spread_side
+             and a.source.spread_side != b.source.spread_side
+             and a.source.raw_page_index == b.source.raw_page_index]
+    odd = sum(votes)
+    if len(votes) < 4 or min(odd, len(votes) - odd) > 0.1 * len(votes):
+        return None
+    return odd * 2 > len(votes)     # pairs start on odd slots -> slot 0 opens alone
 
 
 def _first_recto(numbers: Sequence[Optional[int]], labels: Optional[list[Label]]) -> Optional[bool]:
@@ -356,7 +387,10 @@ def navigation_for(slots: Sequence) -> Navigation:
                 labels.append(Label(PLATE_PREFIX, plates))
             else:
                 labels.append(next(it))
-    return Navigation(labels, _first_recto(numbers, labels), _direction(pages, numbers, labels))
+    recto = _spread_first_recto(pages)
+    if recto is None:
+        recto = _first_recto(numbers, labels)
+    return Navigation(labels, recto, _direction(pages, numbers, labels))
 
 
 def insert_plates(slots: list, before: int, count: int) -> list:
