@@ -165,3 +165,10 @@ def test_catalog_roundtrip_and_cover_prepend():
     prepend_pages(pdf, ("表紙",))
     assert pdf.Root.PageLayout == pikepdf.Name.TwoPageLeft
     assert read_labels(pdf)[3] == Label("", 1)
+
+
+def test_unnumbered_part_title_opens_the_body_after_front_matter():
+    front = [None, None, 1, 2, 3, 4, 5, 6]
+    labels = page_labels(front + [None, None] + list(range(3, 60)))
+    assert [lab.text() for lab in labels[:12]] == [
+        "前1", "前2", "i", "ii", "iii", "iv", "v", "vi", "1", "2", "3", "4"]

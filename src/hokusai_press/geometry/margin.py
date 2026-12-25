@@ -728,6 +728,99 @@ def _remove_fragmented_edge_lines(img: np.ndarray) -> np.ndarray:
     return out
 
 
+# Paper background lying under the global cut over more than this share of
+# the page (pure painted white aside) sends the page to local normalization.
+SHADED_PAPER_MAX_FRAC = 0.02
+# Paper this near above the cut is taken with it: its grain crosses the cut,
+# which leaves the paper speckled and the print on it swollen.
+SHADED_PAPER_GRAIN = 8
+# How far under the cut background still counts as shaded paper; darker is
+# printed solid ink (a black band, a reversed panel), not paper.
+SHADED_PAPER_DEPTH = 60
+# Shade fades into the paper around it (3-12 grey levels across its border on
+# yellowed books); a printed grey or coloured panel, bar or photo stops at an
+# edge (mostly 40 and up). A border step from here on marks print.
+SHADED_PAPER_MAX_STEP = 14
+# The local cut also covers paper up to this much lighter than the cut around
+# the shade, where the global cut would leave it speckled.
+SHADED_PAPER_FADE = 20
+# On the local path, page pixels at or under this stay ink whatever their
+# surroundings (a solid black area is its own background after the closing).
+SOLID_INK_MAX = 110
+# A mark on shaded paper is content when it is darker than this on gray whose
+# paper is normalized to 255; the paper's own grain stays above it.
+SHADED_CONTENT_MAX = 215
+
+
+def shaded_paper(gray: np.ndarray, thr: int) -> "tuple[float, np.ndarray | None]":
+    """(share, area) of shaded paper: the share of the page's own pixels whose paper background (text closed
+    away, at quarter scale) lies under the cut but not so far under that it
+    is printed solid ink. Areas with a sharp border are print, not shade:
+    normalizing them would hollow out grey and coloured panels. The area is the
+    shade with the slightly lighter paper it fades into."""
+    small = cv2.resize(gray, (max(1, gray.shape[1] // 4), max(1, gray.shape[0] // 4)),
+                       interpolation=cv2.INTER_AREA)
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    bg = cv2.GaussianBlur(cv2.morphologyEx(small, cv2.MORPH_CLOSE, k), (9, 9), 0)
+    own = small < 255
+    n = int(own.sum())
+    if not n:
+        return 0.0, None
+    edge = thr + SHADED_PAPER_GRAIN
+    under = ((bg <= edge) & (bg > thr - SHADED_PAPER_DEPTH) & own).astype(np.uint8)
+    if under.sum() <= SHADED_PAPER_MAX_FRAC * n:
+        return float(under.sum()) / n, None
+    count, lab, stats, _ = cv2.connectedComponentsWithStats(under, connectivity=8)
+    ring_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
+    r = 9
+    shaded = 0
+    found = np.zeros(count, bool)
+    for j in range(1, count):
+        x, y, w, h, area = (int(v) for v in stats[j])
+        if area < 0.002 * n:
+            continue            # shade is broad; specks this size are print
+        win = np.s_[max(0, y - r):y + h + r, max(0, x - r):x + w + r]
+        part = (lab[win] == j).astype(np.uint8)
+        outside = (cv2.dilate(part, ring_k) > 0) & (part == 0) & (bg[win] > edge)
+        # Painted white beside a shaded corner is no printed edge; it counts
+        # only where the page itself hardly borders the area.
+        page_side = outside & own[win]
+        if page_side.any() and page_side.sum() >= 0.25 * outside.sum():
+            outside = page_side
+        # Its rim there, not where a gutter's darkest shade was left out.
+        rim = (part > 0) & (cv2.dilate(outside.astype(np.uint8), ring_k) > 0)
+        if outside.any() and (np.median(bg[win][outside])
+                              - np.median(bg[win][rim])) >= SHADED_PAPER_MAX_STEP:
+            continue
+        shaded += area
+        found[j] = True
+    if not shaded:
+        return 0.0, None
+    # follow the shade into the paper just over the cut
+    seed = found[lab]
+    _, wide = cv2.connectedComponents(
+        ((bg <= edge + SHADED_PAPER_FADE) | seed).astype(np.uint8), connectivity=8)
+    ids = np.unique(wide[seed])
+    area = cv2.dilate(np.isin(wide, ids[ids > 0]).astype(np.uint8), ring_k)
+    area = cv2.resize(area, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
+    return float(shaded) / n, area
+
+
+def clear_shaded_paper(gray: np.ndarray, ink: np.ndarray, thr: int) -> None:
+    """Take shaded paper out of the ink mask, in place, keeping the print on it.
+
+    On a page lit unevenly the cut lies just under the paper, and the darker
+    side of the sheet passes it as one blob joined to the page edge: the
+    content became the whole sheet, and the folio in that corner was lost.
+    The renderer cuts such areas locally already (render.binarize_bw)."""
+    frac, area = shaded_paper(gray, thr)
+    if frac <= SHADED_PAPER_MAX_FRAC:
+        return
+    norm = paper_normalized(gray)
+    cut, _ = cv2.threshold(norm.astype(np.uint8), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    ink[area & (norm > min(cut, SHADED_CONTENT_MAX)) & (gray > min(thr, SOLID_INK_MAX))] = 0
+
+
 def _deskewed_binary(img_bgr: np.ndarray, deskew: Deskew, *, remove_shadows: bool = True) -> np.ndarray:
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if img_bgr.ndim == 3 else img_bgr
     if remove_shadows:
@@ -745,6 +838,7 @@ def _deskewed_binary(img_bgr: np.ndarray, deskew: Deskew, *, remove_shadows: boo
     # high AND genuinely dark pixels are vanishingly rare).
     th = ink_threshold(gray)
     binary = np.where(gray <= th, 255, 0).astype(np.uint8)
+    clear_shaded_paper(gray, binary, th)
     return binary
 
 
@@ -801,6 +895,9 @@ EDGE_STRIP_MAX_FRAC = 0.06     # a non-text region thinner than this down the ou
 STACK_MIN_SPAN = 0.5           # a sparse border blob this long along its edge is the
                                #   page stack; marks in that side's line zone are its
                                #   broken-off lines (3044522 p5 after shadow removal)
+STACK_PIECE_MIN = 0.04         # pieces of an edge line at least this long (of the height)
+STACK_PIECE_ASPECT = 8.0       #   and this much longer than wide, down one side,
+STACK_PIECES_SPAN = 0.30       #   are one line when together they cover this much of it
 TINY_AREA_FRAC = 3e-5         # a component this small is a dot ...
 ISOLATED_FRAC = 0.02          # ... and garbage when nothing else is within this
 HALFTONE_WIN_FRAC = 0.04      # window for counting dot centres (fraction of side)
@@ -1121,7 +1218,7 @@ def _page_stack_debris_ids(stats, w: int, h: int, speck: float) -> set[int]:
         return set()
     side = float(min(h, w))
     lz_x = EDGE_LINE_ZONE_FRAC * w
-    xs, _, cws, chs, areas = stats[1:].T
+    xs, ys, cws, chs, areas = stats[1:].T
     x1s = xs + cws
     valid = areas >= speck
     if not np.any(valid):
@@ -1140,9 +1237,16 @@ def _page_stack_debris_ids(stats, w: int, h: int, speck: float) -> set[int]:
     sparse_border = (valid & (areas < BLEED_MIN_FILL * cws.astype(np.float64) * chs)
                      & (np.minimum(cws, chs) >= BLEED_MIN_FRAC * side)
                      & (chs >= STACK_MIN_SPAN * h))
-    has_l = bool(np.any((strip & (x1s <= lz_x))
+    # the same line broken up lengthwise: no piece is long enough by itself
+    piece = valid & (chs >= STACK_PIECE_MIN * h) & (chs >= STACK_PIECE_ASPECT * cws)
+    def broken_line(zone):
+        rows = np.zeros(h, bool)
+        for i in np.flatnonzero(piece & zone):
+            rows[ys[i]:ys[i] + chs[i]] = True
+        return rows.mean() >= STACK_PIECES_SPAN
+    has_l = broken_line(x1s <= lz_x) or bool(np.any((strip & (x1s <= lz_x))
                         | (sparse_border & (xs == 0) & (x1s >= BLEED_INWARD_FRAC * w))))
-    has_r = bool(np.any((strip & (xs >= w - lz_x))
+    has_r = broken_line(xs >= w - lz_x) or bool(np.any((strip & (xs >= w - lz_x))
                         | (sparse_border & (x1s == w) & (w - xs >= BLEED_INWARD_FRAC * w))))
     if not (has_l or has_r):
         return set()

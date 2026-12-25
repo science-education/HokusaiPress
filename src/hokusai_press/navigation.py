@@ -250,6 +250,15 @@ def page_labels(numbers: Sequence[Optional[int]], min_agree: float = 0.6) -> Opt
         # the gap after this run, up to the next run (or the end of the book)
         nxt = runs[k + 1] if k + 1 < len(runs) else None
         end = nxt.first if nxt else n
+        if nxt and sp == "r" and space[k + 1] == "" and not nxt.descending:
+            # Body pages before its first printed folio (a part title and its
+            # back) belong to the body when the gap reaches down to page 1.
+            before = nxt.value(nxt.first) - 1
+            if 0 < before <= nxt.first - r.last - 1:
+                end = nxt.first - before
+                for s in range(end, nxt.first):
+                    labels[s] = make("", nxt.value(s))
+                    used[""].add(nxt.value(s))
         ceiling = (nxt.value(nxt.first)
                    if nxt and space[k + 1] == sp and not nxt.descending and not r.descending
                    else None)

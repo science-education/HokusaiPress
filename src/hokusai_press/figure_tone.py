@@ -126,6 +126,105 @@ def figure_has_tone(crop: np.ndarray, dpi: float) -> bool:
     return int(lost_tone_mask(gray, dpi).sum()) >= _LOST_AREA_MM2 * px_mm * px_mm
 
 
+# Uneven light on the paper: it must darken this share of the paper beside the
+# figure, and of the paper further out as well (printed shades that reach a
+# little past the box end before that).
+_RIM_MM = 2.0
+_RIM_FAR_MM = 6.0
+_RIM_SHADED = 0.10
+# The size of printed shades that must not be taken for it.
+_LIGHT_VIEW_MM = 12.0
+# A shadow leaves the paper at most this much darker (grey levels); beyond is
+# print (a heading bar), which tells nothing about the light.
+_SHADOW_DEPTH = 60.0
+
+
+def without_shadow(page: np.ndarray, box: tuple[int, int, int, int], dpi: float,
+                   others: "list[tuple[int, int, int, int]] | None" = None) -> "np.ndarray | None":
+    """The figure in `box` with a shadow of the scan taken off, None when no
+    shadow lies across it. A table in a corner the light did not reach has
+    blotches of gray that look printed; but a printed shade ends with the
+    figure, a shadow goes on over the paper around it, and that decides.
+    `others`: boxes of the page's other figures and photos, which are neither
+    paper to judge by nor to be changed."""
+    x0, y0, x1, y1 = box
+    ph, pw = page.shape[:2]
+    m = max(4, int(round(_RIM_FAR_MM * dpi / 25.4)))
+    ox0, oy0, ox1, oy1 = max(0, x0 - m), max(0, y0 - m), min(pw, x1 + m), min(ph, y1 + m)
+    gray = _gray(page[oy0:oy1, ox0:ox1])
+    f = 100.0 / dpi
+    small = cv2.resize(gray, (max(1, round(gray.shape[1] * f)), max(1, round(gray.shape[0] * f))),
+                       interpolation=cv2.INTER_AREA)
+    if min(small.shape) < 16:
+        return None
+    ground = cv2.morphologyEx(small, cv2.MORPH_CLOSE,
+                              cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    # pure white was painted beside the page and says nothing about the light
+    own = cv2.erode((ground < 255).astype(np.uint8), np.ones((3, 3), np.uint8), borderValue=1) > 0
+    inside = np.zeros(small.shape, np.uint8)
+    inside[round((y0 - oy0) * f):round((y1 - oy0) * f), round((x0 - ox0) * f):round((x1 - ox0) * f)] = 1
+    away = cv2.distanceTransform(1 - inside, cv2.DIST_L2, 3) * (25.4 / 100.0)    # mm
+    pad = _RIM_MM * dpi / 25.4
+    for kx0, ky0, kx1, ky1 in others or ():
+        own[max(0, round((ky0 - pad - oy0) * f)):max(0, round((ky1 + pad - oy0) * f)),
+            max(0, round((kx0 - pad - ox0) * f)):max(0, round((kx1 + pad - ox0) * f))] &= inside[
+                max(0, round((ky0 - pad - oy0) * f)):max(0, round((ky1 + pad - oy0) * f)),
+                max(0, round((kx0 - pad - ox0) * f)):max(0, round((kx1 + pad - ox0) * f))] > 0
+    if not own.any():
+        return None
+    paper = float(np.percentile(ground[own], _PAPER_PERCENTILE))
+    if paper < _PAPER_MIN:
+        return None
+    lit = own & (ground > paper - _SHADOW_DEPTH)
+    dark = lit & (ground < paper - _PAPER_DELTA / 2)
+    for ring in (own & (away > 0) & (away <= _RIM_MM), own & (away > _RIM_MM) & (away <= _RIM_FAR_MM)):
+        if ring.sum() < 50 or float((dark & ring).sum()) < _RIM_SHADED * ring.sum():
+            return None
+    # the light falls off over centimetres: smaller shades are closed away
+    k = int(round(_LIGHT_VIEW_MM * 100.0 / 25.4)) | 1
+    base = np.where(lit, ground, 0).astype(np.uint8)
+    light = cv2.morphologyEx(base, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8)).astype(np.float32)
+    seen = lit.astype(np.float32)
+    weight = cv2.GaussianBlur(seen, (0, 0), k / 4)
+    light = cv2.GaussianBlur(light * seen, (0, 0), k / 4) / np.maximum(weight, 1e-3)
+    light = np.where(weight > 0.02, light, paper)
+    gain = np.clip(paper / np.maximum(light, 1.0), 1.0, 1.5).astype(np.float32)
+    gain = cv2.resize(gain, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_LINEAR)
+    for kx0, ky0, kx1, ky1 in others or ():
+        gain[max(0, ky0 - oy0):max(0, ky1 - oy0), max(0, kx0 - ox0):max(0, kx1 - ox0)] = 1.0
+    gain = gain[y0 - oy0:y1 - oy0, x0 - ox0:x1 - ox0]
+    crop = page[y0:y1, x0:x1].astype(np.float32)
+    return np.clip(crop * (gain[..., None] if crop.ndim == 3 else gain), 0, 255).astype(np.uint8)
+
+
+# Closed over the width of a stroke, a table shows its paper over at least this
+# share; a photo shows its own tones.
+_PLAIN_PAPER = 0.95
+
+
+def is_strokes_on_paper(crop: np.ndarray, dpi: float) -> bool:
+    """True when the figure is lines and text only, without any toned area."""
+    gray = _gray(crop)
+    f = 100.0 / dpi
+    small = cv2.resize(gray, (max(1, round(gray.shape[1] * f)), max(1, round(gray.shape[0] * f))),
+                       interpolation=cv2.INTER_AREA)
+    ground = cv2.morphologyEx(small, cv2.MORPH_CLOSE,
+                              cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    return float((ground >= _paper(gray) - 2 * _PAPER_DELTA).mean()) >= _PLAIN_PAPER
+
+
+class ShadowFreeLevels(str):
+    """The box tone "levels" with the figure to draw in the box: the page itself
+    keeps its shadow, so the paper around the figure is cut as on any page."""
+
+    crop: np.ndarray
+
+    def __new__(cls, crop: np.ndarray) -> "ShadowFreeLevels":
+        self = super().__new__(cls, "levels")
+        self.crop = crop
+        return self
+
+
 def posterize_figure(crop: np.ndarray) -> np.ndarray:
     """The figure in gray: its paper white, its black black, the shades between
     rounded to _LEVELS steps (values 0, 17, ..., 255)."""

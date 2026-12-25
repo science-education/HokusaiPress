@@ -673,7 +673,8 @@ def test_printed_panels_on_white_paper_are_not_taken_for_shaded_paper():
     them hollowed the bars out."""
     import cv2
 
-    from hokusai_press.render import SHADED_PAPER_MAX_FRAC, _shaded_paper, binarize_bw
+    from hokusai_press.geometry.margin import SHADED_PAPER_MAX_FRAC, shaded_paper
+    from hokusai_press.render import binarize_bw
 
     gray = np.full((1000, 700), 252, np.uint8)
     for y in range(60, 950, 200):
@@ -682,7 +683,7 @@ def test_printed_panels_on_white_paper_are_not_taken_for_shaded_paper():
         for line in range(y + 85, y + 180, 30):
             gray[line:line + 3, 60:640] = 20         # body text
     gray = cv2.GaussianBlur(gray, (0, 0), 1.0)
-    assert _shaded_paper(gray, 170)[0] <= SHADED_PAPER_MAX_FRAC
+    assert shaded_paper(gray, 170)[0] <= SHADED_PAPER_MAX_FRAC
     for restore in (None, ("sharpen", 2.0)):
         bw = binarize_bw(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR), restore=restore)
         assert float((bw[70:80, 80:620] == 0).mean()) > 0.95
@@ -690,7 +691,7 @@ def test_printed_panels_on_white_paper_are_not_taken_for_shaded_paper():
     # The same area fading into the paper is shade.
     yy, xx = np.mgrid[0:1000, 0:700]
     shade = np.clip(250 - 130 * np.clip((xx + yy - 900) / 800.0, 0, 1), 0, 255).astype(np.uint8)
-    assert _shaded_paper(shade, 170)[0] > SHADED_PAPER_MAX_FRAC
+    assert shaded_paper(shade, 170)[0] > SHADED_PAPER_MAX_FRAC
 
 
 def test_sharpening_does_not_mottle_a_grainy_solid_bar():
