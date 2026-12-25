@@ -103,3 +103,15 @@ def test_levels_overlay_is_lossless_at_full_resolution():
         sizes.append((int(img.Width), int(img.BitsPerComponent)))
     x0, _, x1, _, _ = boxes[0]
     assert sizes == [(int(x1) - int(x0), 4)]  # full resolution, 16 levels
+
+
+def test_mostly_black_figure_is_not_taken_for_paper():
+    """A small bright subject on a black ground (over 90 % black): the black is
+    no paper, so neither route may wipe the figure white."""
+    img = np.full((600, 900, 3), 12, np.uint8)
+    cv2.circle(img, (450, 300), 60, (235, 235, 235), -1)
+    cv2.circle(img, (200, 200), 30, (90, 90, 90), -1)
+    out = posterize_figure(img)
+    assert out[20, 20] <= 17
+    assert out[300, 450] >= 238
+    assert 50 <= out[200, 200] <= 130

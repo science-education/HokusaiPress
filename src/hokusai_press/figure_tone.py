@@ -34,6 +34,11 @@ _BLACK_PERCENTILE = 2.0  # of the ink pixels
 # Ink is darker than the paper by this much.
 _INK_DELTA = 30.0
 _PAPER_PERCENTILE = 90.0
+# A figure darker than this even there shows no paper to speak of (a photo of
+# something on a black ground): its brightest pixels stand in for the paper,
+# or its black would be taken for paper and the whole figure turn white.
+_PAPER_MIN = 128.0
+_BRIGHT_PERCENTILE = 99.5
 _VIEW_MM = 0.15
 # Where the two views differ by more than this, the shade is lost ...
 _LOST_DELTA = 30
@@ -71,6 +76,8 @@ def _paper_and_black(gray: np.ndarray) -> tuple[float, float]:
     """Compute paper and black reference levels from a single 256-bin histogram."""
     hist = np.bincount(gray.ravel(), minlength=256)
     paper = _hist_percentile(hist, _PAPER_PERCENTILE)
+    if paper < _PAPER_MIN:
+        paper = max(_PAPER_MIN, _hist_percentile(hist, _BRIGHT_PERCENTILE))
     ink_limit = max(0, min(256, int(np.ceil(paper - _INK_DELTA))))
     ink_hist = hist[:ink_limit]
     black = _hist_percentile(ink_hist, _BLACK_PERCENTILE) if ink_hist.sum() else 0.0
