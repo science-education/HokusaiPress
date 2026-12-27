@@ -130,6 +130,39 @@ def test_tiny_sequence_folio_outside_crop_is_rendered():
     assert out[-3:].min() < 128
 
 
+def _page_with_roman_folio(source):
+    """A 300 dpi page whose folio "iii" stands outside the text column, so that
+    the region rule takes its strokes for shadow lines."""
+    img = np.full((2400, 1600, 3), 255, dtype=np.uint8)
+    img[300:1900, 300:1300] = 0
+    for x in (150, 164, 178):
+        img[2100:2130, x:x + 4] = 0
+    params = PageParams(
+        source=SourceRef(path="book.pdf", page_index=2),
+        dpi=300,
+        margin=Margin(content=Box(150, 300, 1300, 2130), confidence=1.0,
+                      crop=Box(0, 0, 1600, 2400), target_w=1600, target_h=2400,
+                      nombre_box=Box(151, 2100, 181, 2130), nombre_source="folio"),
+        regions=[Region(kind=RegionKind.TEXT, box=Box(300, 300, 1300, 1900), ocr_text="x")],
+        page_number=3, nombre_text="iii", page_number_source=source,
+    )
+    return img, params
+
+
+def test_verified_roman_folio_survives_the_region_shadow_rule():
+    img, params = _page_with_roman_folio("folio_roman")
+    out, _, _, _ = render_page_image(img, params, RenderSettings(target_dpi=300))
+    # The box is a pixel short of the first stroke: its edge must come back too.
+    assert np.array_equal(out[2095:2135, 145:190], img[2095:2135, 145:190])
+
+
+def test_box_that_was_only_located_does_not_bring_a_shadow_back():
+    img, params = _page_with_roman_folio(None)
+    params.page_number = params.nombre_text = None
+    out, _, _, _ = render_page_image(img, params, RenderSettings(target_dpi=300))
+    assert (out[2095:2135, 145:190] == 255).all()
+
+
 def test_remove_edge_shadows_whitens_band_keeps_content():
     img = np.full((400, 300, 3), 255, dtype=np.uint8)
     img[:, 294:300] = 0          # full-height dark bar at the right edge = shadow

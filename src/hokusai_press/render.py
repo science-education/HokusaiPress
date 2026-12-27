@@ -40,6 +40,10 @@ from .model import (
 )
 
 
+# The folio box hugs the digits; the soft edge of the outer strokes lies just outside.
+FOLIO_RESTORE_PAD_MM = 0.25
+
+
 def _crop_scale_transform(
     original_shape: tuple[int, int],
     params: PageParams,
@@ -349,13 +353,17 @@ def render_page_image(
         clean = remove_edge_shadows(clean, protected=protected) if protected else remove_edge_shadows(clean)
     # Region-based and fragmented-line cleanup can run before the edge
     # component protection. Restore the verified token itself from the scan.
-    if (clean is not raw and params.folio_sequence_shift is not None
-            and params.margin and params.margin.nombre_box):
+    # A Roman folio is verified by its own run and carries no sequence shift;
+    # its "i" is just what the region rule takes for a shadow line. A box that
+    # was only located, not read, may hold a real shadow: leave it alone.
+    verified = params.folio_sequence_shift is not None or params.page_number_source == "folio_roman"
+    if clean is not raw and verified and params.margin and params.margin.nombre_box:
         h, w = raw.shape[:2]
         undo_deskew = cv2.getRotationMatrix2D((w / 2, h / 2), -params.deskew.angle_deg, 1.0)
         b = _map_box(params.margin.nombre_box, undo_deskew)
-        roi = np.s_[max(0, int(np.floor(b.y0))):max(0, int(np.ceil(b.y1))),
-                    max(0, int(np.floor(b.x0))):max(0, int(np.ceil(b.x1)))]
+        pad = FOLIO_RESTORE_PAD_MM / 25.4 * (params.dpi or 300.0)
+        roi = np.s_[max(0, int(np.floor(b.y0 - pad))):max(0, int(np.ceil(b.y1 + pad))),
+                    max(0, int(np.floor(b.x0 - pad))):max(0, int(np.ceil(b.x1 + pad)))]
         clean[roi] = raw[roi]
     if (stages.corrected_input and out_size == clean.shape[1::-1]
             and not params.deskew.angle_deg and not params.review_shift):

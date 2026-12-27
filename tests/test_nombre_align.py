@@ -1335,3 +1335,38 @@ def test_component_labels_join_chains_and_keep_singletons():
     assert len({label[0], label[3], label[4]}) == 3
     assert label[4] == label[5]
     assert list(_component_labels(3, np.array([], int), np.array([], int))) == [0, 1, 2]
+
+
+def _folio_strip(strokes, h=9):
+    """A bottom strip at 10 px/mm with upright strokes on the baseline y=60."""
+    strip = np.full((120, 600), 255, dtype=np.uint8)
+    for x in strokes:
+        strip[60 - h:60, x:x + 2] = 40
+    return strip
+
+
+def test_unread_numeral_is_taken_from_the_slot_of_its_neighbours():
+    from hokusai_press.nombre_reader import _word_in_folio_slot
+
+    peers = [(300.0, 51.0, 322.0, 60.0), (301.0, 51.0, 330.0, 60.0)]
+    # A wide-set "i i i" comes in as three tokens and is one word.
+    strip = _folio_strip((300, 310, 320))
+    tokens = [(float(x), 51.0, float(x + 2), 60.0) for x in (300, 310, 320)]
+    assert _word_in_folio_slot(strip, 0, tokens, peers, "iii", 10.0) == (300.0, 51.0, 322.0, 60.0)
+    # A small "v" is only an x-height tall.
+    strip = _folio_strip((301,), h=6)
+    assert _word_in_folio_slot(strip, 0, [(301.0, 54.0, 303.0, 60.0)], peers, "v", 10.0) is not None
+
+
+def test_mark_off_the_folio_slot_is_not_taken_for_the_unread_numeral():
+    from hokusai_press.nombre_reader import _word_in_folio_slot
+
+    peers = [(300.0, 51.0, 322.0, 60.0), (301.0, 51.0, 330.0, 60.0)]
+    strip = _folio_strip((300,))
+    box = [(300.0, 51.0, 302.0, 60.0)]
+    assert _word_in_folio_slot(strip, 0, box, peers[:1], "i", 10.0) is None      # one neighbour
+    low = np.roll(strip, 20, axis=0)
+    assert _word_in_folio_slot(low, 0, [(300.0, 71.0, 302.0, 80.0)], peers, "i", 10.0) is None
+    side = np.roll(strip, 60, axis=1)
+    assert _word_in_folio_slot(side, 0, [(360.0, 51.0, 362.0, 60.0)], peers, "i", 10.0) is None
+    assert _word_in_folio_slot(strip, 0, [], peers, "i", 10.0) is None
