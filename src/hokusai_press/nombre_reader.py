@@ -1263,6 +1263,12 @@ def _detect_thin_roman_tokens(
     return out
 
 
+# How far a numeral may stand off the edge (or centre) and the baseline its
+# neighbours share; the paper shifts sideways about 1 mm from page to page.
+FOLIO_SLOT_TOL_X_MM = 1.2
+FOLIO_SLOT_TOL_Y_MM = 0.8
+
+
 def _expand_to_word(strip, y_off, box):
     """Grow a one-glyph box to the whole numeral on its baseline.
 
@@ -1316,6 +1322,33 @@ def _expand_to_word(strip, y_off, box):
         float(max(x1, c0 + right + 1)),
         float(max(y1, r0 + rows[-1] + 1 + y_off)),
     )
+
+
+def _word_in_folio_slot(strip, y_off, boxes, peers, numeral: str, px_per_mm: float):
+    """The one printed word standing where the neighbours carry their numeral.
+
+    For a page inside a verified Roman run whose own numeral was not read: "v"
+    is too small for the recognizer in some books, and a wide-set "i i i" is
+    read stroke by stroke. `peers` are the numerals taken on the pages of the
+    same parity. The word must share their baseline and one of their edges (or
+    their centre) and be no larger than the expected numeral can be.
+    """
+    if len(peers) < 2:
+        return None
+    ref = np.median(np.asarray(peers, dtype=float), axis=0)
+    ref_h = float(max(p[3] - p[1] for p in peers))
+    words: list[tuple[float, float, float, float]] = []
+    for box in boxes:
+        x0, y0, x1, y1 = word = _expand_to_word(strip, y_off, box)
+        w, h = x1 - x0, y1 - y0
+        off_x = min(abs(x0 - ref[0]), abs(x1 - ref[2]), abs((x0 + x1 - ref[0] - ref[2]) / 2.0))
+        if (off_x > FOLIO_SLOT_TOL_X_MM * px_per_mm
+                or abs(y1 - ref[3]) > FOLIO_SLOT_TOL_Y_MM * px_per_mm
+                or not 0.5 * ref_h <= h <= 1.3 * ref_h or w > 1.2 * ref_h * len(numeral)):
+            continue
+        if not any(_iou(Box(*word), Box(*o)) > 0.5 for o in words):
+            words.append(word)
+    return words[0] if len(words) == 1 else None
 
 
 def _read_roman_front_matter(
@@ -1470,6 +1503,7 @@ def _read_roman_front_matter(
         order += [(i, "before") for i in range(lo - 1, lo_idx - 1, -1)]
         order += [(i, "after") for i in range(hi + 1, hi_idx + 1)]
         bound = {"before": sign * lo + off, "after": sign * hi + off}
+        placed: dict[int, tuple[str, tuple[float, float, float, float]]] = {}
         for idx, side in order:
             expected_v = sign * idx + off
             if idx in taken or idx not in cands_by_idx:
@@ -1541,6 +1575,36 @@ def _read_roman_front_matter(
             p.margin.nombre_source = "folio"
             p.page_number = expected_v
             p.nombre_text = exp_str
+            p.page_number_source = "folio_roman"
+            taken.add(idx)
+            added += 1
+            placed[idx] = (band, chosen_box)
+
+        for idx in range(max(lo_idx, lo), min(hi_idx, hi) + 1):
+            value = sign * idx + off
+            if idx in placed or idx in taken or idx not in cands_by_idx or not 0 < value <= 50:
+                continue
+            same_side = [placed[i] for i in placed if i % 2 == idx % 2]
+            if not same_side:
+                continue
+            band = same_side[0][0]
+            p, pt = pages_by_idx[idx]
+            y_off = 0 if band == "top" else pt["bot_y0"]
+            word = _word_in_folio_slot(
+                band_grays_cache[idx][0 if band == "top" else 1], y_off,
+                [c[2] for c in cands_by_idx[idx] if c[4] == band],
+                [b for bd, b in same_side if bd == band], _to_roman(value), px_per_mm,
+            )
+            if word is None:
+                continue
+            A = pt["box_M"]
+            sx, tx = float(A[0, 0]), float(A[0, 2])
+            sy, ty = float(A[1, 1]), float(A[1, 2])
+            p.margin.nombre_box = Box((word[0] - tx) / sx, (word[1] - ty) / sy,
+                                      (word[2] - tx) / sx, (word[3] - ty) / sy)
+            p.margin.nombre_source = "folio"
+            p.page_number = value
+            p.nombre_text = _to_roman(value)
             p.page_number_source = "folio_roman"
             taken.add(idx)
             added += 1

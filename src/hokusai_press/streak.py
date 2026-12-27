@@ -64,6 +64,10 @@ STREAK_LOOSE_STEADY = 0.4  # ... on this share of the rows within half of its me
 STREAK_GROUP_GAP = 0.02    # places this close are one (the scanner trims each page differently)
 STREAK_LOOSE_DEV = 7       # ... darker than the paper beside it by this much (band: 14, gaps between text: ~0)
 STREAK_PAINT_PAD = 4       # px painted beyond the line's core: its faint edges (measured ~4-5)
+STREAK_INK_MAX_GAIN = 6.0  # ink in the line is darkened by at most this much ...
+STREAK_INK_MIN_GAIN = 1.3  # ... and left alone when it is nearly as dark as beside the line
+STREAK_INK_FLOOR = 5.0     # gray levels below the paper that are noise, not faded ink
+STREAK_INK_REACH = 16      # px beside the line within which a row has to carry ink
 STREAK_COARSE = 4          # a wide band is looked for in the page squeezed this much across
 
 
@@ -351,8 +355,58 @@ def paint_out(img: np.ndarray, streaks, scale: float = 1.0) -> np.ndarray:
         gain = np.clip(gain, 0.4, 1.0)
         shape = (1, -1) + (1,) * (out.ndim - 2)
         cols = out[:, a:b].astype(np.float32) / gain.reshape(shape)
+        cols = _restore_ink(cols, strip_gray, side, scale)
         out[:, a:b] = np.clip(np.rint(cols), 0, 255).astype(out.dtype)
     return out
+
+
+def _restore_ink(cols: np.ndarray, strip_gray: np.ndarray, side: int,
+                 scale: float) -> np.ndarray:
+    """Dust that scatters light fades the ink as well as darkening the paper:
+    evening out the paper alone leaves strokes in the line too pale to
+    survive binarization (img20261226_0010 even pages). The ink is the second
+    point of the calibration: each column whose darkest rows are paler than
+    those of the columns beside the line is stretched away from the paper
+    until they match, in rows that carry ink next to the line."""
+    g = cols.mean(axis=2) if cols.ndim == 3 else cols
+    h, core_w = g.shape
+    k = max(3, h // 100)
+
+    def ink_of(x: np.ndarray) -> np.ndarray:
+        return np.partition(x, k, axis=0)[:k].mean(axis=0)
+
+    beside = np.concatenate([strip_gray[:, :side], strip_gray[:, side + core_w:]], axis=1)
+    paper = float(np.percentile(beside, 80))
+    want = paper - float(np.median(ink_of(beside)))
+    paper_col = np.percentile(g, 80, axis=0)
+    have = paper_col - ink_of(g)
+    if want < 60.0:                       # no print beside the line to match
+        return cols
+    gain = np.where(have > 2 * STREAK_INK_FLOOR, want / np.maximum(have, 1.0), 1.0)
+    gain = np.where(gain >= STREAK_INK_MIN_GAIN, np.minimum(gain, STREAK_INK_MAX_GAIN), 1.0)
+    if not (gain > 1.0).any():
+        return cols
+    faded = np.flatnonzero(gain > 1.0)
+    a, b = int(faded[0]), int(faded[-1]) + 1
+    reach = max(4, int(round(STREAK_INK_REACH * scale)))
+    dark = strip_gray < paper - 0.55 * want
+    dark[:, side + a:side + b] = False
+    lo, hi = max(0, side + a - reach), side + b + reach
+    rows = cv2.dilate(dark[:, lo:hi].any(axis=1).astype(np.uint8)[:, None],
+                      np.ones((max(3, int(9 * scale)) | 1, 1), np.uint8))[:, 0] > 0
+    depth = np.maximum(0.0, paper_col - g - np.where(gain > 1.0, STREAK_INK_FLOOR, 0.0))
+    boosted = cv2.GaussianBlur((depth * gain).astype(np.float32), (0, 0), max(0.5, 0.9 * scale))
+    new = np.where(gain > 1.0, paper_col - boosted, g)          # the noise was boosted too
+    if a > 0 and b < core_w:              # a stroke seen on both sides runs through
+        t = (np.arange(a, b) - a + 1) / (b - a + 1.0)
+        left, right = g[:, a - 1], g[:, b]
+        both = ((np.maximum(left, right) < paper - 0.45 * want)
+                & ((paper_col - g)[:, a:b].mean(axis=1) > STREAK_INK_FLOOR))   # a gap stays a gap
+        through = left[:, None] * (1 - t) + right[:, None] * t
+        new[:, a:b] = np.where(both[:, None], np.minimum(new[:, a:b], through), new[:, a:b])
+    new = np.where(rows[:, None], new, np.where(gain > 1.0, np.maximum(g, paper_col), g))
+    delta = new - g
+    return cols + (delta[:, :, None] if cols.ndim == 3 else delta)
 
 
 def page_streaks(img: np.ndarray, rotate: int = 0) -> list[tuple[float, int]]:

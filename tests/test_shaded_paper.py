@@ -190,3 +190,18 @@ def test_shadow_is_followed_across_a_neighbouring_table():
     upper, lower = (x0, y0, x1, 1000), (x0, 1010, x1, y1)
     found = _figure_boxes(page, [(RegionKind.FIGURE, upper), (RegionKind.FIGURE, lower)])
     assert all(hasattr(f[4], "crop") for f in found)
+
+
+def test_a_part_of_a_figure_given_a_tone_by_hand_is_drawn_over_its_levels():
+    """img20261226_0006 p30: the pale halftone head of a table speckled in the
+    figure's gray levels although it had been marked as gray by hand."""
+    from hokusai_press import render
+    from hokusai_press.model import Box, PageParams, Region, RegionKind, SourceRef
+
+    page, b = _table(shade_outside=False)
+    page[b[1]:b[1] + 80, b[0]:b[2]] = 170
+    head = (float(b[0]), float(b[1]), float(b[2]), float(b[1] + 80), "gray")
+    p = PageParams(source=SourceRef(path="x", page_index=0),
+                   regions=[Region(box=Box(*b), kind=RegionKind.FIGURE)])
+    found = render._figure_tone_boxes(page, p, np.float32([[1, 0, 0], [0, 1, 0]]), "auto", 200, [head])
+    assert [f[4] for f in found] == ["levels", "gray"]
