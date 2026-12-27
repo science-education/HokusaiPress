@@ -521,7 +521,10 @@ def _figure_tone_boxes(out: np.ndarray, params: PageParams, box_M, figure_tone: 
         photos = [p for p in photos if p not in same]
         if figure_has_tone(lifted[f], dpi):
             boxes.append((*f, ShadowFreeLevels(lifted[f])))
-    return photos + boxes
+    # Overlays are drawn in this order: a part of a figure given a tone by hand
+    # goes over the figure's levels (which speckle a pale halftone ground).
+    by_hand = [p for p in photos if p[4] and not any(_same_region(p, f) for f in toned)]
+    return [p for p in photos if p not in by_hand] + boxes + by_hand
 
 
 def _same_region(a: tuple, b: tuple) -> bool:

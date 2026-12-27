@@ -507,9 +507,324 @@ def _is_tint_field(field: np.ndarray, paper: float) -> bool:
     if f.shape[1] < 2:
         return False
     med = float(np.median(f))
+    if med >= 255 and np.isin(field, (0, 255)).all():
+        # A bilevel scan: the dots of a screen stand apart in most stretches.
+        ink = field == 0
+        n, _, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
+        dots = np.count_nonzero(stats[1:, 2:4].max(axis=1) <= 6) if n > 1 else 0
+        rows = np.add.reduceat(ink.any(axis=1), np.arange(0, len(ink), 16)) > 0
+        return bool(dots >= 6 and dots >= 0.8 * (n - 1) and rows.mean() >= 0.6)
     grain = float(np.abs(np.diff(f, axis=1)).mean())
     return bool(paper - SHADOW_TINT_FLOOR <= med <= paper - SHADOW_TINT_DROP
                 and grain >= SHADOW_TINT_GRAIN)
+
+
+# Print the OCR missed also stands outside the text box: a running head's glyphs,
+# the outer rules of a table or an advertisement. A stroke of either is as tall
+# and thin as a shadow, so look at what it belongs to. A glyph's stroke has other
+# glyphs beside it on its line; a printed rule meets a cross rule, or starts and
+# ends level with another rule of the same table, or stands alone beside the type
+# (nearer to it than to the sheet's edge). A shadow does none of these; the gray
+# of a gutter or a page stack lies beside it where print has bare paper, and its
+# line fades out where a printed rule stops dead.
+# The outline of a photographed leaf has corners like a frame, but a blank margin
+# inside it, and it runs well past the first and last lines of type.
+STROKE_REACH = 3.5           # look this many stroke heights along the line of type
+STROKE_MAX_FRAC = 0.06       # a glyph's stroke is no taller than this (x page height)
+STROKE_GAP = 0.8             # ... the nearest mark being within this many heights
+RULE_MIN_FRAC = 0.02         # a printed rule is at least this tall (x page height)
+RULE_CHAIN_GAP_FRAC = 0.05   # pieces of one worn or dashed rule are this close
+RULE_CROSS_FRAC = 0.03       # a cross rule runs at least this far (x page width)
+RULE_LEVEL_FRAC = 0.006      # ends of two rules of one table agree within this
+RULE_FADE_DROP = 5           # a line this much darker than its sides beyond the end goes on
+RULE_END_MARGIN_FRAC = 0.02  # a rule ends this far inside the sheet; a shadow runs off it
+RULE_NEAR_TYPE_FRAC = 0.05   # a frame has print this close beside it (x page width); the
+#                              outline of a leaf, corners and all, has its margin there
+RULE_LEAN_MAX = 0.03         # a line followed farther aside than this has run into print
+RULE_OVERSHOOT_FRAC = 0.06   # a leaf's edge runs this far past the first or last line of type
+RULE_TALL_FRAC = 0.85        # the edge of a photographed leaf is longer than this (x image height)
+RULE_TRACE_STEP = 16         # follow a worn rule in steps of this many rows
+FOLIO_RULE_MAX_FRAC = 0.06   # an ornamental rule beside a folio is no taller than this
+FOLIO_EDGE_PX = 16           # ... and may stand this close to the sheet edge
+DASHES_MIN = 6               # a dashed rule shows at least this many like dashes
+STROKE_CONTRAST = 30         # the core of a printed stroke is this much darker than the threshold
+STROKE_CONTRAST_PALE = 15    # ... or this much, if it is one solid piece and no chain of specks
+
+
+def _on_bare_paper(gray: np.ndarray, box, paper: float) -> bool:
+    """Both sides of a page box are paper, not a gutter shadow, stack or edge."""
+    x0, y0, x1, y1 = box
+    rows = gray[y0:y1]
+    for side in (rows[:, max(0, x0 - 40):max(0, x0 - 8)], rows[:, x1 + 8:x1 + 40]):
+        if side.shape[1] < 8 or np.percentile(side, 75) < paper - SHADOW_TINT_DROP:
+            return False
+    return True
+
+
+def _beside_glyphs(box, marks: np.ndarray) -> bool:
+    """A stroke (x0, y0, x1, y1) in line with other glyph-sized marks."""
+    x0, y0, x1, y1 = box
+    s = y1 - y0
+    mx0, my0, mx1, my1 = marks.T
+    size = np.maximum(mx1 - mx0, my1 - my0)
+    glyph = ((size >= 0.4 * s) & (size <= 1.8 * s)
+             & ~((mx0 < x1) & (mx1 > x0) & (my0 < y1) & (my1 > y0)))
+    cx = (mx0 + mx1) / 2
+    cy = (my0 + my1) / 2
+    gap = np.maximum(mx0 - x1, x0 - mx1)
+    partner = glyph & (cy >= y0 - 0.2 * s) & (cy <= y1 + 0.2 * s) & (gap >= 0) & (gap <= STROKE_GAP * s)
+    if not partner.any():
+        return False
+    # Then a line of type goes on, across or down, on either side of the stroke.
+    row = glyph & (cy >= y0 - 0.3 * s) & (cy <= y1 + 0.3 * s) & (gap >= 0) & (gap <= STROKE_REACH * s)
+    column = (glyph & (np.abs(cx - (x0 + x1) / 2) <= 1.3 * s)
+              & (np.maximum(my0 - y1, y0 - my1) <= STROKE_REACH * s))
+    # Lines of a page stack stand beside each other too, but none is compact.
+    compact = 4 * np.minimum(mx1 - mx0, my1 - my0) >= size
+    return any(np.count_nonzero(line) >= least and np.count_nonzero(line & compact) >= 2
+               for line, least in ((row, 3), (column, 4)))
+
+
+def _chain_rules(boxes: list, gap: float) -> list:
+    """Group the pieces of one broken vertical line: [(box, member indices)]."""
+    order = sorted(range(len(boxes)), key=lambda i: boxes[i][1])
+    chains = []
+    for i in order:
+        x0, y0, x1, _ = boxes[i]
+        for c in reversed(chains):
+            lx0, _, lx1, ly1 = boxes[c[-1]]
+            if -12 <= y0 - ly1 <= gap and x0 <= lx1 + 4 and x1 >= lx0 - 4:
+                c.append(i)
+                break
+        else:
+            chains.append([i])
+    out = []
+    for c in chains:
+        b = np.array([boxes[i] for i in c])
+        out.append(((int(b[:, 0].min()), int(b[:, 1].min()), int(b[:, 2].max()), int(b[:, 3].max())), c))
+    return out
+
+
+def _meets_cross_rule(ink: np.ndarray, box, reach: int) -> bool:
+    """A thin horizontal rule starts at this vertical line and runs away from it."""
+    h, w = ink.shape
+    x0, y0, x1, y1 = box
+    if x1 - x0 > reach:   # the cross rules are part of the piece: start at its spine
+        columns = ink[y0:y1, x0:x1].sum(axis=0)
+        x0 += int(columns.argmax())
+        x1 = x0 + 1
+        lean = 6
+        x0, x1 = max(0, x0 - lean), min(w, x1 + lean)
+    pad = 12
+    a, b = max(0, y0 - pad), min(h, y1 + pad)
+    for lo, hi in ((x1 + 1, x1 + 1 + reach), (x0 - 1 - reach, x0 - 1)):
+        if lo < 0 or hi > w:
+            continue
+        side = ink[a:b, lo:hi]
+        run = cv2.dilate(side, np.ones((7, 13), np.uint8))   # a dashed rule too
+        level = run.mean(axis=1) >= 0.9
+        if not level.any():
+            continue
+        # Nothing but the rule itself: a page stack or a dark bed is thick.
+        dense = side.mean(axis=1)
+        for y in np.flatnonzero(level):
+            around = [d.mean() for d in (dense[max(0, y - 14):max(0, y - 7)], dense[y + 8:y + 15]) if d.size]
+            if around and max(around) <= 0.15:
+                return True
+    return False
+
+
+def _stops_dead(gray: np.ndarray, first, last) -> bool:
+    """No fainter continuation of a vertical line past its first and last piece."""
+    h, w = gray.shape
+    for (x0, y0, x1, y1), step in ((first, -1), (last, 1)):
+        l, r = max(0, x0 - 16), min(w, x1 + 16)
+        end = y0 if step < 0 else y1
+        at = []   # columns still darker than their surroundings, near and farther on
+        for near, far in ((5, 25), (25, 50)):
+            a, b = sorted((end + step * near, end + step * far))
+            if a < 0 or b > h or r - l < 16:
+                return False
+            column = np.median(gray[a:b, l:r], axis=0)
+            column = (column[:-1] + column[1:]) / 2
+            at.append(np.flatnonzero(np.median(column) - column >= RULE_FADE_DROP))
+        if at[0].size and at[1].size and np.abs(at[0][:, None] - at[1]).min() <= 3:
+            return False
+    return True
+
+
+def _trace_line(gray: np.ndarray, box) -> tuple:
+    """Follow a vertical line past both ends while a paler trace of it goes on."""
+    h, w = gray.shape
+    x0, y0, x1, y1 = box
+    step = RULE_TRACE_STEP
+    ends = []
+    for way in (-1, 1):
+        end = y0 if way < 0 else y1
+        cx, missed, at = (x0 + x1) / 2, 0, end
+        while missed < 3:
+            a, b = (at - step, at) if way < 0 else (at, at + step)
+            l, r = max(0, int(cx) - 14), min(w, int(cx) + 15)
+            if a < 0 or b > h or r - l < 16:
+                end = 0 if way < 0 else h
+                break
+            column = gray[a:b, l:r].mean(axis=0)
+            drop = np.median(column) - column
+            near = np.abs(l + np.arange(r - l) - cx) <= 4
+            at += way * step
+            if near.any() and drop[near].max() >= RULE_FADE_DROP:
+                cx = l + int(np.flatnonzero(near)[drop[near].argmax()])
+                x0, x1 = min(x0, cx), max(x1, cx + 1)
+                end, missed = at, 0
+            else:
+                missed += 1
+        ends.append(end)
+    return int(x0), int(max(0, ends[0])), int(x1), int(min(h, ends[1]))
+
+
+def _beside_print(ink: np.ndarray, box, marks: np.ndarray, reach: float,
+                  tb: "Box | None") -> bool:
+    """The type, or glyphs it leaves out, stand right beside a line: no blank margin."""
+    h = ink.shape[0]
+    x0, y0, x1, y1 = box
+    if x1 - x0 > 20:   # a cross rule may be part of the piece: take the upright alone
+        rows, columns = np.nonzero(ink[y0:y1, x0:x1])
+        if rows.size:
+            _, first = np.unique(rows, return_index=True)
+            middle = columns[(first + np.r_[first[1:], rows.size]) // 2]
+            x0, x1 = x0 + int(np.percentile(middle, 5)), x0 + int(np.percentile(middle, 95)) + 1
+    if tb is not None and max(x0 - tb.x1, tb.x0 - x1) <= reach:
+        return True
+    mx0, my0, mx1, my1 = marks.T
+    mw, mh = mx1 - mx0, my1 - my0
+    size = np.maximum(mw, mh)
+    gap = np.maximum(mx0 - x1, x0 - mx1)
+    # Specks of a leaf's gray edge are narrow, upright and close to the line.
+    near = ((size >= 0.004 * h) & (2.5 * np.minimum(mw, mh) >= size)
+            & (gap >= 0.004 * h) & (gap <= reach) & (my1 > y0) & (my0 < y1))
+    return np.count_nonzero(near) >= 3
+
+
+def _within_type(box, tb: "Box | None", h: int) -> bool:
+    """An upright no longer than the type, give or take: a frame, not a leaf's edge."""
+    slack = RULE_OVERSHOOT_FRAC * h
+    return tb is not None and box[1] >= tb.y0 - slack and box[3] <= tb.y1 + slack
+
+
+def _is_dashed(ink: np.ndarray, box) -> bool:
+    """Like dashes at like distances: a printed dashed or dotted rule."""
+    x0, y0, x1, y1 = box
+    dark = ink[y0:y1, max(0, x0 - 2):x1 + 2].any(axis=1).astype(np.int8)
+    turns = np.flatnonzero(np.diff(np.r_[0, dark, 0]))
+    starts, stops = turns[::2], turns[1::2]
+    if len(starts) < DASHES_MIN:
+        return False
+    for runs in (stops - starts, starts[1:] - stops[:-1]):
+        usual = np.median(runs)
+        if usual < 3 or np.mean(np.abs(runs - usual) <= max(2, 0.3 * usual)) < 0.75:
+            return False
+    return True
+
+
+def _beside_folio(gray: np.ndarray, box, marks: np.ndarray) -> bool:
+    """A short upright rule with a folio (and nothing else) standing beside it."""
+    h, w = gray.shape
+    x0, y0, x1, y1 = box
+    s = y1 - y0
+    if s > FOLIO_RULE_MAX_FRAC * h or x1 - x0 > 0.1 * s:
+        return False
+    # The rule stops dead: clean paper above and below it, inside the sheet.
+    for a, b in ((y0 - FOLIO_EDGE_PX, y0 - 6), (y1 + 6, y1 + FOLIO_EDGE_PX)):
+        if a < 0 or b > h:
+            return False
+        column = gray[a:b, max(0, x0 - 12):x1 + 12].mean(axis=0)
+        if np.median(column) - column.min() >= RULE_FADE_DROP:
+            return False
+    mx0, my0, mx1, my1 = marks.T
+    size = np.maximum(mx1 - mx0, my1 - my0)
+    gap = np.maximum(mx0 - x1, x0 - mx1)
+    digit = ((size >= 0.15 * s) & (size <= 0.8 * s) & (gap >= 0) & (gap <= 1.5 * s)
+             & (my0 >= y0) & (my1 <= y1))
+    return bool(digit.any())
+
+
+def _printed_strokes(gray: np.ndarray, thr: int, boxes: list, paper: float,
+                     tb: "Box | None" = None) -> set:
+    """Indices of the shadow candidates (page boxes) that belong to print."""
+    h, w = gray.shape
+    clean = [i for i, b in enumerate(boxes) if _on_bare_paper(gray, b, paper)]
+    if not clean:
+        return set()
+    ink = (gray <= thr).astype(np.uint8)
+    _, _, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    x, y, cw, ch = stats[1:, :4].T
+    marks = np.column_stack([x, y, x + cw, y + ch])
+    core, pale = (max(0, thr - c) for c in (STROKE_CONTRAST, STROKE_CONTRAST_PALE))   # bilevel: 0
+    keep = set()
+    for i in clean:
+        x0, y0, x1, y1 = boxes[i]
+        s = y1 - y0
+        darkest = gray[y0:y1, x0:x1].min()
+        if s > STROKE_MAX_FRAC * h or darkest > pale:
+            continue
+        inside = (x >= x0) & (x + cw <= x1) & (y >= y0) & (y + ch <= y1)
+        if darkest > core and not (inside & (ch >= 0.8 * s)).any():
+            continue
+        r = (STROKE_REACH + 2) * s
+        near = marks[(marks[:, 0] <= x1 + r) & (marks[:, 2] >= x0 - r)
+                     & (marks[:, 1] <= y1 + r) & (marks[:, 3] >= y0 - r)
+                     & (np.maximum(cw, ch) >= 0.4 * s)]
+        near = [m for m in near if gray[m[1]:m[3], m[0]:m[2]].min() <= pale]
+        if near and _beside_glyphs(boxes[i], np.array(near)):
+            keep.add(i)
+    # Rules: judge a broken line as a whole, with the pieces that were never
+    # candidates because they stand among the type.
+    tall = [tuple(int(v) for v in m) for m in
+            marks[(ch >= RULE_MIN_FRAC * h) & (ch >= SHADOW_ASPECT_MIN * cw)]]
+    lines = [boxes[i] for i in clean]
+    chains = _chain_rules(lines + tall, RULE_CHAIN_GAP_FRAC * h)
+    edge = RULE_END_MARGIN_FRAC * h
+    level = max(4.0, RULE_LEVEL_FRAC * h)
+    reach = max(30, int(RULE_CROSS_FRAC * w))
+    near = RULE_NEAR_TYPE_FRAC * w
+    pieces = lines + tall
+    faint = (gray <= paper - SHADOW_TINT_DROP).astype(np.uint8)
+    rules = []
+    for b, chain in chains:
+        members = [clean[i] for i in chain if i < len(lines)]
+        if members and _beside_folio(gray, b, marks):
+            keep.update(members)
+        elif members:
+            # Only the darkest stretches of a pale frame are candidates.
+            full = _trace_line(gray, b)
+            if (full[3] - full[1] >= RULE_MIN_FRAC * h
+                    and max(full[2] - b[2], b[0] - full[0]) <= RULE_LEAN_MAX * (full[3] - full[1]) + 20
+                    and full[1] >= edge and full[3] <= h - edge
+                    and (_is_dashed(faint, full)
+                         or ((_within_type(full, tb, h) or _beside_print(faint, full, marks, near, tb))
+                             and _meets_cross_rule(faint, full, reach)))):
+                keep.update(members)
+        if b[3] - b[1] >= RULE_MIN_FRAC * h and b[1] >= edge and b[3] <= h - edge:
+            rules.append((b, chain))
+    for b, chain in rules:
+        members = [clean[i] for i in chain if i < len(lines)]
+        if not members or keep.issuperset(members):
+            continue
+        by_print = _beside_print(ink, b, marks, near, tb)
+        if (by_print or _within_type(b, tb, h)) and _meets_cross_rule(ink, b, reach):
+            keep.update(members)
+            continue
+        beside_type = tb is not None and (b[2] > tb.x1 or b[0] < tb.x0) and (
+            max(b[0] - tb.x1, tb.x0 - b[2]) < min(b[0], w - b[2]))
+        # A line this long may be the leaf's own edge, level with the far one.
+        sister = (by_print or b[3] - b[1] <= RULE_TALL_FRAC * h) and any(
+            (abs(t[1] - b[1]) <= level or abs(t[3] - b[3]) <= level)
+            and (t[0] - b[2] >= reach or b[0] - t[2] >= reach) for t, _ in rules)
+        if ((beside_type and by_print) or sister) and _stops_dead(
+                gray, min((pieces[i] for i in chain), key=lambda q: q[1]),
+                max((pieces[i] for i in chain), key=lambda q: q[3])):
+            keep.update(members)
+    return keep
 
 
 def region_shadow_mask(gray: np.ndarray, regions) -> np.ndarray:
@@ -539,6 +854,7 @@ def region_shadow_mask(gray: np.ndarray, regions) -> np.ndarray:
     # sparse text dots, tens of px apart), so it never merges unrelated content.
     gap_kernel = np.ones((10, 1), np.uint8)
     paper = _uint8_percentile(gray, 90)
+    found = []
     for a, b in bands:
         if b - a < 1:
             continue
@@ -589,11 +905,20 @@ def region_shadow_mask(gray: np.ndarray, regions) -> np.ndarray:
             right = rows[:, ea + x + cw:ea + min(bw, x + cw + 2 * halo)]
             if any(side.size and _is_tint_field(side, paper) for side in (left, right)):
                 continue
-            shadows.append(i)
-        if not shadows:
-            continue
+            inked = np.flatnonzero(ink.any(axis=1))   # the ink itself, less the bridging
+            shadows.append((i, (int(ea + x), int(y + inked[0]), int(ea + x + cw), int(y + inked[-1] + 1))))
+        if shadows:
+            found.append((a, b, ea, n, lbl, shadows))
+    boxes = [box for *_, shadows in found for _, box in shadows]
+    printed = _printed_strokes(gray, thr, boxes, paper, tb) if boxes else set()
+    k = 0
+    for a, b, ea, n, lbl, shadows in found:
         lut = np.zeros(n, dtype=np.uint8)
-        lut[shadows] = 1
+        for i, _ in shadows:
+            lut[i] = k not in printed
+            k += 1
+        if not lut.any():
+            continue
         comp = lut[lbl]
         comp = cv2.dilate(comp, np.ones((1, 2 * halo + 1), np.uint8)) > 0
         out[:, a:b] |= comp[:, a - ea:b - ea]

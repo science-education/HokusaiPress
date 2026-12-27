@@ -153,6 +153,24 @@ def test_text_crossing_the_streak_keeps_its_shape():
     assert out[y, 1005 + pad] >= 230                   # the gap in it stays white
 
 
+def test_ink_faded_by_the_streak_is_darkened_again():
+    """img20261226_0010 even pages: the dust scatters light, so the line is
+    darker than the paper but the strokes in it are paler than their own ink."""
+    from hokusai_press.streak import paint_out
+    g, pad = _page()
+    for y in range(200, 1300, 40):                     # strokes across the line, all down the page
+        g[y:y + 4, 960:1040] = 30
+    faded = g.astype(np.float32)
+    faded[:, 1000:1004] = 180 - (246 - faded[:, 1000:1004]) * 0.12   # 246 -> 180, 30 -> 154
+    img = _padded(faded.astype(np.uint8), pad)
+    x = 1000 + pad
+    out = paint_out(img, [[(x + 2) / img.shape[1], 6]])
+    assert out[202 + pad, x:x + 4].max() < 110         # the stroke runs through
+    assert out[222 + pad, x:x + 4].min() >= 235        # and the paper is paper
+    clean = _padded(g, pad)                            # ink of full strength is not touched
+    assert np.abs(paint_out(clean, [[(x + 2) / img.shape[1], 6]]).astype(int) - clean).max() <= 8
+
+
 def test_a_wide_band_is_found_squeezed_and_where_the_page_trim_moves_it():
     from hokusai_press.streak import book_streaks
     g, pad = _page(w=1500)

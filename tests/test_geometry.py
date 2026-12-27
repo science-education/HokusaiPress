@@ -417,6 +417,154 @@ def test_region_shadow_keeps_a_vertical_text_column_missed_by_ocr():
     assert (out[:, 5:8] == 255).all()
 
 
+def _page_with_body(h=2000, w=1400):
+    """A page whose type fills x 400..1000, y 300..1700; returns (gray, text region)."""
+    g = np.full((h, w), 240, dtype=np.uint8)
+    for y in range(300, 1700, 60):
+        for x in range(400, 1000, 50):
+            g[y:y + 34, x:x + 34] = 20
+    return g, _txt(400, 300, 1000, 1700)
+
+
+def test_region_shadow_keeps_strokes_of_an_unread_running_head():
+    # A running head the OCR missed starts left of the type. The left stroke of
+    # its glyphs stands alone, tall and thin like a shadow, but on a line of type.
+    g, body = _page_with_body()
+    g[150:180, 200:204] = 20                       # the stroke
+    g[152:180, 210:228] = 20                       # rest of the glyph
+    for x in (240, 280, 320):
+        g[150:180, x:x + 30] = 20
+    g[100:1900, 30:33] = 60                        # a binding shadow
+    out = remove_region_shadows(g, [body])
+    assert np.array_equal(out[140:190], np.where(np.arange(1400) < 45, out[140:190], g[140:190]))
+    assert (out[100:1900, 30:33] == 255).all()
+
+
+def test_region_shadow_keeps_the_outer_rules_of_a_table():
+    # Outer rules stand outside the read cells: one meets a cross rule, one only
+    # starts level with an inner rule.
+    g, body = _page_with_body()
+    g[400:900, 345:348] = 20                       # left rule ...
+    g[400:403, 350:398] = 20                       # ... with its cross rule
+    out = remove_region_shadows(g, [body])
+    assert np.array_equal(out, g)
+
+    g, body = _page_with_body()
+    g[200:1800, 1100:1103] = 20                    # rules between and beside columns
+    g[200:1800, 345:348] = 20
+    out = remove_region_shadows(g, [body])
+    assert np.array_equal(out, g)
+
+
+def test_region_shadow_keeps_a_dashed_frame():
+    g, body = _page_with_body()
+    for y in range(400, 900, 14):
+        g[y:y + 8, 300:302] = 20
+    for x in range(300, 395, 14):
+        g[400:402, x:x + 8] = 20
+    out = remove_region_shadows(g, [body])
+    assert np.array_equal(out, g)
+
+
+def test_region_shadow_keeps_a_lone_rule_beside_the_type():
+    g, body = _page_with_body()
+    g[500:900, 1030:1034] = 20                     # sideline of the last column
+    out = remove_region_shadows(g, [body])
+    assert np.array_equal(out, g)
+
+
+def test_region_shadow_removes_a_page_stack_line_that_fades_out():
+    # The darkest part of a page-stack line may end inside the sheet and lie
+    # nearer to the type than to the edge; its faint tail tells it from a rule.
+    g, body = _page_with_body()
+    g[:, 250:253] = 222
+    g[600:1100, 250:253] = 60
+    out = remove_region_shadows(g, [body])
+    assert (out[600:1100, 250:253] == 255).all()
+
+
+def test_region_shadow_removes_lines_of_a_page_stack_side_by_side():
+    # Short pieces of neighbouring stack lines are not the glyphs of a line of type.
+    g, body = _page_with_body()
+    g[:, :60] = 205
+    for k, x in enumerate((100, 118, 136, 154, 172)):
+        g[:, x:x + 3] = 220
+        g[500 + 9 * k:600 + 9 * k, x:x + 3] = 60
+    out = remove_region_shadows(g, [body])
+    assert (out[540:600, 100:175] >= 220).all()
+
+
+def test_region_shadow_removes_streaks_in_a_gray_gutter():
+    g, body = _page_with_body()
+    g[:, :160] = 200                               # gutter shadow
+    for y in range(500, 700, 40):
+        for x in (50, 80, 110):
+            g[y:y + 24, x:x + 3] = 60
+    out = remove_region_shadows(g, [body])
+    assert not (out[480:720, 40:120] == 60).any()
+
+
+def test_region_shadow_keeps_the_rule_beside_a_folio_near_the_sheet_edge():
+    g, body = _page_with_body()
+    g[1890:1975, 380:383] = 20                     # 25 px above the sheet edge
+    g[1915:1950, 330:345] = 20                     # the folio
+    out = remove_region_shadows(g, [body])
+    assert np.array_equal(out, g)
+
+
+def test_region_shadow_keeps_the_dark_stretch_of_a_pale_frame():
+    # Only part of a worn or gray frame is dark enough to be a candidate.
+    g, body = _page_with_body()
+    g[250:1750, 360:362] = 205
+    g[250:252, 360:1040] = 205                     # rounds the corner
+    g[700:760, 360:362] = 60
+    out = remove_region_shadows(g, [body])
+    assert np.array_equal(out, g)
+
+
+def test_region_shadow_removes_the_outline_of_a_photographed_leaf():
+    # The leaf's own edges meet at corners like a frame, but far from the type.
+    g, body = _page_with_body()
+    g[100:1900, 250:252] = 205
+    g[100:102, 250:1200] = 205
+    g[600:1100, 250:252] = 60
+    out = remove_region_shadows(g, [body])
+    assert (out[600:1100, 250:252] == 255).all()
+
+
+def test_region_shadow_keeps_a_wide_frame_around_the_type():
+    # As far out as a leaf's edge, but no longer than the type it surrounds.
+    g, body = _page_with_body()
+    g[260:1740, 250:252] = 205
+    g[260:262, 250:1150] = 205
+    g[600:1100, 250:252] = 60
+    out = remove_region_shadows(g, [body])
+    assert np.array_equal(out, g)
+
+
+def test_region_shadow_keeps_a_dashed_rule_without_corners():
+    g, body = _page_with_body()
+    for y in range(500, 900, 30):
+        g[y:y + 18, 300:302] = 20
+    out = remove_region_shadows(g, [body])
+    assert np.array_equal(out, g)
+
+
+def test_region_shadow_keeps_print_of_a_bilevel_scan():
+    g, body = _page_with_body()
+    g = np.where(g < 128, 0, 255).astype(np.uint8)
+    g[150:180, 200:204] = 0                        # a stroke of a running head
+    g[152:180, 210:228] = 0
+    for x in (240, 280, 320):
+        g[150:180, x:x + 30] = 0
+    for k, y in enumerate(range(900, 1000, 7)):    # a screened ornament
+        g[y:y + 2, 200 + 3 * (k % 2):300:7] = 0
+    g[:, 40:43] = 0                                # a shadow line
+    out = remove_region_shadows(g, [body])
+    assert np.array_equal(out[:, 60:], g[:, 60:])
+    assert (out[:, 40:43] == 255).all()
+
+
 def test_fragmented_edge_cleanup_keeps_print_in_the_same_columns():
     gray = np.full((1000, 600), 255, dtype=np.uint8)
     gray[100:118, 563:581] = 0  # end of a text line
